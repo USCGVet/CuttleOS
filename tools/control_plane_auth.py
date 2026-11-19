@@ -329,7 +329,12 @@ def _atomic_write_bytes(
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "wb") as fh:
+        os.close(fd)
+        if restrict_fn is not None:
+            restrict_fn(tmp_path)
+        else:
+            _default_restrict_perms(tmp_path)
+        with open(tmp_path, "wb") as fh:
             fh.write(data)
             fh.flush()
             try:
@@ -337,10 +342,6 @@ def _atomic_write_bytes(
             except OSError:
                 pass
         os.replace(tmp_path, path)
-        if restrict_fn is not None:
-            restrict_fn(path)
-        else:
-            _default_restrict_perms(path)
     finally:
         if tmp_path.exists():
             try:

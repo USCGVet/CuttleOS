@@ -40,9 +40,9 @@ jobs:
         run: |
           python3 tools/third_party_notices.py --check
           command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny
-          cargo deny check advisories licenses bans sources
-          cargo deny --manifest-path target_enterprise_kernel/Cargo.toml check advisories licenses bans sources
-          cargo deny --manifest-path factory_builder_pkg/Cargo.toml check advisories licenses bans sources
+          cargo deny --config deny.toml check advisories licenses bans sources
+          cargo deny --manifest-path target_enterprise_kernel/Cargo.toml --config deny.toml check advisories licenses bans sources
+          cargo deny --manifest-path factory_builder_pkg/Cargo.toml --config deny.toml check advisories licenses bans sources
 
   clippy_totality:
     name: Clippy Totality Gates & Prod Kernel Build
@@ -84,9 +84,9 @@ jobs:
             -D clippy::unreachable \
             -D clippy::fallible_impl_from)
 
-      - name: Build bare-metal kernel release with --features prod
+      - name: Build bare-metal kernel release with --prod (cuttle_prod cfg)
         run: |
-          (cd target_enterprise_kernel && cargo build --locked --release --features prod)
+          cargo run --locked --release -p factory_builder -- build-kernel --kernel-crate target_enterprise_kernel --prod
 
   fast_unit:
     name: Workspace Unit Tests, Differential Equivalence & Triad Fault Suite (R15)

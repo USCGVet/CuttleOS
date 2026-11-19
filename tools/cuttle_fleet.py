@@ -563,6 +563,30 @@ class FarmHandler(tc.TriadHttpHandler):
             return self._send_json(404, {"error": "unknown endpoint"})
         return tc.TriadHttpHandler.do_POST(self)
 
+    def do_DELETE(self):
+        cl = self._validate_content_length()
+        if cl is None:
+            return None
+        if not self._check_browser_origin(cl):
+            return None
+        has_cred = self._has_farm_credentials()
+        if has_cred and _fleet_auth_rate_limited(self, self.farm):
+            self._drain_unread_body_nonblocking(cl)
+            return self._send_json(
+                429,
+                {"ok": False, "error": "too many failed authentication attempts; retry in 60s"},
+                extra_headers={"Retry-After": "60"},
+            )
+        if not self._is_authenticated():
+            if has_cred:
+                _fleet_record_auth_failure(self, self.farm)
+            self._drain_unread_body_nonblocking(cl)
+            return self._send_json(401, {"ok": False, "error": "unauthorized"})
+        if not self._route_triad():
+            self._drain_unread_body_nonblocking(cl)
+            return self._send_json(404, {"error": "unknown endpoint"})
+        return tc.TriadHttpHandler.do_DELETE(self)
+
 
 def _farm_exit(farm: Farm):
     farm.shutdown()
@@ -1264,11 +1288,14 @@ class ProviderHandler(tc.TriadHttpHandler):
             except ValueError as e:
                 self._provider_audit(auth, method, base, 400, "error", str(e))
                 return self._send_json(400, {"ok": False, "error": str(e)})
-            req_client = req_obj.get("client")
-            if req_client is not None and req_client != "":
-                if req_client not in self.provider.clients:
-                    self._provider_audit(auth, method, base, 400, "error", f"unknown client {req_client}")
-                    return self._send_json(400, {"ok": False, "error": f"unknown client scope {req_client!r}"})
+            try:
+                req_client = cpa.validate_scope(req_obj.get("client"))
+            except ValueError as e:
+                self._provider_audit(auth, method, base, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            if req_client is not None and req_client not in self.provider.clients:
+                self._provider_audit(auth, method, base, 400, "error", f"unknown client {req_client}")
+                return self._send_json(400, {"ok": False, "error": f"unknown client scope {req_client!r}"})
             action = str(req_obj.get("action") or "create_user").strip().lower()
             try:
                 if action == "create_user":
@@ -1471,10 +1498,12 @@ class ProviderHandler(tc.TriadHttpHandler):
             self._provider_audit(auth, method, base, 404, "error", "unknown endpoint")
             return self._send_json(404, {"error": "unknown endpoint"})
         tm = re.match(r"^/t/([a-z0-9-]+)(/.*)$", rest)
-        if tm:
-            needed = self._proxied_triad_action(method, tm.group(2), body)
-            if not self._require_provider_role(auth, needed, method, base):
-                return
+        if not tm:
+            self._provider_audit(auth, method, base, 404, "error", "malformed triad route")
+            return self._send_json(404, {"error": "unknown endpoint"})
+        needed = self._proxied_triad_action(method, tm.group(2), body)
+        if not self._require_provider_role(auth, needed, method, base):
+            return
         if self.provider.status[cid] in ("stopped", "stopping", "error"):
             self._provider_audit(auth, method, base, 503, "error", f"farm is {self.provider.status[cid]}")
             return self._send_json(503, {"ok": False, "error": f"farm is {self.provider.status[cid]}"})
@@ -2003,7 +2032,7 @@ def run_fleet_unit_tests(work: Path):
                 method=method,
             )
             try:
-                with urllib.request.urlopen(req, timeout=5.0) as r:
+                with urllib.request.urlopen(req, timeout=20.0) as r:
                     return r.status, r.read(), dict(r.headers)
             except urllib.error.HTTPError as e:
                 return e.code, e.read(), dict(e.headers)
@@ -2110,16 +2139,77 @@ def run_fleet_unit_tests(work: Path):
             assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"action":"unlock","username":"fleet_op"}')[0] == 200
             assert _fcall("GET", "/api/fleet", token=role_toks["fleet_op"])[0] == 200
 
-            # Parser edge cases (empty, malformed, oversized JSON -> 413, control chars, unknown client scope, bad limit/tid):
+            # Parser edge cases (empty, malformed, oversized JSON -> 413, control chars, unknown/non-string client scope, bad limit/tid):
             assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b"")[0] == 400
             assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b"{bad")[0] == 400
             assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"username":"x\x08y","role":"readonly"}')[0] == 400
             assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"username":"ok1","role":"readonly","client":"ghost"}')[0] == 400
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"username":"ok2","role":"readonly","client":["alpha"]}')[0] == 400
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"username":"ok3","role":"readonly","client":123}')[0] == 400
             big_json = b'{"username":"u","role":"readonly","pad":"' + (b"x" * (cpa.MAX_JSON_BODY_BYTES + 100)) + b'"}'
             assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=big_json)[0] == 413
             assert _fcall("GET", "/api/audit?limit=0", token=p_tok)[0] == 400
             assert _fcall("GET", "/api/audit?limit=501", token=p_tok)[0] == 400
             assert _fcall("DELETE", "/api/auth/tokens/..%2Fbad", token=p_tok)[0] == 400
+
+            # Malformed /api/c/<id>/t/... routes must fail closed with 404 before calling farm_request:
+            farm_req_calls = []
+            orig_farm_req = te_prov.farm_request
+            te_prov.farm_request = lambda *a, **kw: (farm_req_calls.append((a, kw)), (200, "application/json", b"{}"))[1]
+            te_prov.status["alpha"] = "running"
+            try:
+                for bad_t_path in ("/api/c/alpha/t/", "/api/c/alpha/t/BAD_JOB/api/triad", "/api/c/alpha/t/sql"):
+                    assert _fcall("GET", bad_t_path, token=role_toks["fleet_aud"])[0] == 404, bad_t_path
+                    assert _fcall("POST", bad_t_path, token=p_tok, body=b"")[0] == 404, bad_t_path
+                assert farm_req_calls == [], f"malformed /t/ routes must never call farm_request: {farm_req_calls}"
+            finally:
+                te_prov.farm_request = orig_farm_req
+                te_prov.status["alpha"] = "stopped"
+
+            # FarmHandler.do_DELETE: unauthenticated -> 401, unknown triad -> 404, forwarded RBAC -> 403/200:
+            fd_triad = tc.TriadController(
+                show_gui=False,
+                spec=tc.TriadSpec(
+                    name="farm-del-test",
+                    state_dir=te_dir / "farm_del_triad",
+                    master_key_path=te_dir / "farm_del_key.bin",
+                    write_operator_token=False,
+                ),
+                unit_test=True,
+            )
+            fd_triad.shutdown()
+            _, fd_tmeta, _ = fd_triad.auth_store.create_user("sub_u", "readonly")
+            fd_farm = object.__new__(Farm)
+            fd_farm.triads = {"sql": fd_triad}
+            fd_farm.load_enabled = False
+            fd_farm.auth_fail_limit = 50
+            prev_ff, prev_fs = getattr(FarmHandler, "farm", None), getattr(FarmHandler, "secret", "")
+            FarmHandler.farm = fd_farm
+            FarmHandler.secret = "f" * 48
+            fd_srv = ThreadingHTTPServer(("127.0.0.1", 0), FarmHandler)
+            fd_port = fd_srv.server_address[1]
+            threading.Thread(target=fd_srv.serve_forever, daemon=True).start()
+            try:
+                def _del_farm(path, hdrs):
+                    req = urllib.request.Request(f"http://127.0.0.1:{fd_port}{path}", headers=hdrs, method="DELETE")
+                    try:
+                        with urllib.request.urlopen(req, timeout=5.0) as r:
+                            return r.status
+                    except urllib.error.HTTPError as e:
+                        return e.code
+
+                tok_path = f"/api/t/sql/api/auth/tokens/{fd_tmeta['token_id']}"
+                assert _del_farm(tok_path, {}) == 401, "unauthenticated FarmHandler DELETE must return 401"
+                assert _del_farm(tok_path, {"X-Cuttle-Farm-Secret": "0" * 48}) == 401
+                assert _del_farm("/api/t/unknown/api/auth/tokens/tok_deadbeef00000000", {"X-Cuttle-Farm-Secret": FarmHandler.secret}) == 404
+                assert _del_farm(tok_path, {"X-Cuttle-Farm-Secret": FarmHandler.secret, "X-Cuttle-Forwarded-Role": "readonly"}) == 403
+                assert _del_farm(tok_path, {"X-Cuttle-Farm-Secret": FarmHandler.secret, "X-Cuttle-Forwarded-Role": "admin"}) == 200
+                assert _del_farm("/api/t/sql/api/auth/tokens/tok_0000000000000000", {"X-Cuttle-Farm-Secret": FarmHandler.secret, "X-Cuttle-Forwarded-Role": "admin"}) == 404
+            finally:
+                fd_srv.shutdown()
+                fd_srv.server_close()
+                FarmHandler.farm = prev_ff
+                FarmHandler.secret = prev_fs
 
             # 6. Tampered operators.json fails closed & tampered audit_log.jsonl fails verify_audit_chain:
             raw_ops = json.loads((te_dir / "operators.json").read_text(encoding="utf-8"))

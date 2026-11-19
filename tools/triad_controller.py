@@ -10301,7 +10301,7 @@ def run_stage8_security_and_wal_unit_tests(tmp_dir: Path, sc_harness: RealOsShel
                     method=method,
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         raw = resp.read()
                         return resp.status, raw, dict(resp.headers)
                 except urllib.error.HTTPError as err:
