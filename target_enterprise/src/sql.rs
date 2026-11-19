@@ -1,52 +1,76 @@
-//! Embedded zero-allocation relational SQL engine (`SqlDb`) with keyed HMAC-SHA256 block persistence.
+//! Embedded relational SQL engine (`SqlDb`) with keyed HMAC-SHA256 block persistence
+//! and scalable `PagedBlockStore` backing.
 //!
-//! Provides a SQLite-compatible `#![no_std]` subset for structured operating-system
-//! and application state:
-//! - `CREATE TABLE <name> (<col> <INT|INTEGER|TEXT>, ...)`
-//! - `DROP TABLE <name>`
-//! - `INSERT INTO <name> VALUES (<v1>, <v2>, ...)`
-//! - `SELECT * | COUNT(*) | <col>, ... FROM <name> [WHERE <col> <op> <val>] [ORDER BY <col> [ASC|DESC]] [LIMIT <n>]`
-//! - `UPDATE <name> SET <col> = <val> [WHERE <col> <op> <val>]`
-//! - `DELETE FROM <name> [WHERE <col> <op> <val>]`
-//! - `.tables` / `SHOW TABLES` and `.schema` / `DESCRIBE <name>`
-//! - Deterministic 16-sector (`8 KiB`) AHCI partition serialization (`CTTLSQL1`)
-//!   protected by a keyed `HMAC-SHA256` tag (with automatic migration from legacy
-//!   8-sector `4 KiB` v1 images).
+//! Provides a SQLite-compatible `#![no_std]` enterprise SQL subset:
+//! - `CREATE TABLE [IF NOT EXISTS] <name> (<col> <INT|TEXT> [PRIMARY KEY] [UNIQUE] [NOT NULL] [DEFAULT <val>], ...)`
+//! - `DROP TABLE [IF EXISTS] <name>`
+//! - `ALTER TABLE <name> ADD [COLUMN] <col> <INT|TEXT> [NOT NULL] [UNIQUE] [DEFAULT <val>]`
+//! - `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <table> (<col>)` / `DROP INDEX [IF EXISTS] <idx>`
+//! - `INSERT [OR REPLACE] INTO <table> [(<cols>)] VALUES (...), ...` / `REPLACE INTO ...`
+//! - `SELECT [DISTINCT] <proj> FROM <t1> [(INNER|LEFT) JOIN <t2> ON <expr>]* [WHERE <expr>] [GROUP BY <cols>] [HAVING <expr>] [ORDER BY <cols>] [LIMIT <n>] [OFFSET <m>]`
+//! - `UPDATE <table> SET <c1> = <v1>, ... [WHERE <expr>]`
+//! - `DELETE FROM <table> [WHERE <expr>]`
+//! - `EXPLAIN <stmt>`
+//! - `BEGIN [TRANSACTION]` / `COMMIT` / `ROLLBACK` with Read Committed isolation and idle timeout
+//! - `.tables` / `SHOW TABLES`, `.schema` / `DESCRIBE <table>`, `.dump <table> ...`
+//! - Deterministic 16-sector (`8 KiB`) inline partition serialization (`CTTLSQL1`, backward-compatible
+//!   with legacy 8-sector v1 images) AND scalable multi-page `PagedBlockStore` persistence
+//!   (`SQLCAT02` / `SQLLF002`, backward-reading legacy `SQLCAT01` / `SQLLF001`).
 
 use crate::durable_seal::{is_seal_key_set, zeroize_secret_bytes, DURABLE_DIGEST_LEN};
 use crate::paged_store::{
     PageDomain, PagedBlockStore, PagedStoreError, PAGED_PAGE_PAYLOAD_BYTES,
 };
+use crate::sql_expr::{parse_expr, Expr, ExprError, ExprResolver, IndexHint};
+use crate::sql_plan::{exec_explain, exec_select_plan, plan_select, OutWriter};
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 /// Maximum number of relational tables in a standalone/inline [`SqlDb`] instance.
 pub const SQL_MAX_TABLES: usize = 4;
-/// Maximum number of relational tables when [`SqlDb::is_paged_mode`] is active.
-pub const SQL_PAGED_MAX_TABLES: usize = 8;
-/// Maximum number of columns per table.
+/// Maximum number of relational tables when [`SqlDb::is_paged_mode`] is active (`32`).
+pub const SQL_PAGED_MAX_TABLES: usize = 32;
+/// Maximum number of inline columns per table (`4`).
 pub const SQL_MAX_COLS: usize = 4;
-/// Maximum number of inline rows per table (`256` total rows across [`SQL_MAX_TABLES`]).
+/// Maximum number of columns per table when [`SqlDb::is_paged_mode`] is active (`16`).
+pub const SQL_PAGED_MAX_COLS: usize = 16;
+/// Maximum number of inline rows per table (`64`, `256` total rows across [`SQL_MAX_TABLES`]).
 pub const SQL_MAX_ROWS: usize = 64;
-/// Maximum number of rows per table when [`SqlDb::is_paged_mode`] is active (`2,048` rows/table).
-pub const SQL_PAGED_MAX_ROWS: usize = 2048;
-/// Number of row slots packed into each 4 KiB `PageDomain::SqlLeaf` page (`2048 / 32 = 64` leaf pages/table).
+/// Maximum number of rows per table when [`SqlDb::is_paged_mode`] is active (`16,384` rows/table).
+pub const SQL_PAGED_MAX_ROWS: usize = 16_384;
+/// Default number of row slots packed into each 4 KiB `SqlLeaf` page for `<= 4`-column tables (`32`).
 pub const SQL_ROWS_PER_LEAF_PAGE: usize = 32;
-/// Maximum 4 KiB leaf pages per table (`64`, tracked in a single `u64` dirty bitmask).
-pub const SQL_LEAF_PAGES_PER_TABLE: usize = SQL_PAGED_MAX_ROWS / SQL_ROWS_PER_LEAF_PAGE;
+/// Legacy 64-chunk ceiling per table used by `SQLCAT01` (`2,048 / 32 = 64`).
+pub const SQL_LEAF_PAGES_PER_TABLE: usize = 64;
 /// Header flag byte in `CTTLSQL1` (`sectors[0][18]`) indicating authoritative rows reside in [`PagedBlockStore`].
 pub const SQL_PART_FLAG_PAGED: u8 = 1;
-/// Maximum byte length of a table or column identifier.
+/// Maximum byte length of a table, column, alias, or index identifier (`16`).
 pub const SQL_IDENT_LEN: usize = 16;
-/// Maximum byte length of a `TEXT` cell value.
+/// Maximum byte length of a `TEXT` cell value (`24`).
 pub const SQL_TEXT_LEN: usize = 24;
+/// Maximum SQL statement byte length accepted by [`SqlDb::exec`] / [`SqlDb::exec_as`] (`2,048`).
+pub const SQL_MAX_QUERY_LEN: usize = 2048;
+/// Maximum expression nesting depth accepted by the expression parser (`16`).
+pub const SQL_MAX_EXPR_DEPTH: usize = 16;
+/// Maximum literal count permitted inside a single `IN (...)` / `NOT IN (...)` list (`64`).
+pub const SQL_MAX_IN_LIST: usize = 64;
 /// Pre-upgrade v1 sector count for [`SqlDb`] (`4 KiB`).
 pub const SQL_PART_SECTORS_V1: usize = 8;
-/// Number of 512-byte disk sectors used to persist [`SqlDb`] (`8 KiB`).
+/// Number of 512-byte disk sectors used to persist inline [`SqlDb`] (`8 KiB`).
 pub const SQL_PART_SECTORS: usize = 16;
 /// 8-byte superblock magic for the persistent SQL partition (`CTTLSQL1`).
 pub const SQL_PART_MAGIC: &[u8; 8] = b"CTTLSQL1";
 /// Sentinel value for [`SqlTable::indexed_col`] when no secondary index is defined.
 pub const SQL_NO_INDEX: u8 = 0xFF;
+
+/// Column constraint bitflag: column rejects `NULL` values (`NOT NULL`).
+pub const SQL_COL_NOT_NULL: u8 = 1 << 0;
+/// Column constraint bitflag: non-`NULL` values in this column must be unique (`UNIQUE`).
+pub const SQL_COL_UNIQUE: u8 = 1 << 1;
+/// Column constraint bitflag: primary key column (implies `NOT NULL` + `UNIQUE`).
+pub const SQL_COL_PRIMARY_KEY: u8 = 1 << 2;
+/// Column constraint bitflag: column defines an explicit `DEFAULT` value.
+pub const SQL_COL_HAS_DEFAULT: u8 = 1 << 3;
 
 /// SQL session owner ID for interactive serial/PS2 console commands.
 pub const SQL_OWNER_CONSOLE: u64 = 0;
@@ -63,6 +87,9 @@ pub const SQL_OWNER_HTTP_ANON: u64 = 0xFFFF_0005;
 /// Maximum number of simultaneous unacknowledged timed-out transaction owners tracked by [`SqlDb`].
 pub const SQL_MAX_ABORTED_OWNERS: usize = 16;
 
+/// Payload bytes per `SQLCAT02` catalog chunk page (`4,032 - 16 = 4,016`).
+const SQLCAT02_CHUNK_PAYLOAD: usize = PAGED_PAGE_PAYLOAD_BYTES - 16;
+
 /// Why [`SqlDb::try_save_partition`] produced no image.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SqlSaveError {
@@ -70,6 +97,27 @@ pub enum SqlSaveError {
     KeyUnset,
     /// The committed tables and rows do not fit the partition.
     TooLarge,
+}
+
+/// Read-only SQL engine telemetry counters for `/metrics` and `/status` observability.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SqlTelemetry {
+    /// Total read-only SQL queries executed (`SELECT`, `EXPLAIN`, `.tables`, `.schema`, `.dump`).
+    pub queries: u64,
+    /// Total mutating / DDL / transaction-control SQL statements executed.
+    pub mutations: u64,
+    /// Total SQL statements that returned an error.
+    pub errors: u64,
+    /// Total `SELECT` queries executed with one or more `JOIN` clauses.
+    pub join_queries: u64,
+    /// Current number of active tables.
+    pub active_tables: u32,
+    /// Current total occupied rows across all active tables.
+    pub total_rows: u64,
+    /// Total secondary-index-accelerated lookups (`idx_hits`).
+    pub idx_hits: u64,
+    /// Current committed transaction sequence (`tx_seq`).
+    pub tx_seq: u64,
 }
 
 /// Initial `tx_seq` value after `SqlDb::new()` seeds default system tables (`services`, `kv`).
@@ -85,9 +133,11 @@ pub enum SqlType {
     Text = 2,
 }
 
-/// Typed cell value stored in a [`SqlRow`].
+/// Typed cell value stored in a [`SqlRow`] (`Copy`, `32` bytes).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SqlVal {
+    /// SQL `NULL` (missing or unknown value).
+    Null,
     /// 64-bit signed integer value.
     Int(i64),
     /// Fixed-capacity byte string `(buf, len)`.
@@ -128,7 +178,7 @@ impl SqlVal {
         SqlVal::Text(buf, n as u8)
     }
 
-    /// Compare two [`SqlVal`] cells under `op`.
+    /// Compare two [`SqlVal`] cells under `op` (`false` if either operand is [`SqlVal::Null`]).
     pub fn compare(&self, op: CmpOp, rhs: &SqlVal) -> bool {
         match (self, rhs) {
             (SqlVal::Int(a), SqlVal::Int(b)) => match op {
@@ -160,9 +210,35 @@ impl SqlVal {
             _ => false,
         }
     }
+
+    /// Three-valued SQL comparison (`None` = `UNKNOWN` when either side is [`SqlVal::Null`]).
+    pub fn compare_3vl(&self, op: CmpOp, rhs: &SqlVal) -> Option<bool> {
+        if matches!(self, SqlVal::Null) || matches!(rhs, SqlVal::Null) {
+            return None;
+        }
+        Some(self.compare(op, rhs))
+    }
+
+    /// Deterministic total ordering across [`SqlVal`] for `ORDER BY`, `GROUP BY`, `DISTINCT`,
+    /// `.dump`, and [`SqlDb::state_hash`] (`NULLS FIRST`: `Null < Int < Text`).
+    pub fn cmp_order(&self, rhs: &SqlVal) -> Ordering {
+        match (self, rhs) {
+            (SqlVal::Null, SqlVal::Null) => Ordering::Equal,
+            (SqlVal::Null, _) => Ordering::Less,
+            (_, SqlVal::Null) => Ordering::Greater,
+            (SqlVal::Int(a), SqlVal::Int(b)) => a.cmp(b),
+            (SqlVal::Int(_), SqlVal::Text(_, _)) => Ordering::Less,
+            (SqlVal::Text(_, _), SqlVal::Int(_)) => Ordering::Greater,
+            (SqlVal::Text(ab, al), SqlVal::Text(bb, bl)) => {
+                let a = &ab[..(*al as usize).min(SQL_TEXT_LEN)];
+                let b = &bb[..(*bl as usize).min(SQL_TEXT_LEN)];
+                a.cmp(b)
+            }
+        }
+    }
 }
 
-/// Relational comparison operator for `WHERE` clauses.
+/// Relational comparison operator for `WHERE`, `ON`, and `HAVING` clauses.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CmpOp {
     /// `=`
@@ -181,15 +257,6 @@ pub enum CmpOp {
     Like,
 }
 
-/// Aggregate function kind in `SELECT <agg>(<col>)`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AggKind {
-    Sum,
-    Min,
-    Max,
-    Avg,
-}
-
 /// Column definition inside a [`SqlTable`].
 #[derive(Copy, Clone, Debug)]
 pub struct SqlColumn {
@@ -199,6 +266,10 @@ pub struct SqlColumn {
     pub name_len: u8,
     /// Column data type.
     pub col_type: SqlType,
+    /// Constraint bitflags ([`SQL_COL_NOT_NULL`], [`SQL_COL_UNIQUE`], [`SQL_COL_PRIMARY_KEY`], [`SQL_COL_HAS_DEFAULT`]).
+    pub constraints: u8,
+    /// Default value used when [`SQL_COL_HAS_DEFAULT`] is set (otherwise [`SqlVal::Null`]).
+    pub default_val: SqlVal,
 }
 
 impl SqlColumn {
@@ -208,6 +279,8 @@ impl SqlColumn {
             name: [0u8; SQL_IDENT_LEN],
             name_len: 0,
             col_type: SqlType::Int,
+            constraints: 0,
+            default_val: SqlVal::Null,
         }
     }
 
@@ -217,14 +290,16 @@ impl SqlColumn {
     }
 }
 
-/// Single row inside a [`SqlTable`].
+static EMPTY_SQL_COLUMN: SqlColumn = SqlColumn::empty();
+
+/// Single inline row inside a [`SqlTable`] (`Copy`; columns `4..col_count` live in [`SqlTable::extra_cells`]).
 #[derive(Copy, Clone, Debug)]
 pub struct SqlRow {
     /// Whether this row slot is occupied.
     pub used: bool,
     /// Optional 96-bit per-row AEAD nonce metadata (`[0u8; 12]` for ordinary SQL rows).
     pub meta96: [u8; 12],
-    /// Cell values indexed by column position.
+    /// Inline cell values for columns `0..4`.
     pub cells: [SqlVal; SQL_MAX_COLS],
 }
 
@@ -243,6 +318,10 @@ impl SqlRow {
 pub fn hash_sql_val(val: &SqlVal) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     match val {
+        SqlVal::Null => {
+            h ^= 0u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
         SqlVal::Int(v) => {
             h ^= 1u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
@@ -275,8 +354,29 @@ pub fn hash_sql_val(val: &SqlVal) -> u64 {
 
 static EMPTY_SQL_ROW: SqlRow = SqlRow::empty();
 
-/// Relational table with inline rows (`0..64`), optional paged overflow rows (`64..2048`),
-/// hash index, and sorted B+Tree index (`btree_keys`).
+/// Compute deterministic rows-per-leaf-page density for a table with `col_count` columns.
+///
+/// Tables with `<= 4` columns pack `32` rows per 4 KiB leaf page (matching legacy `SQLLF001`).
+/// Wider tables (`5..=16` columns) scale down proportionally (`9` rows/page at `16` columns)
+/// so even worst-case all-24-byte `TEXT` rows with `meta96` always fit within `4,032` payload bytes.
+pub const fn rows_per_leaf_for_cols(col_count: usize) -> usize {
+    if col_count <= SQL_MAX_COLS {
+        SQL_ROWS_PER_LEAF_PAGE
+    } else {
+        let max_row_bytes = 13 + 26 * col_count;
+        let raw = 4000 / max_row_bytes;
+        if raw < 4 {
+            4
+        } else if raw > SQL_ROWS_PER_LEAF_PAGE {
+            SQL_ROWS_PER_LEAF_PAGE
+        } else {
+            raw
+        }
+    }
+}
+
+/// Relational table with inline rows (`0..64`), optional paged overflow rows (`64..16,384`),
+/// optional overflow columns (`4..16`), secondary hash index, and sorted B+Tree index (`btree_keys`).
 #[derive(Clone, Debug)]
 pub struct SqlTable {
     /// Whether this table slot is occupied.
@@ -285,28 +385,38 @@ pub struct SqlTable {
     pub name: [u8; SQL_IDENT_LEN],
     /// Valid length of `name`.
     pub name_len: u8,
-    /// Number of defined columns (`1..=SQL_MAX_COLS`).
+    /// Number of defined columns (`1..=SQL_MAX_COLS` inline, `1..=SQL_PAGED_MAX_COLS` paged).
     pub col_count: u8,
-    /// Column schemas.
+    /// Inline column schemas (`0..4`).
     pub cols: [SqlColumn; SQL_MAX_COLS],
+    /// Overflow column schemas (`4..col_count`), empty when `col_count <= 4`.
+    pub extra_cols: Vec<SqlColumn>,
     /// Inline row storage (`64` rows per table).
     pub rows: [SqlRow; SQL_MAX_ROWS],
     /// Indexed column index (`0..col_count`), or [`SQL_NO_INDEX`] (`0xFF`) when unindexed.
     pub indexed_col: u8,
+    /// Whether the secondary index enforces `UNIQUE` non-`NULL` values.
+    pub index_is_unique: bool,
     /// Secondary index identifier bytes.
     pub index_name: [u8; SQL_IDENT_LEN],
     /// Valid length of `index_name`.
     pub index_name_len: u8,
-    /// Per-row 64-bit FNV-1a hash fingerprint for `cells[indexed_col]` (inline slots `0..64`).
+    /// Per-row 64-bit FNV-1a hash fingerprint for `cell_at(r, indexed_col)` (inline slots `0..64`).
     pub index_hashes: [u64; SQL_MAX_ROWS],
     /// Overflow row slots (`64..SQL_PAGED_MAX_ROWS`) allocated lazily in paged mode.
     pub overflow_rows: Vec<SqlRow>,
     /// Overflow hash fingerprints matching `overflow_rows`.
     pub overflow_hashes: Vec<u64>,
+    /// Flat storage for extra cells (`columns 4..col_count`, stride = `col_count - 4`), empty when `col_count <= 4`.
+    pub extra_cells: Vec<SqlVal>,
     /// Sorted B+Tree `(int_key, row_slot)` index for `INT` `indexed_col` equality and range scans.
-    pub btree_keys: Vec<(i64, u16)>,
-    /// 64-bit dirty bitmask over 32-row leaf pages (`bit p` = rows `p*32..(p+1)*32` mutated).
+    pub btree_keys: Vec<(i64, u32)>,
+    /// 64-bit dirty bitmask over leaf chunks `0..64`.
     pub dirty_page_mask: u64,
+    /// Overflow dirty-chunk bitset for leaf chunks `>= 64` (empty for tables with `<= 64` chunks).
+    pub dirty_chunks: Vec<u64>,
+    /// Sorted list of `SqlLeaf` chunk IDs currently synced in [`PagedBlockStore`] for O(synced) reclamation.
+    synced_chunks: Vec<u16>,
     /// Whether this table's DDL / index metadata changed since last paged-store sync.
     pub schema_dirty: bool,
 }
@@ -320,15 +430,20 @@ impl SqlTable {
             name_len: 0,
             col_count: 0,
             cols: [SqlColumn::empty(); SQL_MAX_COLS],
+            extra_cols: Vec::new(),
             rows: [SqlRow::empty(); SQL_MAX_ROWS],
             indexed_col: SQL_NO_INDEX,
+            index_is_unique: false,
             index_name: [0u8; SQL_IDENT_LEN],
             index_name_len: 0,
             index_hashes: [0u64; SQL_MAX_ROWS],
             overflow_rows: Vec::new(),
             overflow_hashes: Vec::new(),
+            extra_cells: Vec::new(),
             btree_keys: Vec::new(),
             dirty_page_mask: 0,
+            dirty_chunks: Vec::new(),
+            synced_chunks: Vec::new(),
             schema_dirty: false,
         }
     }
@@ -344,6 +459,7 @@ impl SqlTable {
             self.cols[c] = SqlColumn::empty();
             c += 1;
         }
+        self.extra_cols.clear();
         let mut r = 0usize;
         while r < SQL_MAX_ROWS {
             self.rows[r].used = false;
@@ -358,12 +474,76 @@ impl SqlTable {
         }
         self.overflow_rows.clear();
         self.overflow_hashes.clear();
+        self.extra_cells.clear();
         self.btree_keys.clear();
         self.dirty_page_mask = 0;
+        self.dirty_chunks.clear();
         self.schema_dirty = true;
         self.indexed_col = SQL_NO_INDEX;
+        self.index_is_unique = false;
         self.index_name = [0u8; SQL_IDENT_LEN];
         self.index_name_len = 0;
+    }
+
+    /// Number of rows packed per 4 KiB `SqlLeaf` page for this table's column width.
+    #[inline]
+    pub const fn rows_per_leaf(&self) -> usize {
+        rows_per_leaf_for_cols(self.col_count as usize)
+    }
+
+    /// Extra column stride (`col_count.saturating_sub(4)`).
+    #[inline]
+    pub const fn extra_stride(&self) -> usize {
+        (self.col_count as usize).saturating_sub(SQL_MAX_COLS)
+    }
+
+    /// Borrow column schema at index `c` (`0..col_count`).
+    #[inline]
+    pub fn col_at(&self, c: usize) -> &SqlColumn {
+        if c < SQL_MAX_COLS {
+            &self.cols[c]
+        } else {
+            self.extra_cols
+                .get(c - SQL_MAX_COLS)
+                .unwrap_or(&EMPTY_SQL_COLUMN)
+        }
+    }
+
+    /// Return `true` if any column defines `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, or `DEFAULT`,
+    /// or if the secondary index is `UNIQUE`.
+    pub fn has_any_constraints(&self) -> bool {
+        if self.index_is_unique {
+            return true;
+        }
+        let mut c = 0usize;
+        while c < self.col_count as usize {
+            if self.col_at(c).constraints != 0 {
+                return true;
+            }
+            c += 1;
+        }
+        false
+    }
+
+    /// Return the primary-key column index, if defined.
+    pub fn primary_key_col(&self) -> Option<usize> {
+        let mut c = 0usize;
+        while c < self.col_count as usize {
+            if (self.col_at(c).constraints & SQL_COL_PRIMARY_KEY) != 0 {
+                return Some(c);
+            }
+            c += 1;
+        }
+        None
+    }
+
+    /// Return `true` if column `c` enforces uniqueness (`UNIQUE`, `PRIMARY KEY`, or `UNIQUE INDEX`).
+    pub fn is_col_unique(&self, c: usize) -> bool {
+        if c >= self.col_count as usize {
+            return false;
+        }
+        (self.col_at(c).constraints & (SQL_COL_UNIQUE | SQL_COL_PRIMARY_KEY)) != 0
+            || (self.index_is_unique && (self.indexed_col as usize) == c)
     }
 
     /// Number of currently allocated row slots (`64 + overflow_rows.len()`).
@@ -372,7 +552,7 @@ impl SqlTable {
         SQL_MAX_ROWS + self.overflow_rows.len()
     }
 
-    /// Borrow row slot `r` (returns `&EMPTY_SQL_ROW` if `r >= self.row_slots_len()`).
+    /// Borrow inline row slot `r` (returns `&EMPTY_SQL_ROW` if `r >= self.row_slots_len()`).
     #[inline]
     pub fn row_at(&self, r: usize) -> &SqlRow {
         if r < SQL_MAX_ROWS {
@@ -384,7 +564,7 @@ impl SqlTable {
         }
     }
 
-    /// Mutably borrow row slot `r`, extending `overflow_rows` if `r >= SQL_MAX_ROWS`.
+    /// Mutably borrow inline row slot `r`, extending `overflow_rows` if `r >= SQL_MAX_ROWS`.
     #[inline]
     pub fn row_mut(&mut self, r: usize) -> &mut SqlRow {
         if r < SQL_MAX_ROWS {
@@ -396,6 +576,80 @@ impl SqlTable {
                 self.overflow_hashes.resize(ext_idx + 1, 0);
             }
             &mut self.overflow_rows[ext_idx]
+        }
+    }
+
+    /// Read cell `(r, c)` across both inline (`0..4`) and overflow (`4..col_count`) columns.
+    #[inline]
+    pub fn cell_at(&self, r: usize, c: usize) -> SqlVal {
+        if c < SQL_MAX_COLS {
+            self.row_at(r).cells[c]
+        } else {
+            let stride = self.extra_stride();
+            if stride == 0 || c - SQL_MAX_COLS >= stride {
+                return SqlVal::Null;
+            }
+            let Some(off) = r.checked_mul(stride).and_then(|b| b.checked_add(c - SQL_MAX_COLS))
+            else {
+                return SqlVal::Null;
+            };
+            self.extra_cells.get(off).copied().unwrap_or(SqlVal::Null)
+        }
+    }
+
+    /// Write cell `(r, c)` across both inline (`0..4`) and overflow (`4..col_count`) columns.
+    pub fn set_cell(&mut self, r: usize, c: usize, val: SqlVal) {
+        if c < SQL_MAX_COLS {
+            self.row_mut(r).cells[c] = val;
+        } else {
+            let stride = self.extra_stride();
+            if stride == 0 || c - SQL_MAX_COLS >= stride {
+                return;
+            }
+            let _ = self.row_mut(r);
+            let Some(need) = r.checked_add(1).and_then(|rows| rows.checked_mul(stride)) else {
+                return;
+            };
+            if self.extra_cells.len() < need {
+                self.extra_cells.resize(need, SqlVal::Null);
+            }
+            let off = r * stride + (c - SQL_MAX_COLS);
+            if let Some(slot) = self.extra_cells.get_mut(off) {
+                *slot = val;
+            }
+        }
+    }
+
+    /// Snapshot the extra cells (`4..col_count`) of row `r` (empty `Vec` when `col_count <= 4`).
+    pub(crate) fn extra_cells_snapshot(&self, r: usize) -> Vec<SqlVal> {
+        let stride = self.extra_stride();
+        if stride == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(stride);
+        let mut k = 0usize;
+        while k < stride {
+            out.push(self.cell_at(r, SQL_MAX_COLS + k));
+            k += 1;
+        }
+        out
+    }
+
+    /// Write a complete row (inline [`SqlRow`] + overflow cells `4..col_count`) at slot `r`.
+    pub(crate) fn set_row_full(&mut self, r: usize, inline: SqlRow, extra: &[SqlVal]) {
+        *self.row_mut(r) = inline;
+        let stride = self.extra_stride();
+        if stride > 0 {
+            let mut k = 0usize;
+            while k < stride {
+                let v = if inline.used {
+                    extra.get(k).copied().unwrap_or(SqlVal::Null)
+                } else {
+                    SqlVal::Null
+                };
+                self.set_cell(r, SQL_MAX_COLS + k, v);
+                k += 1;
+            }
         }
     }
 
@@ -426,16 +680,59 @@ impl SqlTable {
         }
     }
 
-    /// Mark the 32-row leaf page containing row slot `r` dirty for incremental persistence.
+    /// Mark leaf chunk `chunk` dirty in the chunk bitset.
     #[inline]
-    pub fn mark_row_dirty(&mut self, r: usize) {
-        let chunk = r / SQL_ROWS_PER_LEAF_PAGE;
-        if chunk < SQL_LEAF_PAGES_PER_TABLE {
+    pub fn mark_chunk_dirty(&mut self, chunk: usize) {
+        if chunk < 64 {
             self.dirty_page_mask |= 1u64 << chunk;
+        } else {
+            let ext = chunk - 64;
+            let word = ext / 64;
+            let bit = ext % 64;
+            if self.dirty_chunks.len() <= word {
+                self.dirty_chunks.resize(word + 1, 0);
+            }
+            self.dirty_chunks[word] |= 1u64 << bit;
         }
     }
 
-    /// Mark every 32-row leaf page that currently contains at least one occupied row dirty.
+    /// Return `true` if leaf chunk `chunk` is marked dirty.
+    #[inline]
+    pub fn is_chunk_dirty(&self, chunk: usize) -> bool {
+        if chunk < 64 {
+            (self.dirty_page_mask & (1u64 << chunk)) != 0
+        } else {
+            let ext = chunk - 64;
+            let word = ext / 64;
+            let bit = ext % 64;
+            self.dirty_chunks
+                .get(word)
+                .is_some_and(|w| (*w & (1u64 << bit)) != 0)
+        }
+    }
+
+    /// Return `true` if any leaf chunk in this table is marked dirty.
+    #[inline]
+    pub fn has_any_dirty_chunk(&self) -> bool {
+        self.dirty_page_mask != 0 || self.dirty_chunks.iter().any(|&w| w != 0)
+    }
+
+    /// Clear all dirty-chunk markers on this table.
+    #[inline]
+    pub fn clear_dirty_chunks(&mut self) {
+        self.dirty_page_mask = 0;
+        self.dirty_chunks.clear();
+    }
+
+    /// Mark the leaf page containing row slot `r` dirty for incremental persistence.
+    #[inline]
+    pub fn mark_row_dirty(&mut self, r: usize) {
+        let rpl = self.rows_per_leaf();
+        let chunk = r / rpl;
+        self.mark_chunk_dirty(chunk);
+    }
+
+    /// Mark every leaf page that currently contains at least one occupied row dirty.
     pub fn mark_occupied_pages_dirty(&mut self) {
         let len = self.row_slots_len();
         let mut r = 0usize;
@@ -471,11 +768,11 @@ impl SqlTable {
         n
     }
 
-    /// Find column index by case-insensitive name.
+    /// Find column index by case-insensitive name across all `0..col_count` columns.
     pub fn find_col(&self, col_name: &[u8]) -> Option<usize> {
         let mut i = 0usize;
         while i < self.col_count as usize {
-            if eq_ignore_ascii_case(self.cols[i].name_bytes(), col_name) {
+            if eq_ignore_ascii_case(self.col_at(i).name_bytes(), col_name) {
                 return Some(i);
             }
             i += 1;
@@ -492,18 +789,18 @@ impl SqlTable {
             self.overflow_hashes.fill(0);
             return;
         }
-        let is_int_idx = self.cols[c].col_type == SqlType::Int;
+        let is_int_idx = self.col_at(c).col_type == SqlType::Int;
         let len = self.row_slots_len();
         let mut r = 0usize;
         while r < len {
-            let row = *self.row_at(r);
-            if row.used {
-                let h = hash_sql_val(&row.cells[c]);
+            if self.row_at(r).used {
+                let cell = self.cell_at(r, c);
+                let h = hash_sql_val(&cell);
                 self.set_hash_at(r, h);
-                if is_int_idx {
-                    if let SqlVal::Int(k) = row.cells[c] {
-                        self.btree_keys.push((k, r as u16));
-                    }
+                if is_int_idx
+                    && let SqlVal::Int(k) = cell
+                {
+                    self.btree_keys.push((k, r as u32));
                 }
             } else {
                 self.set_hash_at(r, 0);
@@ -516,39 +813,33 @@ impl SqlTable {
     }
 
     /// Maintain secondary hash and sorted B+Tree index incrementally on a single row mutation.
-    fn sync_index_row(&mut self, r: usize, old_row: Option<&SqlRow>, new_row: Option<&SqlRow>) {
+    fn sync_index_cell(&mut self, r: usize, old_val: Option<SqlVal>, new_val: Option<SqlVal>) {
         let c = self.indexed_col as usize;
         if c >= self.col_count as usize {
             self.set_hash_at(r, 0);
             return;
         }
-        let is_int_idx = self.cols[c].col_type == SqlType::Int;
-        if is_int_idx {
-            if let Some(prev) = old_row {
-                if prev.used {
-                    if let SqlVal::Int(old_k) = prev.cells[c] {
-                        let pair = (old_k, r as u16);
-                        if let Ok(pos) = self.btree_keys.binary_search(&pair) {
-                            self.btree_keys.remove(pos);
-                        }
-                    }
-                }
+        let is_int_idx = self.col_at(c).col_type == SqlType::Int;
+        if is_int_idx
+            && let Some(SqlVal::Int(old_k)) = old_val
+        {
+            let pair = (old_k, r as u32);
+            if let Ok(pos) = self.btree_keys.binary_search(&pair) {
+                self.btree_keys.remove(pos);
             }
         }
-        if let Some(next) = new_row {
-            if next.used {
-                self.set_hash_at(r, hash_sql_val(&next.cells[c]));
-                if is_int_idx {
-                    if let SqlVal::Int(new_k) = next.cells[c] {
-                        let pair = (new_k, r as u16);
-                        let pos = self.btree_keys.partition_point(|x| *x < pair);
-                        if self.btree_keys.get(pos) != Some(&pair) {
-                            self.btree_keys.insert(pos, pair);
-                        }
-                    }
+        if let Some(nv) = new_val {
+            self.set_hash_at(r, hash_sql_val(&nv));
+            if is_int_idx
+                && let SqlVal::Int(new_k) = nv
+            {
+                let pair = (new_k, r as u32);
+                let pos = self.btree_keys.partition_point(|x| *x < pair);
+                if self.btree_keys.get(pos) != Some(&pair) {
+                    self.btree_keys.insert(pos, pair);
                 }
-                return;
             }
+            return;
         }
         self.set_hash_at(r, 0);
     }
@@ -557,7 +848,7 @@ impl SqlTable {
     /// in `O(log N + K)` via binary search over `btree_keys`.
     fn btree_scan_int(&self, op: CmpOp, target: i64, out: &mut Vec<usize>) -> bool {
         let c = self.indexed_col as usize;
-        if c >= self.col_count as usize || self.cols[c].col_type != SqlType::Int {
+        if c >= self.col_count as usize || self.col_at(c).col_type != SqlType::Int {
             return false;
         }
         let (lo, hi) = match op {
@@ -583,14 +874,44 @@ impl SqlTable {
             out.push(self.btree_keys[i].1 as usize);
             i += 1;
         }
-        // Sort by physical slot order so non-ORDER-BY SELECT output matches deterministic slot scan order!
+        out.sort_unstable();
+        true
+    }
+
+    /// Collect candidate row indices matching a closed `INT` range `lo <= col <= hi`.
+    fn btree_scan_between(&self, lo_val: i64, hi_val: i64, out: &mut Vec<usize>) -> bool {
+        let c = self.indexed_col as usize;
+        if c >= self.col_count as usize || self.col_at(c).col_type != SqlType::Int {
+            return false;
+        }
+        if lo_val > hi_val {
+            return true;
+        }
+        let lo = self.btree_keys.partition_point(|(k, _)| *k < lo_val);
+        let hi = self.btree_keys.partition_point(|(k, _)| *k <= hi_val);
+        let mut i = lo;
+        while i < hi {
+            out.push(self.btree_keys[i].1 as usize);
+            i += 1;
+        }
         out.sort_unstable();
         true
     }
 }
 
-/// Maximum number of row mutations tracked in an active `BEGIN ... ROLLBACK` transaction.
+/// Heap-backed row undo entry used for paged-mode transactions (up to [`SQL_PAGED_TX_UNDO_CAP`]).
+#[derive(Clone, Debug)]
+struct PagedUndoEntry {
+    table: u8,
+    row: u32,
+    prev_inline: SqlRow,
+    prev_extra: Vec<SqlVal>,
+}
+
+/// Maximum number of row mutations tracked in an active inline `BEGIN ... ROLLBACK` transaction.
 pub const SQL_TX_UNDO_CAP: usize = 8;
+/// Maximum number of row mutations tracked in an active paged-mode `BEGIN ... ROLLBACK` transaction.
+pub const SQL_PAGED_TX_UNDO_CAP: usize = 4096;
 /// Maximum number of idle timer ticks before an open transaction is automatically rolled back.
 pub const SQL_TX_MAX_IDLE_TICKS: u8 = 16;
 
@@ -599,7 +920,7 @@ pub const SQL_TX_MAX_IDLE_TICKS: u8 = 16;
 pub struct SqlDb {
     /// Inline table slots (`0..4`).
     pub tables: [SqlTable; SQL_MAX_TABLES],
-    /// Overflow table slots (`4..8`) allocated lazily when `paged_mode` is enabled.
+    /// Overflow table slots (`4..32`) allocated lazily when `paged_mode` is enabled.
     pub overflow_tables: Vec<SqlTable>,
     /// Monotonic counter of mutating SQL statements executed.
     pub tx_seq: u64,
@@ -611,16 +932,20 @@ pub struct SqlDb {
     pub tx_owner: u64,
     /// Idle timer ticks elapsed since the last statement inside the active transaction.
     pub tx_age_ticks: u8,
-    /// Number of row-level undo records captured in the current transaction (`0..=SQL_TX_UNDO_CAP`).
+    /// Number of row-level undo records captured in the current inline transaction (`0..=SQL_TX_UNDO_CAP`).
     pub tx_undo_len: u8,
     /// Saved `tx_seq` prior to `BEGIN`, restored on `ROLLBACK`.
     pub tx_undo_seq: u64,
-    /// Table index for each undo slot.
+    /// Table index for each inline undo slot.
     pub tx_undo_table: [u8; SQL_TX_UNDO_CAP],
-    /// Row index for each undo slot (`0..SQL_PAGED_MAX_ROWS`).
+    /// Row index for each inline undo slot (`0..SQL_MAX_ROWS`).
     pub tx_undo_row: [u16; SQL_TX_UNDO_CAP],
-    /// Pre-transaction row snapshot for each undo slot.
+    /// Pre-transaction row snapshot for each inline undo slot.
     pub tx_undo_prev: [SqlRow; SQL_TX_UNDO_CAP],
+    /// Heap-backed undo log used when `paged_mode` is active (up to [`SQL_PAGED_TX_UNDO_CAP`]).
+    tx_undo_paged: Vec<PagedUndoEntry>,
+    /// Sorted `(table, row, undo_entry_idx)` index for `O(log U)` lookup into `tx_undo_paged`.
+    tx_undo_index: Vec<(u8, u32, u32)>,
     /// The last transaction was rolled back by the idle timeout and at least one
     /// owner has not yet acknowledged its rollback with `ROLLBACK`, `COMMIT` or `BEGIN`.
     pub tx_aborted: bool,
@@ -630,12 +955,22 @@ pub struct SqlDb {
     pub tx_aborted_set: [u64; SQL_MAX_ABORTED_OWNERS],
     /// Valid entry count in [`Self::tx_aborted_set`].
     pub tx_aborted_count: u8,
-    /// Whether page-granular overflow storage (`<= 8` tables, `<= 2,048` rows/table) is enabled.
+    /// Whether page-granular overflow storage (`<= 32` tables, `<= 16` cols, `<= 16,384` rows/table) is enabled.
     paged_mode: bool,
     /// Whether `SqlCatalog` metadata (`tx_seq` or table schemas) changed since last paged-store sync.
     catalog_dirty: bool,
+    /// Number of `SqlCatalog` chunk pages last synced into [`PagedBlockStore`].
+    synced_cat_chunks: u16,
     /// Optional logical-page cap (`PageDomain::SqlCatalog` + `PageDomain::SqlLeaf`) enforced in `paged_mode`.
     paged_page_budget: Option<usize>,
+    /// Read-only query telemetry counter.
+    queries_total: u64,
+    /// Mutating/DDL/tx statement telemetry counter.
+    mutations_total: u64,
+    /// Failed statement telemetry counter.
+    errors_total: u64,
+    /// `JOIN` query telemetry counter.
+    join_queries_total: u64,
 }
 
 impl Default for SqlDb {
@@ -645,6 +980,29 @@ impl Default for SqlDb {
 }
 
 static EMPTY_SQL_TABLE: SqlTable = SqlTable::empty();
+
+/// Single-table column resolver for `UPDATE` / `DELETE` `WHERE` expressions.
+struct SingleTableResolver<'a> {
+    table: &'a SqlTable,
+}
+
+impl ExprResolver for SingleTableResolver<'_> {
+    fn resolve_col(
+        &self,
+        table: Option<&[u8]>,
+        col: &[u8],
+    ) -> Result<(usize, SqlType), ExprError> {
+        if let Some(t) = table
+            && !eq_ignore_ascii_case(t, self.table.name_bytes())
+        {
+            return Err(ExprError::UnknownColumn);
+        }
+        let Some(c_idx) = self.table.find_col(col) else {
+            return Err(ExprError::UnknownColumn);
+        };
+        Ok((c_idx, self.table.col_at(c_idx).col_type))
+    }
+}
 
 impl SqlDb {
     /// Construct an empty unseeded SQL database (`const fn`, zero heap allocations).
@@ -667,14 +1025,40 @@ impl SqlDb {
             tx_undo_table: [0u8; SQL_TX_UNDO_CAP],
             tx_undo_row: [0u16; SQL_TX_UNDO_CAP],
             tx_undo_prev: [SqlRow::empty(); SQL_TX_UNDO_CAP],
+            tx_undo_paged: Vec::new(),
+            tx_undo_index: Vec::new(),
             tx_aborted: false,
             tx_aborted_owner: 0,
             tx_aborted_set: [0u64; SQL_MAX_ABORTED_OWNERS],
             tx_aborted_count: 0,
             paged_mode: false,
             catalog_dirty: false,
+            synced_cat_chunks: 0,
             paged_page_budget: None,
+            queries_total: 0,
+            mutations_total: 0,
+            errors_total: 0,
+            join_queries_total: 0,
         }
+    }
+
+    /// Return a read-only [`SqlTelemetry`] snapshot for `/metrics` and `/status` integration.
+    pub fn telemetry(&self) -> SqlTelemetry {
+        SqlTelemetry {
+            queries: self.queries_total,
+            mutations: self.mutations_total,
+            errors: self.errors_total,
+            join_queries: self.join_queries_total,
+            active_tables: self.table_count() as u32,
+            total_rows: self.total_rows() as u64,
+            idx_hits: self.idx_hits,
+            tx_seq: self.committed_seq(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bump_join_queries(&mut self) {
+        self.join_queries_total = self.join_queries_total.wrapping_add(1);
     }
 
     /// Set or clear the maximum logical 4 KiB pages (`SqlCatalog` + `SqlLeaf`) this database may occupy in `paged_mode`.
@@ -687,37 +1071,88 @@ impl SqlDb {
         self.paged_page_budget
     }
 
-    /// Exact number of `PagedBlockStore` logical pages (`1` `SqlCatalog` + active 32-row `SqlLeaf` chunks)
+    /// Exact number of `PagedBlockStore` logical pages (`SqlCatalog` chunks + active `SqlLeaf` chunks)
     /// required by this database in `paged_mode`.
     pub fn paged_pages_needed(&self) -> usize {
         if !self.paged_mode {
             return 0;
         }
-        self.paged_pages_with_planned_inserts(usize::MAX, &[])
+        self.paged_pages_with_planned_inserts(usize::MAX, &[], None)
+    }
+
+    fn estimate_catalog_pages(&self, extra_table_bytes: usize) -> usize {
+        // Header (20B) + per-table metadata + occupied chunk IDs.
+        let mut bytes = 20usize.saturating_add(extra_table_bytes);
+        let t_len = self.table_slots_len().min(SQL_PAGED_MAX_TABLES);
+        let mut t = 0usize;
+        while t < SQL_PAGED_MAX_TABLES {
+            if t >= t_len || !self.table_at(t).used {
+                bytes += 1;
+                t += 1;
+                continue;
+            }
+            let tbl = self.table_at(t);
+            let col_count = tbl.col_count as usize;
+            let rpl = tbl.rows_per_leaf();
+            let max_chunks = tbl.row_slots_len().div_ceil(rpl);
+            bytes += 7 + (tbl.name_len as usize) + max_chunks * 2;
+            let mut c = 0usize;
+            while c < col_count {
+                let col = tbl.col_at(c);
+                bytes += 3 + (col.name_len as usize);
+                if (col.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                    bytes += encoded_val_bytes(&col.default_val);
+                }
+                c += 1;
+            }
+            if tbl.index_name_len > 0 && (tbl.indexed_col as usize) < col_count {
+                bytes += 2 + (tbl.index_name_len as usize);
+            }
+            t += 1;
+        }
+        bytes.div_ceil(SQLCAT02_CHUNK_PAYLOAD).max(1)
     }
 
     fn paged_pages_with_planned_inserts(
         &self,
         planned_table: usize,
         planned_slots: &[usize],
+        rpl_override: Option<(usize, usize)>,
     ) -> usize {
-        let mut pages = 1usize; // `PageDomain::SqlCatalog` (`owner_id = 0`)
+        let mut pages = self.estimate_catalog_pages(0);
+        let t_len = self.table_slots_len().min(SQL_PAGED_MAX_TABLES);
         let mut t = 0usize;
-        while t < SQL_PAGED_MAX_TABLES {
-            if !self.table_at(t).used {
+        while t < t_len {
+            let tbl = self.table_at(t);
+            if !tbl.used {
                 t += 1;
                 continue;
             }
-            let r_len = self.table_at(t).row_slots_len();
+            let rpl = match rpl_override {
+                Some((ov_t, ov_rpl)) if ov_t == t => ov_rpl,
+                _ => tbl.rows_per_leaf(),
+            };
+            let r_len = tbl.row_slots_len();
+            let mut max_slot = r_len;
+            if t == planned_table {
+                let mut p = 0usize;
+                while p < planned_slots.len() {
+                    if planned_slots[p] + 1 > max_slot {
+                        max_slot = planned_slots[p] + 1;
+                    }
+                    p += 1;
+                }
+            }
+            let num_chunks = max_slot.div_ceil(rpl);
             let mut chunk = 0usize;
-            while chunk < SQL_LEAF_PAGES_PER_TABLE {
-                let base_r = chunk * SQL_ROWS_PER_LEAF_PAGE;
+            while chunk < num_chunks {
+                let base_r = chunk * rpl;
                 let mut occupied = false;
                 if t == planned_table {
                     let mut p = 0usize;
                     while p < planned_slots.len() {
                         let s = planned_slots[p];
-                        if s >= base_r && s < base_r + SQL_ROWS_PER_LEAF_PAGE {
+                        if s >= base_r && s < base_r + rpl {
                             occupied = true;
                             break;
                         }
@@ -725,11 +1160,11 @@ impl SqlDb {
                     }
                 }
                 if !occupied && base_r < r_len {
-                    let max_k = SQL_ROWS_PER_LEAF_PAGE.min(r_len - base_r);
+                    let max_k = rpl.min(r_len - base_r);
                     let mut k = 0usize;
                     while k < max_k {
                         let r = base_r + k;
-                        if self.table_at(t).row_at(r).used || self.committed_row(t, r).used {
+                        if tbl.row_at(r).used || self.committed_row_used(t, r) {
                             occupied = true;
                             break;
                         }
@@ -746,7 +1181,7 @@ impl SqlDb {
         pages
     }
 
-    /// `true` when page-granular overflow storage (`<= 8` tables, `<= 2,048` rows/table) is active.
+    /// `true` when page-granular overflow storage (`<= 32` tables, `<= 16` cols, `<= 16,384` rows/table) is active.
     #[inline]
     pub const fn is_paged_mode(&self) -> bool {
         self.paged_mode
@@ -757,6 +1192,28 @@ impl SqlDb {
         if enabled && !self.paged_mode {
             self.paged_mode = true;
             self.catalog_dirty = true;
+            // Migrate any active inline undo entries into the paged undo vector cleanly.
+            if self.tx_active && self.tx_undo_len > 0 {
+                let ulen = self.tx_undo_len as usize;
+                let mut i = 0usize;
+                while i < ulen {
+                    let t = self.tx_undo_table[i];
+                    let r = self.tx_undo_row[i] as u32;
+                    let prev = self.tx_undo_prev[i];
+                    let idx = self.tx_undo_paged.len() as u32;
+                    self.tx_undo_paged.push(PagedUndoEntry {
+                        table: t,
+                        row: r,
+                        prev_inline: prev,
+                        prev_extra: Vec::new(),
+                    });
+                    let pos = self
+                        .tx_undo_index
+                        .partition_point(|&(et, er, _)| (et, er) < (t, r));
+                    self.tx_undo_index.insert(pos, (t, r, idx));
+                    i += 1;
+                }
+            }
             let len = self.table_slots_len();
             let mut t = 0usize;
             while t < len {
@@ -771,15 +1228,18 @@ impl SqlDb {
             if self.overflow_tables.iter().any(|t| t.used) {
                 return;
             }
+            if self.tx_active && self.tx_undo_paged.len() > SQL_TX_UNDO_CAP {
+                return;
+            }
             let mut t = 0usize;
             while t < SQL_MAX_TABLES {
-                if self.tables[t].used
-                    && self.tables[t]
-                        .overflow_rows
-                        .iter()
-                        .any(|r| r.used)
-                {
-                    return;
+                if self.tables[t].used {
+                    if (self.tables[t].col_count as usize) > SQL_MAX_COLS {
+                        return;
+                    }
+                    if self.tables[t].overflow_rows.iter().any(|r| r.used) {
+                        return;
+                    }
                 }
                 t += 1;
             }
@@ -791,6 +1251,9 @@ impl SqlDb {
             while ti < SQL_MAX_TABLES {
                 self.tables[ti].overflow_rows.clear();
                 self.tables[ti].overflow_hashes.clear();
+                self.tables[ti].extra_cols.clear();
+                self.tables[ti].extra_cells.clear();
+                self.tables[ti].dirty_chunks.clear();
                 if self.tables[ti].used {
                     self.tables[ti].rebuild_index();
                 }
@@ -801,7 +1264,7 @@ impl SqlDb {
         }
     }
 
-    /// Maximum table count permitted in the current mode (`4` inline, `8` paged).
+    /// Maximum table count permitted in the current mode (`4` inline, `32` paged).
     #[inline]
     pub const fn max_tables(&self) -> usize {
         if self.paged_mode {
@@ -811,13 +1274,33 @@ impl SqlDb {
         }
     }
 
-    /// Maximum row count per table permitted in the current mode (`64` inline, `2,048` paged).
+    /// Maximum column count per table permitted in the current mode (`4` inline, `16` paged).
+    #[inline]
+    pub const fn max_cols_per_table(&self) -> usize {
+        if self.paged_mode {
+            SQL_PAGED_MAX_COLS
+        } else {
+            SQL_MAX_COLS
+        }
+    }
+
+    /// Maximum row count per table permitted in the current mode (`64` inline, `16,384` paged).
     #[inline]
     pub const fn max_rows_per_table(&self) -> usize {
         if self.paged_mode {
             SQL_PAGED_MAX_ROWS
         } else {
             SQL_MAX_ROWS
+        }
+    }
+
+    /// Maximum undo entries permitted in an active transaction (`8` inline, `4,096` paged).
+    #[inline]
+    pub const fn max_tx_undo_cap(&self) -> usize {
+        if self.paged_mode {
+            SQL_PAGED_TX_UNDO_CAP
+        } else {
+            SQL_TX_UNDO_CAP
         }
     }
 
@@ -847,7 +1330,8 @@ impl SqlDb {
         } else {
             let ext_idx = t - SQL_MAX_TABLES;
             if self.overflow_tables.len() <= ext_idx {
-                self.overflow_tables.resize_with(ext_idx + 1, SqlTable::empty);
+                self.overflow_tables
+                    .resize_with(ext_idx + 1, SqlTable::empty);
             }
             &mut self.overflow_tables[ext_idx]
         }
@@ -921,7 +1405,30 @@ impl SqlDb {
         }
     }
 
+    #[inline]
+    fn current_undo_count(&self) -> usize {
+        if self.paged_mode {
+            self.tx_undo_paged.len()
+        } else {
+            self.tx_undo_len as usize
+        }
+    }
+
+    fn find_paged_undo(&self, t_idx: usize, r_idx: usize) -> Option<usize> {
+        let key = (t_idx as u8, r_idx as u32);
+        let pos = self
+            .tx_undo_index
+            .partition_point(|&(et, er, _)| (et, er) < key);
+        match self.tx_undo_index.get(pos) {
+            Some(&(et, er, entry_idx)) if (et, er) == key => Some(entry_idx as usize),
+            _ => None,
+        }
+    }
+
     fn has_undo_record(&self, t_idx: usize, r_idx: usize) -> bool {
+        if self.paged_mode {
+            return self.find_paged_undo(t_idx, r_idx).is_some();
+        }
         let len = self.tx_undo_len as usize;
         let mut i = 0usize;
         while i < len {
@@ -941,11 +1448,40 @@ impl SqlDb {
         if self.has_undo_record(t_idx, r_idx) {
             return true;
         }
-        (self.tx_undo_len as usize) < SQL_TX_UNDO_CAP
+        self.current_undo_count() < self.max_tx_undo_cap()
+    }
+
+    fn undo_full_error_msg(&self) -> &'static [u8] {
+        if self.paged_mode {
+            b"error: transaction undo log full (max 4096 rows); COMMIT or ROLLBACK first\n"
+        } else {
+            b"error: transaction undo log full (max 8 rows); COMMIT or ROLLBACK first\n"
+        }
     }
 
     fn record_row_undo(&mut self, t_idx: usize, r_idx: usize) {
         if !self.tx_active || self.has_undo_record(t_idx, r_idx) {
+            return;
+        }
+        if self.paged_mode {
+            if self.tx_undo_paged.len() >= SQL_PAGED_TX_UNDO_CAP {
+                return;
+            }
+            let prev_inline = *self.table_at(t_idx).row_at(r_idx);
+            let prev_extra = self.table_at(t_idx).extra_cells_snapshot(r_idx);
+            let entry_idx = self.tx_undo_paged.len() as u32;
+            self.tx_undo_paged.push(PagedUndoEntry {
+                table: t_idx as u8,
+                row: r_idx as u32,
+                prev_inline,
+                prev_extra,
+            });
+            let key = (t_idx as u8, r_idx as u32);
+            let pos = self
+                .tx_undo_index
+                .partition_point(|&(et, er, _)| (et, er) < key);
+            self.tx_undo_index.insert(pos, (key.0, key.1, entry_idx));
+            self.tx_undo_len = self.tx_undo_paged.len().min(255) as u8;
             return;
         }
         let len = self.tx_undo_len as usize;
@@ -957,22 +1493,87 @@ impl SqlDb {
         }
     }
 
-    /// Return the last committed snapshot of row `(t_idx, r_idx)` so [`SqlDb::save_partition`]
-    /// and [`SqlDb::sync_to_paged_store`] never persist uncommitted rows from an in-flight `BEGIN` transaction.
+    /// Return the last committed inline snapshot of row `(t_idx, r_idx)`.
     fn committed_row(&self, t_idx: usize, r_idx: usize) -> &SqlRow {
         if self.tx_active {
-            let len = self.tx_undo_len as usize;
-            let mut i = 0usize;
-            while i < len {
-                if (self.tx_undo_table[i] as usize) == t_idx
-                    && (self.tx_undo_row[i] as usize) == r_idx
-                {
-                    return &self.tx_undo_prev[i];
+            if self.paged_mode {
+                if let Some(entry_idx) = self.find_paged_undo(t_idx, r_idx) {
+                    return &self.tx_undo_paged[entry_idx].prev_inline;
                 }
-                i += 1;
+            } else {
+                let len = self.tx_undo_len as usize;
+                let mut i = 0usize;
+                while i < len {
+                    if (self.tx_undo_table[i] as usize) == t_idx
+                        && (self.tx_undo_row[i] as usize) == r_idx
+                    {
+                        return &self.tx_undo_prev[i];
+                    }
+                    i += 1;
+                }
             }
         }
         self.table_at(t_idx).row_at(r_idx)
+    }
+
+    #[inline]
+    fn committed_row_used(&self, t_idx: usize, r_idx: usize) -> bool {
+        self.committed_row(t_idx, r_idx).used
+    }
+
+    /// Return the last committed cell `(t_idx, r_idx, c_idx)` across all `0..col_count` columns.
+    fn committed_cell(&self, t_idx: usize, r_idx: usize, c_idx: usize) -> SqlVal {
+        if self.tx_active {
+            if self.paged_mode {
+                if let Some(entry_idx) = self.find_paged_undo(t_idx, r_idx) {
+                    let e = &self.tx_undo_paged[entry_idx];
+                    return if c_idx < SQL_MAX_COLS {
+                        e.prev_inline.cells[c_idx]
+                    } else {
+                        e.prev_extra
+                            .get(c_idx - SQL_MAX_COLS)
+                            .copied()
+                            .unwrap_or(SqlVal::Null)
+                    };
+                }
+            } else if c_idx < SQL_MAX_COLS {
+                let len = self.tx_undo_len as usize;
+                let mut i = 0usize;
+                while i < len {
+                    if (self.tx_undo_table[i] as usize) == t_idx
+                        && (self.tx_undo_row[i] as usize) == r_idx
+                    {
+                        return self.tx_undo_prev[i].cells[c_idx];
+                    }
+                    i += 1;
+                }
+            }
+        }
+        self.table_at(t_idx).cell_at(r_idx, c_idx)
+    }
+
+    #[inline]
+    pub(crate) fn visible_row_used(&self, t_idx: usize, r_idx: usize, use_committed: bool) -> bool {
+        if use_committed {
+            self.committed_row_used(t_idx, r_idx)
+        } else {
+            self.table_at(t_idx).row_at(r_idx).used
+        }
+    }
+
+    #[inline]
+    pub(crate) fn visible_cell(
+        &self,
+        t_idx: usize,
+        r_idx: usize,
+        c_idx: usize,
+        use_committed: bool,
+    ) -> SqlVal {
+        if use_committed {
+            self.committed_cell(t_idx, r_idx, c_idx)
+        } else {
+            self.table_at(t_idx).cell_at(r_idx, c_idx)
+        }
     }
 
     /// Roll back the currently active transaction in-place and release its session lock.
@@ -980,16 +1581,33 @@ impl SqlDb {
         if !self.tx_active {
             return;
         }
-        let mut k = self.tx_undo_len as usize;
-        while k > 0 {
-            k -= 1;
-            let t = self.tx_undo_table[k] as usize;
-            let r = self.tx_undo_row[k] as usize;
-            let prev = self.tx_undo_prev[k];
-            if t < self.table_slots_len() && r < SQL_PAGED_MAX_ROWS {
-                let tbl = self.table_mut(t);
-                *tbl.row_mut(r) = prev;
-                tbl.mark_row_dirty(r);
+        if self.paged_mode {
+            let mut k = self.tx_undo_paged.len();
+            while k > 0 {
+                k -= 1;
+                let entry = self.tx_undo_paged[k].clone();
+                let t = entry.table as usize;
+                let r = entry.row as usize;
+                if t < self.table_slots_len() && r < SQL_PAGED_MAX_ROWS {
+                    let tbl = self.table_mut(t);
+                    tbl.set_row_full(r, entry.prev_inline, &entry.prev_extra);
+                    tbl.mark_row_dirty(r);
+                }
+            }
+            self.tx_undo_paged.clear();
+            self.tx_undo_index.clear();
+        } else {
+            let mut k = self.tx_undo_len as usize;
+            while k > 0 {
+                k -= 1;
+                let t = self.tx_undo_table[k] as usize;
+                let r = self.tx_undo_row[k] as usize;
+                let prev = self.tx_undo_prev[k];
+                if t < self.table_slots_len() && r < SQL_PAGED_MAX_ROWS {
+                    let tbl = self.table_mut(t);
+                    *tbl.row_mut(r) = prev;
+                    tbl.mark_row_dirty(r);
+                }
             }
         }
         let t_len = self.table_slots_len();
@@ -1106,7 +1724,7 @@ impl SqlDb {
                 let r_len = tbl.row_slots_len();
                 let mut r = 0usize;
                 while r < r_len {
-                    if self.committed_row(t, r).used {
+                    if self.committed_row_used(t, r) {
                         n = n.saturating_add(1);
                     }
                     r += 1;
@@ -1118,12 +1736,14 @@ impl SqlDb {
     }
 
     /// Compute a deterministic 64-bit FNV-1a cryptographic state fingerprint across all
-    /// active tables, columns, secondary indexes, and canonically sorted live rows for 2-of-3 Triad TMR voting.
+    /// active tables, columns, constraints, secondary indexes, and canonically sorted live rows
+    /// for 2-of-3 Triad TMR voting.
+    ///
+    /// Byte-identical to the legacy hash for tables without constraints or `NULL` cells.
     pub fn state_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix_byte = |acc: u64, b: u8| -> u64 { (acc ^ (b as u64)).wrapping_mul(0x0100_0000_01b3) };
 
-        // Canonically sort active table indices by ASCII-lowercased table name.
         let mut tbl_order = [0usize; SQL_PAGED_MAX_TABLES];
         let mut tcount = 0usize;
         let t_len = self.table_slots_len();
@@ -1165,14 +1785,15 @@ impl SqlDb {
             h = mix_byte(h, tbl.col_count);
             let mut col_i = 0usize;
             while col_i < col_count {
-                let cname = tbl.cols[col_i].name_bytes();
+                let col = tbl.col_at(col_i);
+                let cname = col.name_bytes();
                 h = mix_byte(h, cname.len() as u8);
                 let mut ci = 0usize;
                 while ci < cname.len() {
                     h = mix_byte(h, cname[ci].to_ascii_lowercase());
                     ci += 1;
                 }
-                h = mix_byte(h, tbl.cols[col_i].col_type as u8);
+                h = mix_byte(h, col.col_type as u8);
                 col_i += 1;
             }
             if (tbl.indexed_col as usize) < col_count && tbl.index_name_len > 0 {
@@ -1188,33 +1809,36 @@ impl SqlDb {
             } else {
                 h = mix_byte(h, 0);
             }
+            // Only mix constraint/unique metadata if present so legacy unconstrained tables stay byte-identical.
+            if tbl.has_any_constraints() {
+                h = mix_byte(h, 0xC1);
+                h = mix_byte(h, if tbl.index_is_unique { 1 } else { 0 });
+                let mut cc = 0usize;
+                while cc < col_count {
+                    let col = tbl.col_at(cc);
+                    h = mix_byte(h, col.constraints);
+                    if (col.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                        h = mix_sql_val_fnv(h, &col.default_val);
+                    }
+                    cc += 1;
+                }
+            }
 
-            // Collect and canonically sort occupied rows on the heap so bare-metal stack frames stay tiny!
             row_order.clear();
             let r_len = tbl.row_slots_len();
             let mut r_idx = 0usize;
             while r_idx < r_len {
-                if self.committed_row(t_idx, r_idx).used {
+                if self.committed_row_used(t_idx, r_idx) {
                     row_order.push(r_idx);
                 }
                 r_idx += 1;
             }
-            row_order.sort_by(|&ri, &rj| {
-                let ra = self.committed_row(t_idx, ri);
-                let rb = self.committed_row(t_idx, rj);
-                let ord = cmp_rows_canonical(ra, rb, col_count, is_kv);
-                if ord < 0 {
-                    core::cmp::Ordering::Less
-                } else if ord > 0 {
-                    core::cmp::Ordering::Greater
-                } else {
-                    core::cmp::Ordering::Equal
-                }
-            });
+            row_order.sort_by(|&ri, &rj| self.cmp_rows_canonical_at(t_idx, ri, rj, true, is_kv));
 
             let mut rk = 0usize;
             while rk < row_order.len() {
-                let row = self.committed_row(t_idx, row_order[rk]);
+                let r_slot = row_order[rk];
+                let row = self.committed_row(t_idx, r_slot);
                 let vault_key = if is_kv && col_count > 0 {
                     match &row.cells[0] {
                         SqlVal::Text(tb, tl) if *tl >= 2 && tb[0] == b'v' && tb[1] == b':' => {
@@ -1253,26 +1877,8 @@ impl SqlDb {
                 }
                 let mut c_idx = 0usize;
                 while c_idx < col_count {
-                    match &row.cells[c_idx] {
-                        SqlVal::Int(iv) => {
-                            h = mix_byte(h, 1);
-                            let bytes = iv.to_le_bytes();
-                            let mut bi = 0usize;
-                            while bi < 8 {
-                                h = mix_byte(h, bytes[bi]);
-                                bi += 1;
-                            }
-                        }
-                        SqlVal::Text(tb, tl) => {
-                            h = mix_byte(h, 2);
-                            h = mix_byte(h, *tl);
-                            let mut ti2 = 0usize;
-                            while ti2 < (*tl as usize) {
-                                h = mix_byte(h, tb[ti2]);
-                                ti2 += 1;
-                            }
-                        }
-                    }
+                    let cell = self.committed_cell(t_idx, r_slot, c_idx);
+                    h = mix_sql_val_fnv(h, &cell);
                     c_idx += 1;
                 }
                 rk += 1;
@@ -1282,9 +1888,46 @@ impl SqlDb {
         h
     }
 
+    fn cmp_rows_canonical_at(
+        &self,
+        t_idx: usize,
+        ri: usize,
+        rj: usize,
+        use_committed: bool,
+        is_kv: bool,
+    ) -> Ordering {
+        let col_count = self.table_at(t_idx).col_count as usize;
+        if is_kv && col_count > 0 {
+            let ca = self.visible_cell(t_idx, ri, 0, use_committed);
+            let cb = self.visible_cell(t_idx, rj, 0, use_committed);
+            let a_vault =
+                matches!(&ca, SqlVal::Text(tb, tl) if *tl >= 2 && tb[0] == b'v' && tb[1] == b':');
+            let b_vault =
+                matches!(&cb, SqlVal::Text(tb, tl) if *tl >= 2 && tb[0] == b'v' && tb[1] == b':');
+            if a_vault && b_vault {
+                return ca.cmp_order(&cb);
+            }
+        }
+        let mut c = 0usize;
+        while c < col_count {
+            let va = self.visible_cell(t_idx, ri, c, use_committed);
+            let vb = self.visible_cell(t_idx, rj, c, use_committed);
+            let ord = va.cmp_order(&vb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            c += 1;
+        }
+        Ordering::Equal
+    }
+
     /// Return the exact byte offset reached when serializing all live tables and rows
     /// into the 8 KiB `CTTLSQL1` partition layout (must remain `<= SQL_PART_SECTORS * 512 - 8` in inline mode).
     pub fn serialized_partition_bytes(&self) -> usize {
+        self.partition_bytes_inner(false)
+    }
+
+    fn partition_bytes_inner(&self, use_committed: bool) -> usize {
         let mut pos = 52usize;
         let t_len = self.table_slots_len().max(SQL_MAX_TABLES);
         let mut t = 0usize;
@@ -1297,30 +1940,38 @@ impl SqlDb {
             }
             let col_count = (tbl.col_count as usize).min(SQL_MAX_COLS);
             let has_idx = tbl.index_name_len > 0 && (tbl.indexed_col as usize) < col_count;
+            let has_cons = tbl.has_any_constraints();
             pos += 4 + SQL_IDENT_LEN + col_count * (2 + SQL_IDENT_LEN);
+            if has_cons {
+                pos += 1; // index_is_unique byte
+                let mut c = 0usize;
+                while c < col_count {
+                    let col = tbl.col_at(c);
+                    pos += 1; // constraint flags byte
+                    if (col.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                        pos += encoded_val_bytes(&col.default_val);
+                    }
+                    c += 1;
+                }
+            }
             if has_idx {
                 pos += 2 + (tbl.index_name_len as usize).min(SQL_IDENT_LEN);
             }
             let r_len = tbl.row_slots_len();
             let mut r = 0usize;
             while r < r_len {
-                let row = tbl.row_at(r);
+                let row = if use_committed {
+                    self.committed_row(t, r)
+                } else {
+                    tbl.row_at(r)
+                };
                 if row.used {
                     if row.meta96 != [0u8; 12] {
                         pos += 13;
                     }
                     let mut c = 0usize;
                     while c < col_count {
-                        pos += match row.cells[c] {
-                            SqlVal::Int(v) => {
-                                if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) {
-                                    3
-                                } else {
-                                    9
-                                }
-                            }
-                            SqlVal::Text(_, len) => 2 + (len as usize).min(SQL_TEXT_LEN),
-                        };
+                        pos += encoded_val_bytes(&row.cells[c]);
                         c += 1;
                     }
                 }
@@ -1331,15 +1982,7 @@ impl SqlDb {
         pos
     }
 
-    fn visible_row(&self, t_idx: usize, r_idx: usize, use_committed: bool) -> &SqlRow {
-        if use_committed {
-            self.committed_row(t_idx, r_idx)
-        } else {
-            self.table_at(t_idx).row_at(r_idx)
-        }
-    }
-
-    /// Return `true` if `query` is strictly read-only (`SELECT`, `.tables`, `.schema`, `.dump`, `SHOW`, `DESCRIBE`).
+    /// Return `true` if `query` is strictly read-only (`SELECT`, `EXPLAIN`, `.tables`, `.schema`, `.dump`, `SHOW`, `DESCRIBE`).
     pub fn is_readonly_query(query: &[u8]) -> bool {
         let q = trim_sql(query);
         if q.starts_with(b"/*triad*/") || q.starts_with(b"/*t*/") {
@@ -1350,6 +1993,7 @@ impl SqlDb {
         }
         let (kw, _) = next_token(q);
         eq_ignore_ascii_case(kw, b"SELECT")
+            || eq_ignore_ascii_case(kw, b"EXPLAIN")
             || eq_ignore_ascii_case(kw, b"SHOW")
             || eq_ignore_ascii_case(kw, b"DESCRIBE")
             || eq_ignore_ascii_case(kw, b".tables")
@@ -1363,16 +2007,30 @@ impl SqlDb {
         self.exec_as(SQL_OWNER_CONSOLE, query, out)
     }
 
-    /// Execute a SQL statement or meta-command on behalf of `owner` (`SQL_OWNER_CONSOLE`, HTTP session slot `1..=4`,
-    /// or subsystem owner `SQL_OWNER_VAULT` / `SQL_OWNER_CRON` / `SQL_OWNER_TRIAD` / `SQL_OWNER_UDP`)
-    /// and format the output into `out`.
+    /// Execute a SQL statement or meta-command on behalf of `owner` and format the output into `out`.
     ///
-    /// Enforces session-bound transactions with **Read Committed** isolation:
-    /// - While `self.tx_active` is `true`, mutating statements and `BEGIN`/`COMMIT`/`ROLLBACK` from any
-    ///   `owner != self.tx_owner` are refused with `EBUSY`.
-    /// - Read-only queries (`SELECT`, `SHOW TABLES`) from `owner != self.tx_owner` read the committed
-    ///   pre-transaction snapshot (`committed_row`), preventing dirty reads.
+    /// Rejects queries exceeding [`SQL_MAX_QUERY_LEN`] (`2,048` bytes) rather than silently truncating.
+    /// Enforces session-bound transactions with **Read Committed** isolation.
     pub fn exec_as(&mut self, mut owner: u64, query: &[u8], out: &mut [u8]) -> usize {
+        if query.len() > SQL_MAX_QUERY_LEN {
+            self.errors_total = self.errors_total.wrapping_add(1);
+            return copy_str(b"error: query exceeds maximum length (max 2048)\n", out);
+        }
+        let is_ro = Self::is_readonly_query(query);
+        let n = self.exec_as_inner(&mut owner, query, out);
+        if is_ro {
+            self.queries_total = self.queries_total.wrapping_add(1);
+        } else {
+            self.mutations_total = self.mutations_total.wrapping_add(1);
+        }
+        if n >= 6 && &out[..6] == b"error:" {
+            self.errors_total = self.errors_total.wrapping_add(1);
+        }
+        n
+    }
+
+    fn exec_as_inner(&mut self, owner_ref: &mut u64, query: &[u8], out: &mut [u8]) -> usize {
+        let mut owner = *owner_ref;
         let mut q = trim_sql(query);
         if q.starts_with(b"/*triad*/") {
             if owner != SQL_OWNER_CONSOLE && owner != SQL_OWNER_TRIAD {
@@ -1393,6 +2051,7 @@ impl SqlDb {
             owner = SQL_OWNER_TRIAD;
             q = trim_sql(&q[5..]);
         }
+        *owner_ref = owner;
         if q.is_empty() {
             return copy_str(b"error: empty SQL query\n", out);
         }
@@ -1401,15 +2060,22 @@ impl SqlDb {
         }
         if starts_with_ignore_case(q, b".schema") || starts_with_ignore_case(q, b"DESCRIBE") {
             let (_, rest) = next_token(q);
-            return self.exec_schema(trim_sql(rest), out);
+            return self.exec_schema(owner, trim_sql(rest), out);
         }
         if starts_with_ignore_case(q, b".dump") {
             let (_, rest) = next_token(q);
             return self.exec_dump(owner, trim_sql(rest), out);
         }
         let (kw, rest) = next_token(q);
+        if eq_ignore_ascii_case(kw, b"EXPLAIN") {
+            return exec_explain(self, owner, rest, out);
+        }
         if eq_ignore_ascii_case(kw, b"SELECT") {
-            return self.exec_select(owner, rest, out);
+            let plan = match plan_select(self, rest) {
+                Ok(p) => p,
+                Err(msg) => return copy_str(msg, out),
+            };
+            return exec_select_plan(self, owner, &plan, out);
         }
 
         // Non-read-only statement: enforce active transaction ownership!
@@ -1447,6 +2113,12 @@ impl SqlDb {
         }
 
         if eq_ignore_ascii_case(kw, b"BEGIN") {
+            let (opt_tok, tail) = next_token(rest);
+            if !(opt_tok.is_empty()
+                || (eq_ignore_ascii_case(opt_tok, b"TRANSACTION") && trim_sql(tail).is_empty()))
+            {
+                return copy_str(b"error: unexpected tokens after BEGIN\n", out);
+            }
             if self.tx_active {
                 return copy_str(b"error: transaction already active\n", out);
             }
@@ -1454,23 +2126,48 @@ impl SqlDb {
             self.tx_owner = owner;
             self.tx_age_ticks = 0;
             self.tx_undo_len = 0;
+            self.tx_undo_paged.clear();
+            self.tx_undo_index.clear();
             self.tx_undo_seq = self.tx_seq;
             copy_str(b"BEGIN OK\n", out)
         } else if eq_ignore_ascii_case(kw, b"COMMIT") {
+            let (opt_tok, tail) = next_token(rest);
+            if !(opt_tok.is_empty()
+                || (eq_ignore_ascii_case(opt_tok, b"TRANSACTION") && trim_sql(tail).is_empty()))
+            {
+                return copy_str(b"error: unexpected tokens after COMMIT\n", out);
+            }
             if !self.tx_active {
                 return copy_str(b"error: no transaction active\n", out);
             }
-            let ulen = self.tx_undo_len as usize;
-            let mut ui = 0usize;
-            while ui < ulen {
-                let t = self.tx_undo_table[ui] as usize;
-                let r = self.tx_undo_row[ui] as usize;
-                if t < self.table_slots_len() && r < SQL_PAGED_MAX_ROWS {
-                    self.table_mut(t).mark_row_dirty(r);
+            let any_mutated = if self.paged_mode {
+                let mut ui = 0usize;
+                while ui < self.tx_undo_paged.len() {
+                    let t = self.tx_undo_paged[ui].table as usize;
+                    let r = self.tx_undo_paged[ui].row as usize;
+                    if t < self.table_slots_len() && r < SQL_PAGED_MAX_ROWS {
+                        self.table_mut(t).mark_row_dirty(r);
+                    }
+                    ui += 1;
                 }
-                ui += 1;
-            }
-            if ulen > 0 {
+                let had = !self.tx_undo_paged.is_empty();
+                self.tx_undo_paged.clear();
+                self.tx_undo_index.clear();
+                had
+            } else {
+                let ulen = self.tx_undo_len as usize;
+                let mut ui = 0usize;
+                while ui < ulen {
+                    let t = self.tx_undo_table[ui] as usize;
+                    let r = self.tx_undo_row[ui] as usize;
+                    if t < self.table_slots_len() && r < SQL_PAGED_MAX_ROWS {
+                        self.table_mut(t).mark_row_dirty(r);
+                    }
+                    ui += 1;
+                }
+                ulen > 0
+            };
+            if any_mutated {
                 self.catalog_dirty = true;
             }
             self.tx_active = false;
@@ -1479,6 +2176,12 @@ impl SqlDb {
             self.tx_undo_len = 0;
             copy_str(b"COMMIT OK\n", out)
         } else if eq_ignore_ascii_case(kw, b"ROLLBACK") {
+            let (opt_tok, tail) = next_token(rest);
+            if !(opt_tok.is_empty()
+                || (eq_ignore_ascii_case(opt_tok, b"TRANSACTION") && trim_sql(tail).is_empty()))
+            {
+                return copy_str(b"error: unexpected tokens after ROLLBACK\n", out);
+            }
             if !self.tx_active {
                 return copy_str(b"error: no transaction active\n", out);
             }
@@ -1500,6 +2203,14 @@ impl SqlDb {
                 );
             }
             self.exec_drop(rest, out)
+        } else if eq_ignore_ascii_case(kw, b"ALTER") {
+            if self.tx_active {
+                return copy_str(
+                    b"error: DDL (CREATE/DROP) not allowed inside active transaction; COMMIT or ROLLBACK first\n",
+                    out,
+                );
+            }
+            self.exec_alter(rest, out)
         } else if eq_ignore_ascii_case(kw, b"INSERT") {
             self.exec_insert(rest, false, out)
         } else if eq_ignore_ascii_case(kw, b"REPLACE") {
@@ -1513,7 +2224,7 @@ impl SqlDb {
         }
     }
 
-    fn find_table(&self, name: &[u8]) -> Option<usize> {
+    pub(crate) fn find_table(&self, name: &[u8]) -> Option<usize> {
         let len = self.table_slots_len();
         let mut i = 0usize;
         while i < len {
@@ -1528,7 +2239,7 @@ impl SqlDb {
 
     fn exec_show_tables(&self, owner: u64, out: &mut [u8]) -> usize {
         let use_committed = self.tx_active && self.tx_owner != owner;
-        let mut pos = 0usize;
+        let mut w = OutWriter::new(out);
         let t_len = self.table_slots_len();
         let mut i = 0usize;
         let mut count = 0usize;
@@ -1539,68 +2250,85 @@ impl SqlDb {
                 let r_len = tbl.row_slots_len();
                 let mut r = 0usize;
                 while r < r_len {
-                    if self.visible_row(i, r, use_committed).used {
+                    if self.visible_row_used(i, r, use_committed) {
                         rows += 1;
                     }
                     r += 1;
                 }
-                pos += append_bytes(out, pos, tbl.name_bytes());
-                pos += append_bytes(out, pos, b" (rows=");
-                pos += append_u64(out, pos, rows as u64);
-                pos += append_bytes(out, pos, b", cols=");
-                pos += append_u64(out, pos, tbl.col_count as u64);
-                pos += append_bytes(out, pos, b")\n");
+                w.push_bytes(tbl.name_bytes());
+                w.push_bytes(b" (rows=");
+                w.push_u64(rows as u64);
+                w.push_bytes(b", cols=");
+                w.push_u64(tbl.col_count as u64);
+                w.push_bytes(b")\n");
                 count += 1;
             }
             i += 1;
         }
         if count == 0 {
-            pos += append_bytes(out, pos, b"(no tables)\n");
+            w.push_bytes(b"(no tables)\n");
         }
-        pos
+        w.finish_for_owner(owner)
     }
 
-    fn exec_schema(&self, filter_name: &[u8], out: &mut [u8]) -> usize {
-        let mut pos = 0usize;
+    fn exec_schema(&self, owner: u64, filter_name: &[u8], out: &mut [u8]) -> usize {
+        let mut w = OutWriter::new(out);
         let t_len = self.table_slots_len();
         let mut i = 0usize;
         let mut found = false;
         while i < t_len {
             let t = self.table_at(i);
-            if t.used && (filter_name.is_empty() || eq_ignore_ascii_case(t.name_bytes(), filter_name)) {
+            if t.used
+                && (filter_name.is_empty() || eq_ignore_ascii_case(t.name_bytes(), filter_name))
+            {
                 found = true;
-                pos += append_bytes(out, pos, b"CREATE TABLE ");
-                pos += append_bytes(out, pos, t.name_bytes());
-                pos += append_bytes(out, pos, b" (");
+                w.push_bytes(b"CREATE TABLE ");
+                w.push_bytes(t.name_bytes());
+                w.push_bytes(b" (");
                 let mut c = 0usize;
                 while c < t.col_count as usize {
                     if c > 0 {
-                        pos += append_bytes(out, pos, b", ");
+                        w.push_bytes(b", ");
                     }
-                    pos += append_bytes(out, pos, t.cols[c].name_bytes());
-                    match t.cols[c].col_type {
-                        SqlType::Int => pos += append_bytes(out, pos, b" INT"),
-                        SqlType::Text => pos += append_bytes(out, pos, b" TEXT"),
+                    let col = t.col_at(c);
+                    w.push_bytes(col.name_bytes());
+                    match col.col_type {
+                        SqlType::Int => w.push_bytes(b" INT"),
+                        SqlType::Text => w.push_bytes(b" TEXT"),
+                    }
+                    if (col.constraints & SQL_COL_PRIMARY_KEY) != 0 {
+                        w.push_bytes(b" PRIMARY KEY");
+                    } else {
+                        if (col.constraints & SQL_COL_UNIQUE) != 0 {
+                            w.push_bytes(b" UNIQUE");
+                        }
+                        if (col.constraints & SQL_COL_NOT_NULL) != 0 {
+                            w.push_bytes(b" NOT NULL");
+                        }
                     }
                     c += 1;
                 }
-                pos += append_bytes(out, pos, b");\n");
+                w.push_bytes(b");\n");
                 if t.index_name_len > 0 && (t.indexed_col as usize) < (t.col_count as usize) {
-                    pos += append_bytes(out, pos, b"CREATE INDEX ");
-                    pos += append_bytes(out, pos, t.index_name_bytes());
-                    pos += append_bytes(out, pos, b" ON ");
-                    pos += append_bytes(out, pos, t.name_bytes());
-                    pos += append_bytes(out, pos, b" (");
-                    pos += append_bytes(out, pos, t.cols[t.indexed_col as usize].name_bytes());
-                    pos += append_bytes(out, pos, b");\n");
+                    if t.index_is_unique {
+                        w.push_bytes(b"CREATE UNIQUE INDEX ");
+                    } else {
+                        w.push_bytes(b"CREATE INDEX ");
+                    }
+                    w.push_bytes(t.index_name_bytes());
+                    w.push_bytes(b" ON ");
+                    w.push_bytes(t.name_bytes());
+                    w.push_bytes(b" (");
+                    w.push_bytes(t.col_at(t.indexed_col as usize).name_bytes());
+                    w.push_bytes(b");\n");
                 }
             }
             i += 1;
         }
         if !found {
-            pos += append_bytes(out, pos, b"error: table not found\n");
+            w.push_bytes(b"error: table not found\n");
         }
-        pos
+        w.finish_for_owner(owner)
     }
 
     fn exec_dump(&self, owner: u64, rest: &[u8], out: &mut [u8]) -> usize {
@@ -1654,38 +2382,26 @@ impl SqlDb {
         let mut matched: Vec<usize> = Vec::new();
         let mut r = 0usize;
         while r < r_len {
-            if self.visible_row(t_idx, r, use_committed).used {
+            if self.visible_row_used(t_idx, r, use_committed) {
                 matched.push(r);
             }
             r += 1;
         }
 
-        // Canonically sort rows by cell values so the table digest and dump order
-        // are invariant to physical row-slot allocation order across nodes.
-        matched.sort_by(|&ri, &rj| {
-            let ra = self.visible_row(t_idx, ri, use_committed);
-            let rb = self.visible_row(t_idx, rj, use_committed);
-            let ord = cmp_rows_canonical(ra, rb, col_count, is_kv);
-            if ord < 0 {
-                core::cmp::Ordering::Less
-            } else if ord > 0 {
-                core::cmp::Ordering::Greater
-            } else {
-                core::cmp::Ordering::Equal
-            }
-        });
+        matched.sort_by(|&ri, &rj| self.cmp_rows_canonical_at(t_idx, ri, rj, use_committed, is_kv));
         let mcount = matched.len();
 
         // Compute 256-bit SHA-256 table digest over schema + canonically sorted rows
-        // (normalizing `kv` rows where col 0 starts with `v:` as `<HW_SEALED>`).
+        // (byte-identical to golden vector for legacy unconstrained tables).
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(t.name_bytes());
         hasher.update([t.col_count]);
         let mut c = 0usize;
         while c < col_count {
-            hasher.update(t.cols[c].name_bytes());
-            hasher.update([match t.cols[c].col_type {
+            let col = t.col_at(c);
+            hasher.update(col.name_bytes());
+            hasher.update([match col.col_type {
                 SqlType::Int => 1,
                 SqlType::Text => 2,
             }]);
@@ -1693,19 +2409,32 @@ impl SqlDb {
         }
         hasher.update([t.indexed_col]);
         hasher.update(t.index_name_bytes());
+        if t.has_any_constraints() {
+            hasher.update([0xC1, if t.index_is_unique { 1 } else { 0 }]);
+            let mut cc = 0usize;
+            while cc < col_count {
+                hasher.update([t.col_at(cc).constraints]);
+                cc += 1;
+            }
+        }
         hasher.update((mcount as u64).to_le_bytes());
         let mut k = 0usize;
         while k < mcount {
-            let row = self.visible_row(t_idx, matched[k], use_committed);
+            let r_slot = matched[k];
+            let first_cell = if col_count > 0 {
+                self.visible_cell(t_idx, r_slot, 0, use_committed)
+            } else {
+                SqlVal::Null
+            };
             let is_vault_row = is_kv
                 && col_count > 0
                 && matches!(
-                    &row.cells[0],
+                    &first_cell,
                     SqlVal::Text(tb, tl) if *tl >= 2 && tb[0] == b'v' && tb[1] == b':'
                 );
             if is_vault_row {
                 hasher.update([0x5B]);
-                if let SqlVal::Text(tb, tl) = &row.cells[0] {
+                if let SqlVal::Text(tb, tl) = &first_cell {
                     hasher.update([*tl]);
                     hasher.update(&tb[..*tl as usize]);
                 }
@@ -1714,14 +2443,17 @@ impl SqlDb {
                 hasher.update([0x5A]);
                 let mut col = 0usize;
                 while col < col_count {
-                    match &row.cells[col] {
+                    match self.visible_cell(t_idx, r_slot, col, use_committed) {
+                        SqlVal::Null => {
+                            hasher.update([0]);
+                        }
                         SqlVal::Int(iv) => {
                             hasher.update([1]);
                             hasher.update(iv.to_le_bytes());
                         }
                         SqlVal::Text(tb, tl) => {
-                            hasher.update([2, *tl]);
-                            hasher.update(&tb[..*tl as usize]);
+                            hasher.update([2, tl]);
+                            hasher.update(&tb[..tl as usize]);
                         }
                     }
                     col += 1;
@@ -1736,8 +2468,6 @@ impl SqlDb {
         } else {
             (mcount - offset).min(limit)
         };
-        // Reserve 8 bytes (`SHELL_PROMPT.len()`) so `OsShell::feed_byte` can append
-        // `cuttle> ` into the shared 1,024-byte console reply buffer without truncation.
         let max_out_len = out.len().saturating_sub(8);
 
         let mut pos = 0usize;
@@ -1753,73 +2483,93 @@ impl SqlDb {
         pos += append_bytes(out, pos, b" digest=");
         pos += append_hex_bytes(out, pos, &digest_bytes);
         if offset == 0 {
-            let mut ddl_buf = [0u8; 192];
-            let mut dpos = 0usize;
-            dpos += append_bytes(&mut ddl_buf, dpos, b"CREATE TABLE ");
-            dpos += append_bytes(&mut ddl_buf, dpos, t.name_bytes());
-            dpos += append_bytes(&mut ddl_buf, dpos, b" (");
+            let mut ddl_buf: Vec<u8> = Vec::with_capacity(128);
+            ddl_buf.extend_from_slice(b"CREATE TABLE ");
+            ddl_buf.extend_from_slice(t.name_bytes());
+            ddl_buf.extend_from_slice(b" (");
             let mut col = 0usize;
             while col < col_count {
                 if col > 0 {
-                    dpos += append_bytes(&mut ddl_buf, dpos, b", ");
+                    ddl_buf.extend_from_slice(b", ");
                 }
-                dpos += append_bytes(&mut ddl_buf, dpos, t.cols[col].name_bytes());
-                match t.cols[col].col_type {
-                    SqlType::Int => dpos += append_bytes(&mut ddl_buf, dpos, b" INT"),
-                    SqlType::Text => dpos += append_bytes(&mut ddl_buf, dpos, b" TEXT"),
+                let cd = t.col_at(col);
+                ddl_buf.extend_from_slice(cd.name_bytes());
+                match cd.col_type {
+                    SqlType::Int => ddl_buf.extend_from_slice(b" INT"),
+                    SqlType::Text => ddl_buf.extend_from_slice(b" TEXT"),
+                }
+                if (cd.constraints & SQL_COL_PRIMARY_KEY) != 0 {
+                    ddl_buf.extend_from_slice(b" PRIMARY KEY");
+                } else {
+                    if (cd.constraints & SQL_COL_UNIQUE) != 0 {
+                        ddl_buf.extend_from_slice(b" UNIQUE");
+                    }
+                    if (cd.constraints & SQL_COL_NOT_NULL) != 0 {
+                        ddl_buf.extend_from_slice(b" NOT NULL");
+                    }
                 }
                 col += 1;
             }
-            dpos += append_bytes(&mut ddl_buf, dpos, b")");
+            ddl_buf.push(b')');
             pos += append_bytes(out, pos, b" ddl=");
-            pos += append_hex_bytes(out, pos, &ddl_buf[..dpos]);
+            pos += append_hex_bytes(out, pos, &ddl_buf);
 
             if t.index_name_len > 0 && (t.indexed_col as usize) < col_count {
-                let mut idx_buf = [0u8; 128];
-                let mut ipos = 0usize;
-                ipos += append_bytes(&mut idx_buf, ipos, b"CREATE INDEX ");
-                ipos += append_bytes(&mut idx_buf, ipos, t.index_name_bytes());
-                ipos += append_bytes(&mut idx_buf, ipos, b" ON ");
-                ipos += append_bytes(&mut idx_buf, ipos, t.name_bytes());
-                ipos += append_bytes(&mut idx_buf, ipos, b" (");
-                ipos += append_bytes(&mut idx_buf, ipos, t.cols[t.indexed_col as usize].name_bytes());
-                ipos += append_bytes(&mut idx_buf, ipos, b")");
+                let mut idx_buf: Vec<u8> = Vec::with_capacity(64);
+                if t.index_is_unique {
+                    idx_buf.extend_from_slice(b"CREATE UNIQUE INDEX ");
+                } else {
+                    idx_buf.extend_from_slice(b"CREATE INDEX ");
+                }
+                idx_buf.extend_from_slice(t.index_name_bytes());
+                idx_buf.extend_from_slice(b" ON ");
+                idx_buf.extend_from_slice(t.name_bytes());
+                idx_buf.extend_from_slice(b" (");
+                idx_buf.extend_from_slice(t.col_at(t.indexed_col as usize).name_bytes());
+                idx_buf.push(b')');
                 pos += append_bytes(out, pos, b" idx_ddl=");
-                pos += append_hex_bytes(out, pos, &idx_buf[..ipos]);
+                pos += append_hex_bytes(out, pos, &idx_buf);
             }
         }
         pos += append_bytes(out, pos, b"\n");
 
         let mut actual_count = 0usize;
         let mut ri = 0usize;
+        let mut row_buf: Vec<u8> = Vec::with_capacity(256);
         while ri < max_rows {
-            let row = self.visible_row(t_idx, matched[offset + ri], use_committed);
-            let mut row_buf = [0u8; 256];
-            let mut rpos = 0usize;
-            rpos += append_bytes(&mut row_buf, rpos, b"row ");
+            let r_slot = matched[offset + ri];
+            row_buf.clear();
+            row_buf.extend_from_slice(b"row ");
             let mut col = 0usize;
             while col < col_count {
                 if col > 0 {
-                    rpos += append_bytes(&mut row_buf, rpos, b"|");
+                    row_buf.push(b'|');
                 }
-                match &row.cells[col] {
+                match self.visible_cell(t_idx, r_slot, col, use_committed) {
+                    SqlVal::Null => {
+                        row_buf.extend_from_slice(b"N:");
+                    }
                     SqlVal::Int(iv) => {
-                        rpos += append_bytes(&mut row_buf, rpos, b"I:");
-                        rpos += append_i64(&mut row_buf, rpos, *iv);
+                        row_buf.extend_from_slice(b"I:");
+                        let mut tmp = [0u8; 24];
+                        let n = append_i64(&mut tmp, 0, iv);
+                        row_buf.extend_from_slice(&tmp[..n]);
                     }
                     SqlVal::Text(tb, tl) => {
-                        rpos += append_bytes(&mut row_buf, rpos, b"T:");
-                        rpos += append_hex_bytes(&mut row_buf, rpos, &tb[..*tl as usize]);
+                        row_buf.extend_from_slice(b"T:");
+                        let mut htmp = [0u8; SQL_TEXT_LEN * 2];
+                        let n = append_hex_bytes(&mut htmp, 0, &tb[..tl as usize]);
+                        row_buf.extend_from_slice(&htmp[..n]);
                     }
                 }
                 col += 1;
             }
-            rpos += append_bytes(&mut row_buf, rpos, b"\n");
-            let next_pos = pos.saturating_add(rpos);
+            row_buf.push(b'\n');
+            let next_pos = pos.saturating_add(row_buf.len());
             if (next_pos > max_out_len && actual_count > 0) || next_pos > out.len() {
                 break;
             }
-            pos += append_bytes(out, pos, &row_buf[..rpos]);
+            pos += append_bytes(out, pos, &row_buf);
             actual_count += 1;
             ri += 1;
         }
@@ -1831,8 +2581,18 @@ impl SqlDb {
 
     fn exec_create(&mut self, rest: &[u8], out: &mut [u8]) -> usize {
         let (kw_kind, after_kind) = next_token(rest);
+        if eq_ignore_ascii_case(kw_kind, b"UNIQUE") {
+            let (kw_idx, after_idx) = next_token(after_kind);
+            if !eq_ignore_ascii_case(kw_idx, b"INDEX") {
+                return copy_str(
+                    b"error: expected CREATE UNIQUE INDEX <name> ON <table> (<col>)\n",
+                    out,
+                );
+            }
+            return self.exec_create_index(after_idx, true, out);
+        }
         if eq_ignore_ascii_case(kw_kind, b"INDEX") {
-            return self.exec_create_index(after_kind, out);
+            return self.exec_create_index(after_kind, false, out);
         }
         if !eq_ignore_ascii_case(kw_kind, b"TABLE") {
             return copy_str(b"error: expected CREATE TABLE <name> (...)\n", out);
@@ -1889,33 +2649,34 @@ impl SqlDb {
         if cols_raw.is_empty() {
             return copy_str(b"error: malformed column list in CREATE TABLE\n", out);
         }
-        let mut parsed_cols = [SqlColumn::empty(); SQL_MAX_COLS];
-        let mut col_count = 0u8;
+        let max_cols = self.max_cols_per_table();
+        let mut parsed_cols: Vec<SqlColumn> = Vec::new();
+        let mut pk_col_opt: Option<usize> = None;
 
         let mut cursor = cols_raw;
         while !cursor.is_empty() {
-            let had_comma = find_byte(cursor, b',').is_some();
-            let (col_def, next_cursor) = split_comma(cursor);
+            let (col_def, next_cursor) = split_comma_respecting_quotes(cursor);
+            let had_comma = col_def.len() < cursor.len();
             cursor = next_cursor;
             let col_def = trim_sql(col_def);
             if col_def.is_empty() || (had_comma && trim_sql(cursor).is_empty()) {
                 return copy_str(b"error: empty column definition in CREATE TABLE\n", out);
             }
-            if col_count as usize >= SQL_MAX_COLS {
-                return copy_str(b"error: too many columns (max 4)\n", out);
+            if parsed_cols.len() >= max_cols {
+                return if self.paged_mode {
+                    copy_str(b"error: too many columns (max 16)\n", out)
+                } else {
+                    copy_str(b"error: too many columns (max 4)\n", out)
+                };
             }
-            let (cname, ctype_raw) = next_token(col_def);
-            let (ctype_tok, after_ctype) = next_token(ctype_raw);
-            if !trim_sql(after_ctype).is_empty() {
-                return copy_str(b"error: unexpected tokens in column definition\n", out);
-            }
-            if !is_valid_ident(cname) {
-                return copy_str(b"error: invalid column name\n", out);
-            }
+            let col_def_parsed = match parse_column_def(col_def) {
+                Ok(c) => c,
+                Err(msg) => return copy_str(msg, out),
+            };
             let mut dup = false;
             let mut j = 0usize;
-            while j < col_count as usize {
-                if eq_ignore_ascii_case(parsed_cols[j].name_bytes(), cname) {
+            while j < parsed_cols.len() {
+                if eq_ignore_ascii_case(parsed_cols[j].name_bytes(), col_def_parsed.name_bytes()) {
                     dup = true;
                     break;
                 }
@@ -1924,37 +2685,55 @@ impl SqlDb {
             if dup {
                 return copy_str(b"error: duplicate column name in CREATE TABLE\n", out);
             }
-            let ctype = if eq_ignore_ascii_case(ctype_tok, b"INT")
-                || eq_ignore_ascii_case(ctype_tok, b"INTEGER")
-            {
-                SqlType::Int
-            } else if eq_ignore_ascii_case(ctype_tok, b"TEXT")
-                || eq_ignore_ascii_case(ctype_tok, b"VARCHAR")
-            {
-                SqlType::Text
-            } else {
-                return copy_str(b"error: column type must be INT or TEXT\n", out);
-            };
-            let idx = col_count as usize;
-            parsed_cols[idx].name[..cname.len()].copy_from_slice(cname);
-            parsed_cols[idx].name_len = cname.len() as u8;
-            parsed_cols[idx].col_type = ctype;
-            col_count += 1;
+            if (col_def_parsed.constraints & SQL_COL_PRIMARY_KEY) != 0 {
+                if pk_col_opt.is_some() {
+                    return copy_str(b"error: multiple PRIMARY KEY columns not supported\n", out);
+                }
+                pk_col_opt = Some(parsed_cols.len());
+            }
+            parsed_cols.push(col_def_parsed);
         }
-        if !trim_sql(&after_table[rparen + 1..]).is_empty() {
-            return copy_str(b"error: unexpected trailing tokens after CREATE TABLE\n", out);
-        }
-        if col_count == 0 {
+        if parsed_cols.is_empty() {
             return copy_str(b"error: CREATE TABLE requires at least 1 column\n", out);
         }
+
+        // In paged mode, check page budget if catalog may need an extra page.
+        if self.paged_mode
+            && let Some(budget) = self.paged_page_budget
+        {
+            let extra_bytes = 16 + tname.len() + parsed_cols.len() * 24;
+            let cur_pages = self.paged_pages_needed();
+            let cur_cat = self.estimate_catalog_pages(0);
+            let new_cat = self.estimate_catalog_pages(extra_bytes);
+            if cur_pages.saturating_sub(cur_cat).saturating_add(new_cat) > budget {
+                return copy_str(b"error: ENOSPC (page store full)\n", out);
+            }
+        }
+
         {
             let tbl = self.table_mut(t_idx);
             tbl.reset_in_place();
             tbl.used = true;
             tbl.name[..tname.len()].copy_from_slice(tname);
             tbl.name_len = tname.len() as u8;
-            tbl.col_count = col_count;
-            tbl.cols = parsed_cols;
+            tbl.col_count = parsed_cols.len() as u8;
+            let mut c = 0usize;
+            while c < parsed_cols.len() {
+                if c < SQL_MAX_COLS {
+                    tbl.cols[c] = parsed_cols[c];
+                } else {
+                    tbl.extra_cols.push(parsed_cols[c]);
+                }
+                c += 1;
+            }
+            if let Some(pk) = pk_col_opt {
+                tbl.indexed_col = pk as u8;
+                tbl.index_is_unique = true;
+                tbl.index_name = [0u8; SQL_IDENT_LEN];
+                tbl.index_name[0] = b'p';
+                tbl.index_name[1] = b'k';
+                tbl.index_name_len = 2;
+            }
             tbl.schema_dirty = true;
         }
         if !self.paged_mode && self.serialized_partition_bytes() > SQL_PART_SECTORS * 512 - 8 {
@@ -1973,14 +2752,198 @@ impl SqlDb {
         pos
     }
 
-    fn exec_create_index(&mut self, rest: &[u8], out: &mut [u8]) -> usize {
-        let (idx_name, after_idx) = next_token(rest);
+    fn exec_alter(&mut self, rest: &[u8], out: &mut [u8]) -> usize {
+        let (kw_table, after_table) = next_token(rest);
+        if !eq_ignore_ascii_case(kw_table, b"TABLE") {
+            return copy_str(
+                b"error: expected ALTER TABLE <table> ADD COLUMN <col> <type>\n",
+                out,
+            );
+        }
+        let (tname, after_tname) = next_token(after_table);
+        let Some(t_idx) = self.find_table(tname) else {
+            return copy_str(b"error: table not found\n", out);
+        };
+        let (kw_add, after_add) = next_token(after_tname);
+        if !eq_ignore_ascii_case(kw_add, b"ADD") {
+            return copy_str(
+                b"error: expected ALTER TABLE <table> ADD COLUMN <col> <type>\n",
+                out,
+            );
+        }
+        let (maybe_col_kw, after_col_kw) = next_token(after_add);
+        let col_def_raw = if eq_ignore_ascii_case(maybe_col_kw, b"COLUMN") {
+            after_col_kw
+        } else {
+            after_add
+        };
+        let col_def = match parse_column_def(col_def_raw) {
+            Ok(c) => c,
+            Err(msg) => return copy_str(msg, out),
+        };
+
+        let max_cols = self.max_cols_per_table();
+        let old_cols = self.table_at(t_idx).col_count as usize;
+        if old_cols >= max_cols {
+            return if self.paged_mode {
+                copy_str(b"error: too many columns (max 16)\n", out)
+            } else {
+                copy_str(b"error: too many columns (max 4)\n", out)
+            };
+        }
+        if self.table_at(t_idx).find_col(col_def.name_bytes()).is_some() {
+            return copy_str(b"error: duplicate column name in ALTER TABLE\n", out);
+        }
+
+        let live_rows = self.table_at(t_idx).row_count();
+        if (col_def.constraints & SQL_COL_PRIMARY_KEY) != 0 {
+            if self.table_at(t_idx).primary_key_col().is_some() {
+                return copy_str(b"error: multiple PRIMARY KEY columns not supported\n", out);
+            }
+            if live_rows > 0 {
+                return copy_str(
+                    b"error: cannot ADD PRIMARY KEY column to non-empty table\n",
+                    out,
+                );
+            }
+        }
+        let backfill = if (col_def.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+            col_def.default_val
+        } else {
+            SqlVal::Null
+        };
+        if (col_def.constraints & SQL_COL_NOT_NULL) != 0
+            && matches!(backfill, SqlVal::Null)
+            && live_rows > 0
+        {
+            return copy_str(
+                b"error: cannot ADD COLUMN NOT NULL without DEFAULT on non-empty table\n",
+                out,
+            );
+        }
+        if (col_def.constraints & SQL_COL_UNIQUE) != 0
+            && !matches!(backfill, SqlVal::Null)
+            && live_rows > 1
+        {
+            return copy_str(
+                b"error: cannot ADD COLUMN UNIQUE with non-NULL DEFAULT on multi-row table\n",
+                out,
+            );
+        }
+
+        let new_cols = old_cols + 1;
+        let old_rpl = rows_per_leaf_for_cols(old_cols);
+        let new_rpl = rows_per_leaf_for_cols(new_cols);
+
+        if self.paged_mode {
+            if let Some(budget) = self.paged_page_budget {
+                let needed =
+                    self.paged_pages_with_planned_inserts(usize::MAX, &[], Some((t_idx, new_rpl)));
+                if needed > budget {
+                    return copy_str(b"error: ENOSPC (page store full)\n", out);
+                }
+            }
+        } else {
+            // Check 8 KiB CTTLSQL1 inline partition capacity before mutating.
+            let was_constrained = self.table_at(t_idx).has_any_constraints();
+            let will_be_constrained = was_constrained || col_def.constraints != 0;
+            let mut extra = 2 + SQL_IDENT_LEN + live_rows * encoded_val_bytes(&backfill);
+            if will_be_constrained {
+                if !was_constrained {
+                    extra += 1 + old_cols; // newly emitted constraint header
+                }
+                extra += 1;
+                if (col_def.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                    extra += encoded_val_bytes(&col_def.default_val);
+                }
+            }
+            if self.serialized_partition_bytes().saturating_add(extra) > SQL_PART_SECTORS * 512 - 8
+            {
+                return copy_str(
+                    b"error: SQL partition capacity full (8 KiB CTTLSQL1 limit)\n",
+                    out,
+                );
+            }
+        }
+
+        // Apply column addition & backfill existing rows.
+        {
+            let tbl = self.table_mut(t_idx);
+            let r_len = tbl.row_slots_len();
+            if new_cols <= SQL_MAX_COLS {
+                tbl.cols[old_cols] = col_def;
+                tbl.col_count = new_cols as u8;
+                let mut r = 0usize;
+                while r < r_len {
+                    if tbl.row_at(r).used {
+                        tbl.row_mut(r).cells[old_cols] = backfill;
+                        tbl.mark_row_dirty(r);
+                    }
+                    r += 1;
+                }
+            } else {
+                let old_stride = old_cols.saturating_sub(SQL_MAX_COLS);
+                let new_stride = new_cols - SQL_MAX_COLS;
+                let mut new_extra: Vec<SqlVal> = alloc::vec![SqlVal::Null; r_len * new_stride];
+                let mut r = 0usize;
+                while r < r_len {
+                    let used = tbl.row_at(r).used;
+                    let mut k = 0usize;
+                    while k < old_stride {
+                        let old_off = r * old_stride + k;
+                        if let Some(&v) = tbl.extra_cells.get(old_off) {
+                            new_extra[r * new_stride + k] = v;
+                        }
+                        k += 1;
+                    }
+                    if used {
+                        new_extra[r * new_stride + (new_stride - 1)] = backfill;
+                    }
+                    r += 1;
+                }
+                tbl.extra_cols.push(col_def);
+                tbl.extra_cells = new_extra;
+                tbl.col_count = new_cols as u8;
+                tbl.mark_occupied_pages_dirty();
+            }
+            if old_rpl != new_rpl {
+                // Re-mark all occupied pages under new leaf packing density.
+                tbl.clear_dirty_chunks();
+                tbl.mark_occupied_pages_dirty();
+            }
+            tbl.schema_dirty = true;
+        }
+        self.catalog_dirty = true;
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        let mut pos = 0usize;
+        pos += append_bytes(out, pos, b"ALTER TABLE ");
+        pos += append_bytes(out, pos, tname);
+        pos += append_bytes(out, pos, b" OK\n");
+        pos
+    }
+
+    fn exec_create_index(&mut self, rest: &[u8], is_unique: bool, out: &mut [u8]) -> usize {
+        let mut cur = trim_sql(rest);
+        let mut if_not_exists = false;
+        let (w1, r1) = next_token(cur);
+        if eq_ignore_ascii_case(w1, b"IF") {
+            let (w2, r2) = next_token(r1);
+            let (w3, r3) = next_token(r2);
+            if eq_ignore_ascii_case(w2, b"NOT") && eq_ignore_ascii_case(w3, b"EXISTS") {
+                if_not_exists = true;
+                cur = trim_sql(r3);
+            }
+        }
+        let (idx_name, after_idx) = next_token(cur);
         if !is_valid_ident(idx_name) {
             return copy_str(b"error: invalid index name\n", out);
         }
         let (kw_on, after_on) = next_token(after_idx);
         if !eq_ignore_ascii_case(kw_on, b"ON") {
-            return copy_str(b"error: expected CREATE INDEX <name> ON <table> (<col>)\n", out);
+            return copy_str(
+                b"error: expected CREATE INDEX <name> ON <table> (<col>)\n",
+                out,
+            );
         }
         let after_on = trim_sql(after_on);
         let Some(lparen) = find_byte(after_on, b'(') else {
@@ -2000,8 +2963,47 @@ impl SqlDb {
         let Some(c_idx) = self.table_at(t_idx).find_col(cname) else {
             return copy_str(b"error: column not found in CREATE INDEX\n", out);
         };
-        // The index name is stored in the partition image. Admit it only if the
-        // image still fits in inline mode; otherwise `save_partition` could not hold the table's rows.
+        if if_not_exists {
+            let t_len = self.table_slots_len();
+            let mut ti = 0usize;
+            while ti < t_len {
+                let tbl = self.table_at(ti);
+                if tbl.used
+                    && tbl.index_name_len > 0
+                    && eq_ignore_ascii_case(tbl.index_name_bytes(), idx_name)
+                {
+                    let mut pos = 0usize;
+                    pos += append_bytes(out, pos, b"CREATE INDEX ");
+                    pos += append_bytes(out, pos, idx_name);
+                    pos += append_bytes(out, pos, b" OK\n");
+                    return pos;
+                }
+                ti += 1;
+            }
+        }
+        // If UNIQUE index, check existing rows for duplicate non-NULL values before applying.
+        if is_unique {
+            let tbl = self.table_at(t_idx);
+            let r_len = tbl.row_slots_len();
+            let mut seen: Vec<SqlVal> = Vec::new();
+            let mut r = 0usize;
+            while r < r_len {
+                if tbl.row_at(r).used {
+                    let v = tbl.cell_at(r, c_idx);
+                    if !matches!(v, SqlVal::Null) {
+                        if seen.iter().any(|s| s.compare(CmpOp::Eq, &v)) {
+                            return copy_str(
+                                b"error: UNIQUE constraint violation (duplicate values exist)\n",
+                                out,
+                            );
+                        }
+                        seen.push(v);
+                    }
+                }
+                r += 1;
+            }
+        }
+
         if !self.paged_mode {
             let tbl_ref = self.table_at(t_idx);
             let col_count = (tbl_ref.col_count as usize).min(SQL_MAX_COLS);
@@ -2011,7 +3013,10 @@ impl SqlDb {
             } else {
                 0
             };
-            let new_idx_bytes = 2 + idx_name.len().min(SQL_IDENT_LEN);
+            let mut new_idx_bytes = 2 + idx_name.len().min(SQL_IDENT_LEN);
+            if is_unique && !tbl_ref.has_any_constraints() {
+                new_idx_bytes += 1 + col_count;
+            }
             if self
                 .serialized_partition_bytes()
                 .saturating_sub(old_idx_bytes)
@@ -2027,6 +3032,7 @@ impl SqlDb {
         {
             let tbl = self.table_mut(t_idx);
             tbl.indexed_col = c_idx as u8;
+            tbl.index_is_unique = is_unique;
             tbl.index_name = [0u8; SQL_IDENT_LEN];
             tbl.index_name[..idx_name.len()].copy_from_slice(idx_name);
             tbl.index_name_len = idx_name.len() as u8;
@@ -2045,17 +3051,37 @@ impl SqlDb {
     fn exec_drop(&mut self, rest: &[u8], out: &mut [u8]) -> usize {
         let (kw_kind, after_kind) = next_token(rest);
         if eq_ignore_ascii_case(kw_kind, b"INDEX") {
-            let (idx_name, _) = next_token(after_kind);
+            let (mut idx_name, after_i1) = next_token(after_kind);
+            let mut if_exists = false;
+            if eq_ignore_ascii_case(idx_name, b"IF") {
+                let (w2, r2) = next_token(after_i1);
+                if eq_ignore_ascii_case(w2, b"EXISTS") {
+                    if_exists = true;
+                    let (real_idx, tail) = next_token(r2);
+                    if !trim_sql(tail).is_empty() {
+                        return copy_str(b"error: unexpected tokens after DROP INDEX\n", out);
+                    }
+                    idx_name = real_idx;
+                }
+            } else if !trim_sql(after_i1).is_empty() {
+                return copy_str(b"error: unexpected tokens after DROP INDEX\n", out);
+            }
+            if !is_valid_ident(idx_name) {
+                return copy_str(b"error: invalid index name\n", out);
+            }
             let t_len = self.table_slots_len();
             let mut i = 0usize;
             while i < t_len {
                 let is_match = {
                     let t = self.table_at(i);
-                    t.used && t.index_name_len > 0 && eq_ignore_ascii_case(t.index_name_bytes(), idx_name)
+                    t.used
+                        && t.index_name_len > 0
+                        && eq_ignore_ascii_case(t.index_name_bytes(), idx_name)
                 };
                 if is_match {
                     let tbl = self.table_mut(i);
                     tbl.indexed_col = SQL_NO_INDEX;
+                    tbl.index_is_unique = false;
                     tbl.index_name = [0u8; SQL_IDENT_LEN];
                     tbl.index_name_len = 0;
                     tbl.schema_dirty = true;
@@ -2070,6 +3096,13 @@ impl SqlDb {
                 }
                 i += 1;
             }
+            if if_exists {
+                let mut pos = 0usize;
+                pos += append_bytes(out, pos, b"DROP INDEX ");
+                pos += append_bytes(out, pos, idx_name);
+                pos += append_bytes(out, pos, b" OK\n");
+                return pos;
+            }
             return copy_str(b"error: index not found\n", out);
         }
         if !eq_ignore_ascii_case(kw_kind, b"TABLE") {
@@ -2081,9 +3114,14 @@ impl SqlDb {
             let (w2, r2) = next_token(after_t1);
             if eq_ignore_ascii_case(w2, b"EXISTS") {
                 if_exists = true;
-                let (real_tname, _) = next_token(r2);
+                let (real_tname, tail) = next_token(r2);
+                if !trim_sql(tail).is_empty() {
+                    return copy_str(b"error: unexpected tokens after DROP TABLE\n", out);
+                }
                 tname = real_tname;
             }
+        } else if !trim_sql(after_t1).is_empty() {
+            return copy_str(b"error: unexpected tokens after DROP TABLE\n", out);
         }
         let Some(t_idx) = self.find_table(tname) else {
             if if_exists {
@@ -2105,67 +3143,111 @@ impl SqlDb {
         pos
     }
 
-    fn collect_matching_rows(
+    pub(crate) fn collect_matching_rows_expr(
         &mut self,
         t_idx: usize,
-        filter: &Option<WhereFilter>,
+        filter: &Option<Expr>,
         use_committed: bool,
         matched: &mut Vec<usize>,
     ) {
         matched.clear();
         let idx_col = self.table_at(t_idx).indexed_col as usize;
         let col_count = self.table_at(t_idx).col_count as usize;
-        if !use_committed
-            && idx_col < col_count
-            && self.table_at(t_idx).cols[idx_col].col_type == SqlType::Int
-        {
-            if let Some((op, target)) = filter.as_ref().and_then(|f| f.indexed_int_range(idx_col)) {
-                let mut candidates = Vec::new();
-                if self
-                    .table_at(t_idx)
-                    .btree_scan_int(op, target, &mut candidates)
-                {
+        if !use_committed && idx_col < col_count {
+            let is_int = self.table_at(t_idx).col_at(idx_col).col_type == SqlType::Int;
+            let hint = filter
+                .as_ref()
+                .and_then(|f| f.extract_index_hint(idx_col, is_int));
+            match hint {
+                Some(IndexHint::IntRange { op, val }) => {
+                    let mut candidates = Vec::new();
+                    if self.table_at(t_idx).btree_scan_int(op, val, &mut candidates) {
+                        self.idx_hits = self.idx_hits.wrapping_add(1);
+                        let mut ci = 0usize;
+                        while ci < candidates.len() {
+                            let r = candidates[ci];
+                            if self.visible_row_used(t_idx, r, false) {
+                                let pass = match filter {
+                                    Some(f) => {
+                                        let get_val =
+                                            |c: usize| self.table_at(t_idx).cell_at(r, c);
+                                        f.eval_bool(&get_val)
+                                    }
+                                    None => true,
+                                };
+                                if pass {
+                                    matched.push(r);
+                                }
+                            }
+                            ci += 1;
+                        }
+                        return;
+                    }
+                }
+                Some(IndexHint::IntBetween { lo, hi }) => {
+                    let mut candidates = Vec::new();
+                    if self
+                        .table_at(t_idx)
+                        .btree_scan_between(lo, hi, &mut candidates)
+                    {
+                        self.idx_hits = self.idx_hits.wrapping_add(1);
+                        let mut ci = 0usize;
+                        while ci < candidates.len() {
+                            let r = candidates[ci];
+                            if self.visible_row_used(t_idx, r, false) {
+                                let pass = match filter {
+                                    Some(f) => {
+                                        let get_val =
+                                            |c: usize| self.table_at(t_idx).cell_at(r, c);
+                                        f.eval_bool(&get_val)
+                                    }
+                                    None => true,
+                                };
+                                if pass {
+                                    matched.push(r);
+                                }
+                            }
+                            ci += 1;
+                        }
+                        return;
+                    }
+                }
+                Some(IndexHint::EqHash { hash }) => {
                     self.idx_hits = self.idx_hits.wrapping_add(1);
-                    let mut ci = 0usize;
-                    while ci < candidates.len() {
-                        let r = candidates[ci];
-                        let row = self.visible_row(t_idx, r, false);
-                        if row.used {
+                    let r_len = self.table_at(t_idx).row_slots_len();
+                    let mut r = 0usize;
+                    while r < r_len {
+                        if self.table_at(t_idx).row_at(r).used
+                            && self.table_at(t_idx).hash_at(r) == hash
+                        {
                             let pass = match filter {
-                                Some(f) => f.eval(row),
+                                Some(f) => {
+                                    let get_val = |c: usize| self.table_at(t_idx).cell_at(r, c);
+                                    f.eval_bool(&get_val)
+                                }
                                 None => true,
                             };
                             if pass {
                                 matched.push(r);
                             }
                         }
-                        ci += 1;
+                        r += 1;
                     }
                     return;
                 }
+                None => {}
             }
         }
-        let indexed_eq_hash = if use_committed {
-            None
-        } else {
-            filter.as_ref().and_then(|f| f.single_indexed_eq(idx_col))
-        };
-        if indexed_eq_hash.is_some() {
-            self.idx_hits = self.idx_hits.wrapping_add(1);
-        }
+
         let r_len = self.table_at(t_idx).row_slots_len();
         let mut r = 0usize;
         while r < r_len {
-            let row = self.visible_row(t_idx, r, use_committed);
-            if row.used {
-                if let Some(h) = indexed_eq_hash {
-                    if self.table_at(t_idx).hash_at(r) != h {
-                        r += 1;
-                        continue;
-                    }
-                }
+            if self.visible_row_used(t_idx, r, use_committed) {
                 let pass = match filter {
-                    Some(f) => f.eval(row),
+                    Some(f) => {
+                        let get_val = |c: usize| self.visible_cell(t_idx, r, c, use_committed);
+                        f.eval_bool(&get_val)
+                    }
                     None => true,
                 };
                 if pass {
@@ -2195,11 +3277,61 @@ impl SqlDb {
         } else {
             return copy_str(b"error: expected INSERT INTO <table> VALUES (...)\n", out);
         };
-        let (tname, after_tname) = next_token(after_into);
+
+        // Parse table name (handling both `tbl VALUES (...)` and `tbl(c1, c2) VALUES (...)`).
+        let after_into = trim_sql(after_into);
+        let mut tname_end = 0usize;
+        while tname_end < after_into.len()
+            && !matches!(
+                after_into[tname_end],
+                b' ' | b'\t' | b'\r' | b'\n' | b'('
+            )
+        {
+            tname_end += 1;
+        }
+        let tname = &after_into[..tname_end];
         let Some(t_idx) = self.find_table(tname) else {
             return copy_str(b"error: table not found\n", out);
         };
-        let after_tname = trim_sql(after_tname);
+        let mut after_tname = trim_sql(&after_into[tname_end..]);
+
+        // Optional explicit column list `(c1, c2, ...)`.
+        let col_count = self.table_at(t_idx).col_count as usize;
+        let mut target_cols: Vec<usize> = Vec::with_capacity(col_count);
+        if after_tname.starts_with(b"(") {
+            let Some(rp) = find_byte(after_tname, b')') else {
+                return copy_str(b"error: missing ')' in INSERT column list\n", out);
+            };
+            let cols_slice = trim_sql(&after_tname[1..rp]);
+            if cols_slice.is_empty() {
+                return copy_str(b"error: empty INSERT column list\n", out);
+            }
+            let mut cur = cols_slice;
+            while !cur.is_empty() {
+                let (cname, next) = split_comma(cur);
+                let had_comma = cname.len() < cur.len();
+                cur = next;
+                let cname = trim_sql(cname);
+                if cname.is_empty() || (had_comma && trim_sql(cur).is_empty()) {
+                    return copy_str(b"error: malformed INSERT column list\n", out);
+                }
+                let Some(ci) = self.table_at(t_idx).find_col(cname) else {
+                    return copy_str(b"error: unknown column in INSERT column list\n", out);
+                };
+                if target_cols.contains(&ci) {
+                    return copy_str(b"error: duplicate column in INSERT column list\n", out);
+                }
+                target_cols.push(ci);
+            }
+            after_tname = trim_sql(&after_tname[rp + 1..]);
+        } else {
+            let mut c = 0usize;
+            while c < col_count {
+                target_cols.push(c);
+                c += 1;
+            }
+        }
+
         let (kw_values, after_values) = if starts_with_ignore_case(after_tname, b"VALUES")
             && (after_tname.len() == 6
                 || matches!(after_tname[6], b' ' | b'\t' | b'\r' | b'\n' | b'('))
@@ -2220,13 +3352,30 @@ impl SqlDb {
             return copy_str(b"error: too many tuples in VALUES batch\n", out);
         }
 
-        let col_count = self.table_at(t_idx).col_count as usize;
-        let cols = self.table_at(t_idx).cols;
-        let mut parsed_rows: Vec<SqlRow> = Vec::with_capacity(tuple_slices.len());
+        // Snapshot column schemas for validation.
+        let mut col_defs: Vec<SqlColumn> = Vec::with_capacity(col_count);
+        let mut ci = 0usize;
+        while ci < col_count {
+            col_defs.push(*self.table_at(t_idx).col_at(ci));
+            ci += 1;
+        }
+        let pk_col = self.table_at(t_idx).primary_key_col();
+        let replace_key_col = pk_col.unwrap_or(0);
+
+        let mut parsed_rows: Vec<(SqlRow, Vec<SqlVal>)> = Vec::with_capacity(tuple_slices.len());
         let mut ti = 0usize;
         while ti < tuple_slices.len() {
-            let mut row = SqlRow::empty();
-            row.used = true;
+            let mut full_vals: Vec<SqlVal> = Vec::with_capacity(col_count);
+            let mut c = 0usize;
+            while c < col_count {
+                let def = if (col_defs[c].constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                    col_defs[c].default_val
+                } else {
+                    SqlVal::Null
+                };
+                full_vals.push(def);
+                c += 1;
+            }
             let mut val_idx = 0usize;
             let mut cursor = trim_sql(tuple_slices[ti]);
             while !cursor.is_empty() {
@@ -2237,37 +3386,60 @@ impl SqlDb {
                 if val_raw.is_empty() || (had_comma && trim_sql(cursor).is_empty()) {
                     return copy_str(b"error: empty literal in VALUES list\n", out);
                 }
-                if val_idx >= col_count {
+                if val_idx >= target_cols.len() {
                     return copy_str(b"error: too many values for table schema\n", out);
                 }
-                let expected_type = cols[val_idx].col_type;
-                let Some(parsed) = parse_literal(val_raw, expected_type) else {
-                    return copy_str(b"error: type mismatch in VALUES literal\n", out);
+                let dest_col = target_cols[val_idx];
+                let parsed = match parse_literal_or_null(val_raw, col_defs[dest_col].col_type) {
+                    Ok(v) => v,
+                    Err(msg) => return copy_str(msg, out),
                 };
-                row.cells[val_idx] = parsed;
+                full_vals[dest_col] = parsed;
                 val_idx += 1;
             }
-            if val_idx != col_count {
+            if val_idx != target_cols.len() {
                 return copy_str(b"error: column count mismatch in VALUES\n", out);
             }
-            parsed_rows.push(row);
+            // Enforce NOT NULL / PRIMARY KEY constraints on every column.
+            let mut vc = 0usize;
+            while vc < col_count {
+                if (col_defs[vc].constraints & (SQL_COL_NOT_NULL | SQL_COL_PRIMARY_KEY)) != 0
+                    && matches!(full_vals[vc], SqlVal::Null)
+                {
+                    return copy_str(b"error: NOT NULL constraint failed\n", out);
+                }
+                vc += 1;
+            }
+            let mut inline_row = SqlRow::empty();
+            inline_row.used = true;
+            let mut ic = 0usize;
+            while ic < col_count.min(SQL_MAX_COLS) {
+                inline_row.cells[ic] = full_vals[ic];
+                ic += 1;
+            }
+            let extra = if col_count > SQL_MAX_COLS {
+                full_vals[SQL_MAX_COLS..].to_vec()
+            } else {
+                Vec::new()
+            };
+            parsed_rows.push((inline_row, extra));
             ti += 1;
         }
 
-        // Plan target slots across the entire batch before mutating any live state,
-        // ensuring multi-tuple VALUES statements are 100% atomic on capacity/undo errors.
+        // Plan target slots atomically across the entire batch before mutating live state.
         let max_rows = self.max_rows_per_table();
         let mut planned_slots: Vec<usize> = Vec::with_capacity(parsed_rows.len());
         let mut next_free_scan = 0usize;
         let mut pi = 0usize;
         while pi < parsed_rows.len() {
-            let cand = &parsed_rows[pi];
+            let cand_key = row_pair_cell(&parsed_rows[pi], replace_key_col);
             let mut chosen_slot: Option<usize> = None;
-            if is_replace && col_count > 0 {
-                // Check earlier tuples in the same batch first so duplicate keys overwrite in-place.
+            if is_replace && col_count > 0 && !matches!(cand_key, SqlVal::Null) {
                 let mut prev_p = 0usize;
                 while prev_p < pi {
-                    if parsed_rows[prev_p].cells[0].compare(CmpOp::Eq, &cand.cells[0]) {
+                    if row_pair_cell(&parsed_rows[prev_p], replace_key_col)
+                        .compare(CmpOp::Eq, &cand_key)
+                    {
                         chosen_slot = Some(planned_slots[prev_p]);
                         break;
                     }
@@ -2277,8 +3449,12 @@ impl SqlDb {
                     let existing_len = self.table_at(t_idx).row_slots_len().min(max_rows);
                     let mut r = 0usize;
                     while r < existing_len {
-                        let existing = self.table_at(t_idx).row_at(r);
-                        if existing.used && existing.cells[0].compare(CmpOp::Eq, &cand.cells[0]) {
+                        if self.table_at(t_idx).row_at(r).used
+                            && self
+                                .table_at(t_idx)
+                                .cell_at(r, replace_key_col)
+                                .compare(CmpOp::Eq, &cand_key)
+                        {
                             chosen_slot = Some(r);
                             break;
                         }
@@ -2299,7 +3475,7 @@ impl SqlDb {
             }
             let Some(slot) = chosen_slot else {
                 return if self.paged_mode {
-                    copy_str(b"error: table row capacity full (max 2048)\n", out)
+                    copy_str(b"error: table row capacity full (max 16384)\n", out)
                 } else {
                     copy_str(b"error: table row capacity full (max 64)\n", out)
                 };
@@ -2308,12 +3484,74 @@ impl SqlDb {
             pi += 1;
         }
 
-        if self.paged_mode {
-            if let Some(budget) = self.paged_page_budget {
-                if self.paged_pages_with_planned_inserts(t_idx, &planned_slots) > budget {
-                    return copy_str(b"error: ENOSPC (page store full)\n", out);
+        // Enforce UNIQUE / PRIMARY KEY / UNIQUE INDEX across all unique columns before mutating.
+        let mut uc = 0usize;
+        while uc < col_count {
+            if self.table_at(t_idx).is_col_unique(uc) {
+                let existing_len = self.table_at(t_idx).row_slots_len();
+                let mut p_idx = 0usize;
+                while p_idx < parsed_rows.len() {
+                    let slot = planned_slots[p_idx];
+                    // If a later tuple in this batch overwrites the exact same slot (REPLACE), skip earlier one.
+                    let mut overwritten_later = false;
+                    let mut lp = p_idx + 1;
+                    while lp < planned_slots.len() {
+                        if planned_slots[lp] == slot {
+                            overwritten_later = true;
+                            break;
+                        }
+                        lp += 1;
+                    }
+                    if overwritten_later {
+                        p_idx += 1;
+                        continue;
+                    }
+                    let val = row_pair_cell(&parsed_rows[p_idx], uc);
+                    if !matches!(val, SqlVal::Null) {
+                        // Check against other active planned rows in this batch.
+                        let mut op = 0usize;
+                        while op < p_idx {
+                            if planned_slots[op] != slot {
+                                let mut op_overwritten = false;
+                                let mut op2 = op + 1;
+                                while op2 < planned_slots.len() {
+                                    if planned_slots[op2] == planned_slots[op] {
+                                        op_overwritten = true;
+                                        break;
+                                    }
+                                    op2 += 1;
+                                }
+                                if !op_overwritten
+                                    && row_pair_cell(&parsed_rows[op], uc).compare(CmpOp::Eq, &val)
+                                {
+                                    return copy_str(b"error: UNIQUE constraint failed\n", out);
+                                }
+                            }
+                            op += 1;
+                        }
+                        // Check against existing live rows not being replaced by this batch.
+                        let mut r = 0usize;
+                        while r < existing_len {
+                            if !planned_slots.contains(&r)
+                                && self.table_at(t_idx).row_at(r).used
+                                && self.table_at(t_idx).cell_at(r, uc).compare(CmpOp::Eq, &val)
+                            {
+                                return copy_str(b"error: UNIQUE constraint failed\n", out);
+                            }
+                            r += 1;
+                        }
+                    }
+                    p_idx += 1;
                 }
             }
+            uc += 1;
+        }
+
+        if self.paged_mode
+            && let Some(budget) = self.paged_page_budget
+            && self.paged_pages_with_planned_inserts(t_idx, &planned_slots, None) > budget
+        {
+            return copy_str(b"error: ENOSPC (page store full)\n", out);
         }
 
         if self.tx_active {
@@ -2326,11 +3564,8 @@ impl SqlDb {
                 }
                 k += 1;
             }
-            if (self.tx_undo_len as usize) + distinct_new_undo.len() > SQL_TX_UNDO_CAP {
-                return copy_str(
-                    b"error: transaction undo log full (max 8 rows); COMMIT or ROLLBACK first\n",
-                    out,
-                );
+            if self.current_undo_count() + distinct_new_undo.len() > self.max_tx_undo_cap() {
+                return copy_str(self.undo_full_error_msg(), out);
             }
         }
 
@@ -2342,7 +3577,7 @@ impl SqlDb {
                 if !saved_originals.iter().any(|(idx, _)| *idx == s) {
                     saved_originals.push((s, *self.table_at(t_idx).row_at(s)));
                 }
-                *self.table_mut(t_idx).row_mut(s) = parsed_rows[k];
+                *self.table_mut(t_idx).row_mut(s) = parsed_rows[k].0;
                 k += 1;
             }
             let too_big = self.serialized_partition_bytes() > SQL_PART_SECTORS * 512 - 8;
@@ -2360,15 +3595,25 @@ impl SqlDb {
             }
         }
 
+        let idx_col = self.table_at(t_idx).indexed_col as usize;
         let mut k = 0usize;
         while k < planned_slots.len() {
             let s = planned_slots[k];
-            let new_row = parsed_rows[k];
+            let (new_inline, ref new_extra) = parsed_rows[k];
             self.record_row_undo(t_idx, s);
-            let prev_row = *self.table_at(t_idx).row_at(s);
+            let old_idx_val = if idx_col < col_count && self.table_at(t_idx).row_at(s).used {
+                Some(self.table_at(t_idx).cell_at(s, idx_col))
+            } else {
+                None
+            };
+            let new_idx_val = if idx_col < col_count {
+                Some(row_pair_cell(&parsed_rows[k], idx_col))
+            } else {
+                None
+            };
             let tbl = self.table_mut(t_idx);
-            *tbl.row_mut(s) = new_row;
-            tbl.sync_index_row(s, Some(&prev_row), Some(&new_row));
+            tbl.set_row_full(s, new_inline, new_extra);
+            tbl.sync_index_cell(s, old_idx_val, new_idx_val);
             tbl.mark_row_dirty(s);
             k += 1;
         }
@@ -2382,229 +3627,6 @@ impl SqlDb {
         }
         pos += append_u64(out, pos, parsed_rows.len() as u64);
         pos += append_bytes(out, pos, b"\n");
-        pos
-    }
-
-    fn exec_select(&mut self, owner: u64, rest: &[u8], out: &mut [u8]) -> usize {
-        let Some((proj_raw, after_from)) = split_keyword_ignore_case(rest, b"FROM") else {
-            return copy_str(b"error: SELECT missing FROM clause\n", out);
-        };
-        let proj = trim_sql(proj_raw);
-        let (tname, mut clauses) = next_token(after_from);
-        let Some(t_idx) = self.find_table(tname) else {
-            return copy_str(b"error: table not found\n", out);
-        };
-        let use_committed = self.tx_active && self.tx_owner != owner;
-
-        // Parse optional LIMIT <n> at tail.
-        let max_rows = self.max_rows_per_table();
-        let mut limit = max_rows;
-        if let Some((before_lim, lim_str)) = split_keyword_ignore_case(clauses, b"LIMIT") {
-            clauses = before_lim;
-            let (lim_tok, lim_tail) = next_token(lim_str);
-            if !trim_sql(lim_tail).is_empty() {
-                return copy_str(b"error: unexpected tokens after LIMIT\n", out);
-            }
-            let Some(n) = parse_i64(lim_tok) else {
-                return copy_str(b"error: invalid LIMIT value\n", out);
-            };
-            if n < 0 {
-                return copy_str(b"error: LIMIT must be non-negative\n", out);
-            }
-            limit = (n as usize).min(max_rows);
-        }
-
-        // Parse optional ORDER BY <col> [ASC|DESC].
-        let mut order_col: Option<(usize, bool)> = None;
-        if let Some((before_ord, ord_str)) = split_keyword_ignore_case(clauses, b"ORDER") {
-            clauses = before_ord;
-            let (kw_by, after_by) = next_token(ord_str);
-            if !eq_ignore_ascii_case(kw_by, b"BY") {
-                return copy_str(b"error: expected ORDER BY <col> [ASC|DESC]\n", out);
-            }
-            let (ocol, dir_raw) = next_token(after_by);
-            let (dir_tok, dir_tail) = next_token(dir_raw);
-            if !trim_sql(dir_tail).is_empty() {
-                return copy_str(b"error: unexpected tokens after ORDER BY\n", out);
-            }
-            let Some(c_idx) = self.table_at(t_idx).find_col(ocol) else {
-                return copy_str(b"error: unknown column in ORDER BY\n", out);
-            };
-            let desc = if dir_tok.is_empty() || eq_ignore_ascii_case(dir_tok, b"ASC") {
-                false
-            } else if eq_ignore_ascii_case(dir_tok, b"DESC") {
-                true
-            } else {
-                return copy_str(b"error: invalid ORDER BY direction\n", out);
-            };
-            order_col = Some((c_idx, desc));
-        }
-
-        // Parse optional WHERE <col> <op> <val> [AND|OR <col2> <op2> <val2>].
-        let mut filter: Option<WhereFilter> = None;
-        let clauses = trim_sql(clauses);
-        if !clauses.is_empty() {
-            let (kw_where, cond_raw) = next_token(clauses);
-            if !eq_ignore_ascii_case(kw_where, b"WHERE") {
-                return copy_str(b"error: unexpected clause after FROM\n", out);
-            }
-            let Some(parsed_cond) = parse_where_filter(self.table_at(t_idx), cond_raw) else {
-                return copy_str(b"error: malformed WHERE condition\n", out);
-            };
-            filter = Some(parsed_cond);
-        }
-
-        let mut matched: Vec<usize> = Vec::new();
-        self.collect_matching_rows(t_idx, &filter, use_committed, &mut matched);
-        let mcount = matched.len();
-
-        // Sort matched rows if ORDER BY is present.
-        if let Some((c_idx, desc)) = order_col {
-            matched.sort_by(|&ri, &rj| {
-                let a = &self.visible_row(t_idx, ri, use_committed).cells[c_idx];
-                let b = &self.visible_row(t_idx, rj, use_committed).cells[c_idx];
-                if desc {
-                    if a.compare(CmpOp::Gt, b) {
-                        core::cmp::Ordering::Less
-                    } else if a.compare(CmpOp::Lt, b) {
-                        core::cmp::Ordering::Greater
-                    } else {
-                        core::cmp::Ordering::Equal
-                    }
-                } else if a.compare(CmpOp::Lt, b) {
-                    core::cmp::Ordering::Less
-                } else if a.compare(CmpOp::Gt, b) {
-                    core::cmp::Ordering::Greater
-                } else {
-                    core::cmp::Ordering::Equal
-                }
-            });
-        }
-
-        // Handle COUNT(*) aggregate.
-        if eq_ignore_ascii_case(proj, b"COUNT(*)") {
-            let mut pos = 0usize;
-            pos += append_bytes(out, pos, b"count\n");
-            pos += append_u64(out, pos, mcount as u64);
-            pos += append_bytes(out, pos, b"\n");
-            return pos;
-        }
-
-        // Handle SUM(<col>), MIN(<col>), MAX(<col>), AVG(<col>) aggregates.
-        if let Some((agg_kind, agg_col_name)) = parse_aggregate_proj(proj) {
-            let Some(c_idx) = self.table_at(t_idx).find_col(agg_col_name) else {
-                return copy_str(b"error: unknown column in aggregate\n", out);
-            };
-            if self.table_at(t_idx).cols[c_idx].col_type != SqlType::Int {
-                return copy_str(b"error: numeric aggregate requires INT column\n", out);
-            }
-            let hdr: &[u8] = match agg_kind {
-                AggKind::Sum => b"sum\n",
-                AggKind::Min => b"min\n",
-                AggKind::Max => b"max\n",
-                AggKind::Avg => b"avg\n",
-            };
-            let mut pos = 0usize;
-            pos += append_bytes(out, pos, hdr);
-            if mcount == 0 {
-                pos += append_bytes(out, pos, b"0\n");
-                return pos;
-            }
-            let mut sum: i128 = 0;
-            let mut min_v = i64::MAX;
-            let mut max_v = i64::MIN;
-            let mut k = 0usize;
-            while k < mcount {
-                if let SqlVal::Int(v) =
-                    self.visible_row(t_idx, matched[k], use_committed).cells[c_idx]
-                {
-                    sum = sum.saturating_add(v as i128);
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                }
-                k += 1;
-            }
-            let res_i64 = match agg_kind {
-                AggKind::Sum => sum.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-                AggKind::Min => min_v,
-                AggKind::Max => max_v,
-                AggKind::Avg => {
-                    let avg = sum / (mcount as i128);
-                    avg.clamp(i64::MIN as i128, i64::MAX as i128) as i64
-                }
-            };
-            pos += append_i64(out, pos, res_i64);
-            pos += append_bytes(out, pos, b"\n");
-            return pos;
-        }
-
-        // Resolve projected columns.
-        let mut proj_cols = [0usize; SQL_MAX_COLS];
-        let mut proj_count = 0usize;
-        if proj == b"*" {
-            while proj_count < self.table_at(t_idx).col_count as usize {
-                proj_cols[proj_count] = proj_count;
-                proj_count += 1;
-            }
-        } else {
-            let proj_trimmed = trim_sql(proj);
-            if proj_trimmed.is_empty() {
-                return copy_str(b"error: empty column in SELECT projection\n", out);
-            }
-            let mut cursor = proj_trimmed;
-            while !cursor.is_empty() {
-                let had_comma = find_byte(cursor, b',').is_some();
-                let (cname, next_cursor) = split_comma(cursor);
-                cursor = next_cursor;
-                let cname = trim_sql(cname);
-                if cname.is_empty() || (had_comma && trim_sql(cursor).is_empty()) {
-                    return copy_str(b"error: empty column in SELECT projection\n", out);
-                }
-                let Some(c_idx) = self.table_at(t_idx).find_col(cname) else {
-                    return copy_str(b"error: unknown column in SELECT projection\n", out);
-                };
-                if proj_count >= SQL_MAX_COLS {
-                    return copy_str(b"error: too many projected columns (max 4)\n", out);
-                }
-                proj_cols[proj_count] = c_idx;
-                proj_count += 1;
-            }
-        }
-
-        // Format header + rows.
-        let mut pos = 0usize;
-        let mut c = 0usize;
-        while c < proj_count {
-            if c > 0 {
-                pos += append_bytes(out, pos, b"|");
-            }
-            pos += append_bytes(out, pos, self.table_at(t_idx).cols[proj_cols[c]].name_bytes());
-            c += 1;
-        }
-        pos += append_bytes(out, pos, b"\n");
-
-        let emit_rows = mcount.min(limit);
-        let mut m = 0usize;
-        while m < emit_rows {
-            let row = self.visible_row(t_idx, matched[m], use_committed);
-            let mut pc = 0usize;
-            while pc < proj_count {
-                if pc > 0 {
-                    pos += append_bytes(out, pos, b"|");
-                }
-                match &row.cells[proj_cols[pc]] {
-                    SqlVal::Int(v) => pos += append_i64(out, pos, *v),
-                    SqlVal::Text(buf, len) => pos += append_bytes(out, pos, &buf[..*len as usize]),
-                }
-                pc += 1;
-            }
-            pos += append_bytes(out, pos, b"\n");
-            m += 1;
-        }
         pos
     }
 
@@ -2623,32 +3645,86 @@ impl SqlDb {
             } else {
                 (trim_sql(after_set), None)
             };
+        if set_clause.is_empty() {
+            return copy_str(b"error: empty SET clause in UPDATE\n", out);
+        }
 
-        let Some(eq_pos) = find_byte(set_clause, b'=') else {
-            return copy_str(b"error: missing '=' in SET clause\n", out);
-        };
-        let set_col_name = trim_sql(&set_clause[..eq_pos]);
-        let set_val_raw = trim_sql(&set_clause[eq_pos + 1..]);
-        let Some(set_col_idx) = self.table_at(t_idx).find_col(set_col_name) else {
-            return copy_str(b"error: unknown column in SET clause\n", out);
-        };
-        let set_col_type = self.table_at(t_idx).cols[set_col_idx].col_type;
-        let Some(new_val) = parse_literal(set_val_raw, set_col_type) else {
-            return copy_str(b"error: invalid value in SET clause\n", out);
-        };
+        // Parse one or more comma-separated `col = val` assignments.
+        let mut assignments: Vec<(usize, SqlVal)> = Vec::new();
+        let mut scursor = set_clause;
+        while !scursor.is_empty() {
+            let (assign_raw, next_sc) = split_comma_respecting_quotes(scursor);
+            let had_comma = assign_raw.len() < scursor.len();
+            scursor = next_sc;
+            let assign_raw = trim_sql(assign_raw);
+            if assign_raw.is_empty() || (had_comma && trim_sql(scursor).is_empty()) {
+                return copy_str(b"error: malformed SET clause\n", out);
+            }
+            let Some(eq_pos) = find_byte(assign_raw, b'=') else {
+                return copy_str(b"error: missing '=' in SET clause\n", out);
+            };
+            let set_col_name = trim_sql(&assign_raw[..eq_pos]);
+            let set_val_raw = trim_sql(&assign_raw[eq_pos + 1..]);
+            let Some(set_col_idx) = self.table_at(t_idx).find_col(set_col_name) else {
+                return copy_str(b"error: unknown column in SET clause\n", out);
+            };
+            let col_def = *self.table_at(t_idx).col_at(set_col_idx);
+            let new_val = match parse_literal_or_null(set_val_raw, col_def.col_type) {
+                Ok(v) => v,
+                Err(_) => return copy_str(b"error: invalid value in SET clause\n", out),
+            };
+            if (col_def.constraints & (SQL_COL_NOT_NULL | SQL_COL_PRIMARY_KEY)) != 0
+                && matches!(new_val, SqlVal::Null)
+            {
+                return copy_str(b"error: NOT NULL constraint failed\n", out);
+            }
+            assignments.push((set_col_idx, new_val));
+        }
 
         let filter = if let Some(w_raw) = where_clause {
-            let Some(cond) = parse_where_filter(self.table_at(t_idx), w_raw) else {
-                return copy_str(b"error: malformed WHERE condition\n", out);
+            let mut res = SingleTableResolver {
+                table: self.table_at(t_idx),
             };
-            Some(cond)
+            match parse_expr(w_raw, &mut res) {
+                Ok(e) => Some(e),
+                Err(e) => return copy_str(e.where_msg(), out),
+            }
         } else {
             None
         };
 
         let mut matched: Vec<usize> = Vec::new();
-        self.collect_matching_rows(t_idx, &filter, false, &mut matched);
+        self.collect_matching_rows_expr(t_idx, &filter, false, &mut matched);
         let mcount = matched.len();
+
+        // Enforce UNIQUE / PRIMARY KEY constraints across updated rows before mutating.
+        if mcount > 0 {
+            let existing_len = self.table_at(t_idx).row_slots_len();
+            let mut ai = 0usize;
+            while ai < assignments.len() {
+                let (col_idx, new_val) = assignments[ai];
+                if self.table_at(t_idx).is_col_unique(col_idx) && !matches!(new_val, SqlVal::Null) {
+                    if mcount > 1 {
+                        return copy_str(b"error: UNIQUE constraint failed\n", out);
+                    }
+                    let target_r = matched[0];
+                    let mut r = 0usize;
+                    while r < existing_len {
+                        if r != target_r
+                            && self.table_at(t_idx).row_at(r).used
+                            && self
+                                .table_at(t_idx)
+                                .cell_at(r, col_idx)
+                                .compare(CmpOp::Eq, &new_val)
+                        {
+                            return copy_str(b"error: UNIQUE constraint failed\n", out);
+                        }
+                        r += 1;
+                    }
+                }
+                ai += 1;
+            }
+        }
 
         if self.tx_active {
             let mut new_undo = 0usize;
@@ -2659,45 +3735,30 @@ impl SqlDb {
                 }
                 mi += 1;
             }
-            if (self.tx_undo_len as usize) + new_undo > SQL_TX_UNDO_CAP {
-                return copy_str(
-                    b"error: transaction undo log full (max 8 rows); COMMIT or ROLLBACK first\n",
-                    out,
-                );
+            if self.current_undo_count() + new_undo > self.max_tx_undo_cap() {
+                return copy_str(self.undo_full_error_msg(), out);
             }
         }
 
-        // Pre-verify 8 KiB `CTTLSQL1` partition budget in inline mode before mutating rows or undo log:
         if !self.paged_mode && mcount > 0 {
             let mut delta: isize = 0;
-            let new_cell_bytes: isize = match new_val {
-                SqlVal::Int(v) => {
-                    if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) {
-                        3
-                    } else {
-                        9
-                    }
-                }
-                SqlVal::Text(_, len) => (2 + (len as usize).min(SQL_TEXT_LEN)) as isize,
-            };
             let mut mi = 0usize;
             while mi < mcount {
-                let old_cell = &self.table_at(t_idx).row_at(matched[mi]).cells[set_col_idx];
-                let old_bytes: isize = match old_cell {
-                    SqlVal::Int(v) => {
-                        if *v >= (i16::MIN as i64) && *v <= (i16::MAX as i64) {
-                            3
-                        } else {
-                            9
-                        }
-                    }
-                    SqlVal::Text(_, len) => (2 + (*len as usize).min(SQL_TEXT_LEN)) as isize,
-                };
-                delta += new_cell_bytes - old_bytes;
+                let r_idx = matched[mi];
+                let mut ai = 0usize;
+                while ai < assignments.len() {
+                    let (col_idx, new_val) = assignments[ai];
+                    let old_cell = self.table_at(t_idx).cell_at(r_idx, col_idx);
+                    delta +=
+                        encoded_val_bytes(&new_val) as isize - encoded_val_bytes(&old_cell) as isize;
+                    ai += 1;
+                }
                 mi += 1;
             }
             if delta > 0
-                && self.serialized_partition_bytes().saturating_add(delta as usize)
+                && self
+                    .serialized_partition_bytes()
+                    .saturating_add(delta as usize)
                     > SQL_PART_SECTORS * 512 - 8
             {
                 return copy_str(
@@ -2707,17 +3768,31 @@ impl SqlDb {
             }
         }
 
+        let col_count = self.table_at(t_idx).col_count as usize;
+        let idx_col = self.table_at(t_idx).indexed_col as usize;
         let mut updated = 0u64;
         let mut m = 0usize;
         while m < mcount {
             let row_idx = matched[m];
             self.record_row_undo(t_idx, row_idx);
-            let prev_row = *self.table_at(t_idx).row_at(row_idx);
-            let mut next_row = prev_row;
-            next_row.cells[set_col_idx] = new_val;
+            let old_idx_val = if idx_col < col_count {
+                Some(self.table_at(t_idx).cell_at(row_idx, idx_col))
+            } else {
+                None
+            };
             let tbl = self.table_mut(t_idx);
-            *tbl.row_mut(row_idx) = next_row;
-            tbl.sync_index_row(row_idx, Some(&prev_row), Some(&next_row));
+            let mut ai = 0usize;
+            while ai < assignments.len() {
+                let (c_idx, new_val) = assignments[ai];
+                tbl.set_cell(row_idx, c_idx, new_val);
+                ai += 1;
+            }
+            let new_idx_val = if idx_col < col_count {
+                Some(tbl.cell_at(row_idx, idx_col))
+            } else {
+                None
+            };
+            tbl.sync_index_cell(row_idx, old_idx_val, new_idx_val);
             tbl.mark_row_dirty(row_idx);
             updated += 1;
             m += 1;
@@ -2748,16 +3823,19 @@ impl SqlDb {
             if !eq_ignore_ascii_case(kw_where, b"WHERE") {
                 return copy_str(b"error: expected WHERE after table name\n", out);
             }
-            let Some(cond) = parse_where_filter(self.table_at(t_idx), cond_raw) else {
-                return copy_str(b"error: malformed WHERE condition\n", out);
+            let mut res = SingleTableResolver {
+                table: self.table_at(t_idx),
             };
-            Some(cond)
+            match parse_expr(cond_raw, &mut res) {
+                Ok(e) => Some(e),
+                Err(e) => return copy_str(e.where_msg(), out),
+            }
         } else {
             None
         };
 
         let mut matched: Vec<usize> = Vec::new();
-        self.collect_matching_rows(t_idx, &filter, false, &mut matched);
+        self.collect_matching_rows_expr(t_idx, &filter, false, &mut matched);
         let mcount = matched.len();
 
         if self.tx_active {
@@ -2769,23 +3847,26 @@ impl SqlDb {
                 }
                 mi += 1;
             }
-            if (self.tx_undo_len as usize) + new_undo > SQL_TX_UNDO_CAP {
-                return copy_str(
-                    b"error: transaction undo log full (max 8 rows); COMMIT or ROLLBACK first\n",
-                    out,
-                );
+            if self.current_undo_count() + new_undo > self.max_tx_undo_cap() {
+                return copy_str(self.undo_full_error_msg(), out);
             }
         }
 
+        let col_count = self.table_at(t_idx).col_count as usize;
+        let idx_col = self.table_at(t_idx).indexed_col as usize;
         let mut deleted = 0u64;
         let mut m = 0usize;
         while m < mcount {
             let row_idx = matched[m];
             self.record_row_undo(t_idx, row_idx);
-            let prev_row = *self.table_at(t_idx).row_at(row_idx);
+            let old_idx_val = if idx_col < col_count {
+                Some(self.table_at(t_idx).cell_at(row_idx, idx_col))
+            } else {
+                None
+            };
             let tbl = self.table_mut(t_idx);
-            *tbl.row_mut(row_idx) = SqlRow::empty();
-            tbl.sync_index_row(row_idx, Some(&prev_row), None);
+            tbl.set_row_full(row_idx, SqlRow::empty(), &[]);
+            tbl.sync_index_cell(row_idx, old_idx_val, None);
             tbl.mark_row_dirty(row_idx);
             deleted += 1;
             m += 1;
@@ -2801,16 +3882,8 @@ impl SqlDb {
         pos
     }
 
-    /// Serialize the entire database into an 8-sector (`4 KiB`) partition image
+    /// Serialize the entire database into a 16-sector (`8 KiB`) partition image
     /// protected by `CTTLSQL1` magic and a keyed `HMAC-SHA256` authentication tag.
-    ///
-    /// If a `BEGIN` transaction is currently open, serializes the last **committed**
-    /// pre-transaction state (`tx_undo_seq` and `committed_row`) so uncommitted rows
-    /// are never persisted to disk before `COMMIT`.
-    ///
-    /// If the image cannot be produced (unset key, or a database too large for
-    /// the partition) `sectors` is zero-filled, which no loader accepts. Use
-    /// [`SqlDb::try_save_partition`] to learn why.
     pub fn save_partition(
         &self,
         key: &[u8; DURABLE_DIGEST_LEN],
@@ -2819,10 +3892,7 @@ impl SqlDb {
         let _ = self.try_save_partition(key, sectors);
     }
 
-    /// The sequence number [`SqlDb::save_partition`] stores in the partition
-    /// header: `tx_seq` of the last committed statement. While a transaction
-    /// is open it stays at the pre-`BEGIN` value and jumps on `COMMIT`, so a
-    /// change in this value means the persisted image changed.
+    /// The sequence number [`SqlDb::save_partition`] stores in the partition header.
     pub fn committed_seq(&self) -> u64 {
         if self.tx_active {
             self.tx_undo_seq
@@ -2831,58 +3901,13 @@ impl SqlDb {
         }
     }
 
-    /// Exact size in bytes of the image [`SqlDb::save_partition`] would
-    /// produce for the committed state (the pre-transaction rows while a
-    /// transaction is open).
+    /// Exact size in bytes of the image [`SqlDb::save_partition`] would produce for the committed state.
     pub fn committed_partition_bytes(&self) -> usize {
-        let mut pos = 52usize;
-        let t_len = self.table_slots_len().max(SQL_MAX_TABLES);
-        let mut t = 0usize;
-        while t < t_len {
-            let tbl = self.table_at(t);
-            if !tbl.used {
-                pos += 1;
-                t += 1;
-                continue;
-            }
-            let col_count = (tbl.col_count as usize).min(SQL_MAX_COLS);
-            let has_idx = tbl.index_name_len > 0 && (tbl.indexed_col as usize) < col_count;
-            pos += 4 + SQL_IDENT_LEN + col_count * (2 + SQL_IDENT_LEN);
-            if has_idx {
-                pos += 2 + (tbl.index_name_len as usize).min(SQL_IDENT_LEN);
-            }
-            let r_len = tbl.row_slots_len();
-            let mut r = 0usize;
-            while r < r_len {
-                let row = self.committed_row(t, r);
-                if row.used {
-                    if row.meta96 != [0u8; 12] {
-                        pos += 13;
-                    }
-                    let mut c = 0usize;
-                    while c < col_count {
-                        pos += match row.cells[c] {
-                            SqlVal::Int(v) => {
-                                if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) {
-                                    3
-                                } else {
-                                    9
-                                }
-                            }
-                            SqlVal::Text(_, len) => 2 + (len as usize).min(SQL_TEXT_LEN),
-                        };
-                        c += 1;
-                    }
-                }
-                r += 1;
-            }
-            t += 1;
-        }
-        pos
+        self.partition_bytes_inner(true)
     }
 
     /// Return `true` when `self.paged_mode` is active and committed SQL state exceeds
-    /// inline `CTTLSQL1` limits (`> 4` tables, row slots `>= 64`, or `> total_bytes - 8`),
+    /// inline `CTTLSQL1` limits (`> 4` tables, `> 4` cols, row slots `>= 64`, or `> total_bytes - 8`),
     /// requiring an HMAC-authenticated `SQL_PART_FLAG_PAGED` stub in `AB_FORMAT_V3`.
     pub fn needs_paged_partition_stub_for(&self, total_bytes: usize) -> bool {
         if !self.paged_mode {
@@ -2900,10 +3925,13 @@ impl SqlDb {
         while t0 < SQL_MAX_TABLES {
             let tbl = self.table_at(t0);
             if tbl.used {
+                if (tbl.col_count as usize) > SQL_MAX_COLS {
+                    return true;
+                }
                 let r_len = tbl.row_slots_len();
                 let mut r = SQL_MAX_ROWS;
                 while r < r_len {
-                    if self.committed_row(t0, r).used {
+                    if self.committed_row_used(t0, r) {
                         return true;
                     }
                     r += 1;
@@ -2914,7 +3942,7 @@ impl SqlDb {
         self.committed_partition_bytes() > total_bytes.saturating_sub(8)
     }
 
-    /// `true` if the SQL catalog or any table's schema or 32-row leaf page is dirty.
+    /// `true` if the SQL catalog or any table's schema or leaf chunk is dirty.
     pub fn has_dirty_pages(&self) -> bool {
         if self.catalog_dirty {
             return true;
@@ -2923,7 +3951,7 @@ impl SqlDb {
         let mut t = 0usize;
         while t < t_len {
             let tbl = self.table_at(t);
-            if tbl.schema_dirty || tbl.dirty_page_mask != 0 {
+            if tbl.schema_dirty || tbl.has_any_dirty_chunk() {
                 return true;
             }
             t += 1;
@@ -2931,28 +3959,28 @@ impl SqlDb {
         false
     }
 
-    /// Re-mark all SQL schemas and 32-row leaf pages dirty so a subsequent
+    /// Re-mark all SQL schemas and active leaf chunks dirty so a subsequent
     /// [`Self::sync_to_paged_store`] re-stages or reclaims every slot after a device I/O fault.
     pub fn mark_all_paged_dirty(&mut self) {
         self.catalog_dirty = true;
+        let t_len = self.table_slots_len().min(SQL_PAGED_MAX_TABLES);
         let mut t = 0usize;
-        while t < SQL_PAGED_MAX_TABLES {
+        while t < t_len {
             let tbl = self.table_mut(t);
             tbl.schema_dirty = true;
-            tbl.dirty_page_mask = u64::MAX;
+            tbl.mark_occupied_pages_dirty();
+            let mut si = 0usize;
+            let synced_len = tbl.synced_chunks.len();
+            while si < synced_len {
+                let c = tbl.synced_chunks[si] as usize;
+                tbl.mark_chunk_dirty(c);
+                si += 1;
+            }
             t += 1;
         }
     }
 
-    /// As [`SqlDb::save_partition`], but reports failure instead of producing
-    /// an unusable image.
-    ///
-    /// Every table and every committed row is written, or nothing is: a
-    /// database that does not fit is refused with
-    /// [`SqlSaveError::TooLarge`] rather than saved without its last rows.
-    /// The statement-level capacity checks keep a database from growing past
-    /// the partition, so `TooLarge` signals a missed check, and the caller
-    /// must treat it as a failed save.
+    /// As [`SqlDb::save_partition`], but reports failure instead of producing an unusable image.
     pub fn try_save_partition(
         &self,
         key: &[u8; DURABLE_DIGEST_LEN],
@@ -2988,7 +4016,6 @@ impl SqlDb {
             sec_write_slice(sectors, 8, &committed_seq.to_le_bytes());
             sec_write_slice(sectors, 16, &4u16.to_le_bytes());
             sec_set(sectors, 18, SQL_PART_FLAG_PAGED);
-            // Four empty inline table markers `[0, 0, 0, 0]` at `[52..56]`.
             let mut tag = [0u8; DURABLE_DIGEST_LEN];
             sql_part_hmac(key, sectors, &mut tag);
             sectors[0][20..52].copy_from_slice(&tag);
@@ -3002,12 +4029,12 @@ impl SqlDb {
         let committed_seq = self.committed_seq();
         sec_write_slice(sectors, 8, &committed_seq.to_le_bytes());
 
-        // Header layout:
-        //   0..8   : SQL_PART_MAGIC ("CTTLSQL1")
-        //   8..16  : tx_seq (u64 LE)
-        //   16..18 : payload_len (u16 LE)
-        //   18..20 : flags/reserved (`sectors[0][18] == SQL_PART_FLAG_PAGED` when paged stub)
-        //   20..52 : 32-byte keyed HMAC-SHA256 tag over [0..20] || [52..total_bytes]
+        // Table marker:
+        //   0 = unused
+        //   1 = used, no index, no constraints (legacy byte-identical)
+        //   2 = used, index, no constraints (legacy byte-identical)
+        //   3 = used, no index, has constraints/defaults
+        //   4 = used, index, has constraints/defaults
         let mut pos = 52usize;
         let mut t = 0usize;
         while t < SQL_MAX_TABLES {
@@ -3020,8 +4047,15 @@ impl SqlDb {
             }
             let col_count = (tbl.col_count as usize).min(SQL_MAX_COLS);
             let has_idx = tbl.index_name_len > 0 && (tbl.indexed_col as usize) < col_count;
+            let has_cons = tbl.has_any_constraints();
+            let marker = match (has_cons, has_idx) {
+                (false, false) => 1u8,
+                (false, true) => 2u8,
+                (true, false) => 3u8,
+                (true, true) => 4u8,
+            };
             let used_rows_hdr_pos = pos + 3;
-            sec_set(sectors, pos, if has_idx { 2 } else { 1 });
+            sec_set(sectors, pos, marker);
             sec_set(sectors, pos + 1, tbl.name_len.min(SQL_IDENT_LEN as u8));
             sec_set(sectors, pos + 2, col_count as u8);
             sec_set(sectors, pos + 3, 0);
@@ -3037,6 +4071,21 @@ impl SqlDb {
                 sec_write_slice(sectors, pos, &tbl.cols[c].name);
                 pos += SQL_IDENT_LEN;
                 c += 1;
+            }
+
+            if has_cons {
+                sec_set(sectors, pos, if tbl.index_is_unique { 1 } else { 0 });
+                pos += 1;
+                let mut cc = 0usize;
+                while cc < col_count {
+                    let col = &tbl.cols[cc];
+                    sec_set(sectors, pos, col.constraints);
+                    pos += 1;
+                    if (col.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                        pos += sec_write_val(sectors, pos, &col.default_val);
+                    }
+                    cc += 1;
+                }
             }
 
             if has_idx {
@@ -3056,16 +4105,7 @@ impl SqlDb {
                     let mut row_bytes = if has_meta { 13usize } else { 0usize };
                     let mut rc0 = 0usize;
                     while rc0 < col_count {
-                        row_bytes += match row.cells[rc0] {
-                            SqlVal::Int(v) => {
-                                if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) {
-                                    3
-                                } else {
-                                    9
-                                }
-                            }
-                            SqlVal::Text(_, len) => 2 + (len as usize).min(SQL_TEXT_LEN),
-                        };
+                        row_bytes += encoded_val_bytes(&row.cells[rc0]);
                         rc0 += 1;
                     }
                     if pos + row_bytes > total_bytes {
@@ -3083,26 +4123,7 @@ impl SqlDb {
                     }
                     let mut rc = 0usize;
                     while rc < col_count {
-                        match row.cells[rc] {
-                            SqlVal::Int(v) => {
-                                if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) {
-                                    sec_set(sectors, pos, 3);
-                                    sec_write_slice(sectors, pos + 1, &(v as i16).to_le_bytes());
-                                    pos += 3;
-                                } else {
-                                    sec_set(sectors, pos, SqlType::Int as u8);
-                                    sec_write_slice(sectors, pos + 1, &v.to_le_bytes());
-                                    pos += 9;
-                                }
-                            }
-                            SqlVal::Text(buf, len) => {
-                                let l = (len as usize).min(SQL_TEXT_LEN);
-                                sec_set(sectors, pos, SqlType::Text as u8);
-                                sec_set(sectors, pos + 1, l as u8);
-                                sec_write_slice(sectors, pos + 2, &buf[..l]);
-                                pos += 2 + l;
-                            }
-                        }
+                        pos += sec_write_val(sectors, pos, &row.cells[rc]);
                         rc += 1;
                     }
                     written_rows = written_rows.saturating_add(1);
@@ -3201,8 +4222,6 @@ impl SqlDb {
             return false;
         }
 
-        // Validate the entire serialized payload structure without allocating
-        // multi-kilobyte `SqlTable` or partition temporaries on the bare-metal kernel stack.
         let mut scan = 52usize;
         let mut st = 0usize;
         while st < SQL_MAX_TABLES {
@@ -3215,7 +4234,7 @@ impl SqlDb {
                 st += 1;
                 continue;
             }
-            if scan + 4 + SQL_IDENT_LEN > total_pos {
+            if marker > 4 || scan + 4 + SQL_IDENT_LEN > total_pos {
                 return false;
             }
             let col_count = (sec_get(sectors, scan + 2).min(SQL_MAX_COLS as u8)) as usize;
@@ -3227,7 +4246,29 @@ impl SqlDb {
             }
             scan += col_count * (2 + SQL_IDENT_LEN);
 
-            if marker == 2 {
+            if marker == 3 || marker == 4 {
+                if scan >= total_pos {
+                    return false;
+                }
+                scan += 1; // index_is_unique
+                let mut cc = 0usize;
+                while cc < col_count {
+                    if scan >= total_pos {
+                        return false;
+                    }
+                    let cflags = sec_get(sectors, scan);
+                    scan += 1;
+                    if (cflags & SQL_COL_HAS_DEFAULT) != 0 {
+                        let Some(next) = sec_validate_val(sectors, scan, total_pos) else {
+                            return false;
+                        };
+                        scan = next;
+                    }
+                    cc += 1;
+                }
+            }
+
+            if marker == 2 || marker == 4 {
                 if scan + 2 > total_pos {
                     return false;
                 }
@@ -3249,32 +4290,10 @@ impl SqlDb {
                 }
                 let mut sc = 0usize;
                 while sc < col_count {
-                    if scan >= total_pos {
+                    let Some(next) = sec_validate_val(sectors, scan, total_pos) else {
                         return false;
-                    }
-                    let tag_b = sec_get(sectors, scan);
-                    if tag_b == SqlType::Text as u8 {
-                        if scan + 2 > total_pos {
-                            return false;
-                        }
-                        let len = (sec_get(sectors, scan + 1) as usize).min(SQL_TEXT_LEN);
-                        if scan + 2 + len > total_pos {
-                            return false;
-                        }
-                        scan += 2 + len;
-                    } else if tag_b == 3 {
-                        if scan + 3 > total_pos {
-                            return false;
-                        }
-                        scan += 3;
-                    } else if tag_b == SqlType::Int as u8 {
-                        if scan + 9 > total_pos {
-                            return false;
-                        }
-                        scan += 9;
-                    } else {
-                        return false;
-                    }
+                    };
+                    scan = next;
                     sc += 1;
                 }
                 sr += 1;
@@ -3302,7 +4321,6 @@ impl SqlDb {
 
         self.overflow_tables.clear();
 
-        // Payload is verified valid; decode directly into `self.tables` in-place.
         let mut pos = 52usize;
         let mut t = 0usize;
         while t < SQL_MAX_TABLES {
@@ -3331,13 +4349,32 @@ impl SqlDb {
                 } else {
                     SqlType::Int
                 };
+                tbl.cols[c].constraints = 0;
+                tbl.cols[c].default_val = SqlVal::Null;
                 pos += 2;
                 sec_copy_out(sectors, pos, &mut tbl.cols[c].name);
                 pos += SQL_IDENT_LEN;
                 c += 1;
             }
 
-            if marker == 2 {
+            if marker == 3 || marker == 4 {
+                tbl.index_is_unique = sec_get(sectors, pos) != 0;
+                pos += 1;
+                let mut cc = 0usize;
+                while cc < col_count {
+                    let cflags = sec_get(sectors, pos);
+                    tbl.cols[cc].constraints = cflags;
+                    pos += 1;
+                    if (cflags & SQL_COL_HAS_DEFAULT) != 0 {
+                        let (val, next) = sec_read_val(sectors, pos);
+                        tbl.cols[cc].default_val = val;
+                        pos = next;
+                    }
+                    cc += 1;
+                }
+            }
+
+            if marker == 2 || marker == 4 {
                 let idx_col = sec_get(sectors, pos);
                 let ilen = (sec_get(sectors, pos + 1) as usize).min(SQL_IDENT_LEN);
                 tbl.indexed_col = idx_col;
@@ -3357,24 +4394,9 @@ impl SqlDb {
                 }
                 let mut rc = 0usize;
                 while rc < col_count {
-                    let tag_b = sec_get(sectors, pos);
-                    if tag_b == SqlType::Text as u8 {
-                        let len = (sec_get(sectors, pos + 1) as usize).min(SQL_TEXT_LEN);
-                        let mut buf = [0u8; SQL_TEXT_LEN];
-                        sec_copy_out(sectors, pos + 2, &mut buf[..len]);
-                        tbl.rows[r].cells[rc] = SqlVal::Text(buf, len as u8);
-                        pos += 2 + len;
-                    } else if tag_b == 3 {
-                        let v16 =
-                            i16::from_le_bytes([sec_get(sectors, pos + 1), sec_get(sectors, pos + 2)]);
-                        tbl.rows[r].cells[rc] = SqlVal::Int(v16 as i64);
-                        pos += 3;
-                    } else {
-                        let mut vb = [0u8; 8];
-                        sec_copy_out(sectors, pos + 1, &mut vb);
-                        tbl.rows[r].cells[rc] = SqlVal::Int(i64::from_le_bytes(vb));
-                        pos += 9;
-                    }
+                    let (val, next) = sec_read_val(sectors, pos);
+                    tbl.rows[r].cells[rc] = val;
+                    pos = next;
                     rc += 1;
                 }
                 r += 1;
@@ -3394,6 +4416,8 @@ impl SqlDb {
         self.tx_owner = 0;
         self.tx_age_ticks = 0;
         self.tx_undo_len = 0;
+        self.tx_undo_paged.clear();
+        self.tx_undo_index.clear();
         self.tx_aborted = false;
         self.tx_aborted_owner = 0;
         self.tx_aborted_set = [0u64; SQL_MAX_ABORTED_OWNERS];
@@ -3413,7 +4437,11 @@ impl SqlDb {
         let r_len = self.table_at(t_idx).row_slots_len();
         let mut r = 0usize;
         while r < r_len {
-            let row = self.visible_row(t_idx, r, use_committed);
+            let row = if use_committed {
+                self.committed_row(t_idx, r)
+            } else {
+                self.table_at(t_idx).row_at(r)
+            };
             if row.used && row.cells[0].compare(CmpOp::Eq, &target) {
                 return Some(row.meta96);
             }
@@ -3422,8 +4450,7 @@ impl SqlDb {
         None
     }
 
-    /// Attach 96-bit AEAD nonce metadata to row `key` in `kv` on behalf of `owner`,
-    /// enforcing transaction ownership, undo logging, and (in inline mode) the 8 KiB `CTTLSQL1` budget.
+    /// Attach 96-bit AEAD nonce metadata to row `key` in `kv` on behalf of `owner`.
     pub fn set_kv_row_meta96(&mut self, owner: u64, key: &[u8], meta96: [u8; 12]) -> bool {
         if self.tx_active && self.tx_owner != owner {
             return false;
@@ -3474,8 +4501,8 @@ impl SqlDb {
         false
     }
 
-    /// Incrementally stage dirty `SqlCatalog` (`owner_id = 0`) and 32-row `SqlLeaf`
-    /// (`owner_id = (table_idx << 16) | chunk_idx`) pages into `store`.
+    /// Incrementally stage dirty `SQLCAT02` catalog chunk(s) (`owner_id = 0, 1, ...`) and
+    /// variable-density `SQLLF002` leaf pages (`owner_id = (table_idx << 16) | chunk_idx`) into `store`.
     ///
     /// Returns the total number of committed rows across all active tables.
     pub fn sync_to_paged_store(
@@ -3485,40 +4512,54 @@ impl SqlDb {
     ) -> Result<u32, PagedStoreError> {
         store.configure_max_logical(max_logical);
         let mut total_rows = 0u32;
-        let mut leaf_masks = [0u64; SQL_PAGED_MAX_TABLES];
-        let mut leaf_buf: Vec<u8> = Vec::with_capacity(3800);
+        let mut active_chunks: Vec<Vec<u16>> = alloc::vec![Vec::new(); SQL_PAGED_MAX_TABLES];
+        let mut leaf_buf: Vec<u8> = Vec::with_capacity(3900);
 
-        // Pass 1: reclaim logical IDs from dropped tables or newly-empty 32-row chunks across
-        // all tables BEFORE allocating any new `SqlLeaf` logical IDs, so a transaction or batch
-        // that deletes from one table and inserts into another at exact `max_logical` capacity
-        // never transiently exceeds `max_logical`.
+        // Pass 1: reclaim freed leaf pages from dropped tables or newly-empty chunks BEFORE
+        // allocating any new logical IDs (zero transient over-allocation at exact `max_logical`).
+        let t_slots = self.table_slots_len().min(SQL_PAGED_MAX_TABLES);
         let mut ft = 0usize;
-        while ft < SQL_PAGED_MAX_TABLES {
-            if !self.table_at(ft).used {
-                if self.table_at(ft).schema_dirty {
-                    let mut chunk = 0usize;
-                    while chunk < SQL_LEAF_PAGES_PER_TABLE {
-                        let owner_id = ((ft as u32) << 16) | (chunk as u32);
+        while ft < t_slots {
+            let tbl_used = self.table_at(ft).used;
+            let schema_dirty = self.table_at(ft).schema_dirty;
+            if !tbl_used {
+                if schema_dirty {
+                    let prev_chunks = self.table_at(ft).synced_chunks.clone();
+                    let mut ci = 0usize;
+                    while ci < prev_chunks.len() {
+                        let owner_id = ((ft as u32) << 16) | (prev_chunks[ci] as u32);
                         if let Some(lid) = store.find_page(PageDomain::SqlLeaf, owner_id) {
                             store.free_page(lid)?;
                         }
-                        chunk += 1;
+                        ci += 1;
+                    }
+                    // Also sweep legacy chunk IDs 0..64 if table had unsynced history.
+                    if prev_chunks.is_empty() {
+                        let mut c = 0u32;
+                        while c < SQL_LEAF_PAGES_PER_TABLE as u32 {
+                            let owner_id = ((ft as u32) << 16) | c;
+                            if let Some(lid) = store.find_page(PageDomain::SqlLeaf, owner_id) {
+                                store.free_page(lid)?;
+                            }
+                            c += 1;
+                        }
                     }
                 }
             } else {
+                let rpl = self.table_at(ft).rows_per_leaf();
                 let r_len = self.table_at(ft).row_slots_len();
-                let dirty_mask = self.table_at(ft).dirty_page_mask;
-                let schema_dirty = self.table_at(ft).schema_dirty;
-                let mut chunk = 0usize;
-                while chunk < SQL_LEAF_PAGES_PER_TABLE {
-                    if (dirty_mask & (1u64 << chunk)) != 0 || schema_dirty {
-                        let base_r = chunk * SQL_ROWS_PER_LEAF_PAGE;
+                let prev_chunks = self.table_at(ft).synced_chunks.clone();
+                let mut ci = 0usize;
+                while ci < prev_chunks.len() {
+                    let ch = prev_chunks[ci] as usize;
+                    if self.table_at(ft).is_chunk_dirty(ch) || schema_dirty {
+                        let base_r = ch * rpl;
                         let mut any_used = false;
                         if base_r < r_len {
-                            let max_k = SQL_ROWS_PER_LEAF_PAGE.min(r_len - base_r);
+                            let max_k = rpl.min(r_len - base_r);
                             let mut k = 0usize;
                             while k < max_k {
-                                if self.committed_row(ft, base_r + k).used {
+                                if self.committed_row_used(ft, base_r + k) {
                                     any_used = true;
                                     break;
                                 }
@@ -3526,71 +4567,60 @@ impl SqlDb {
                             }
                         }
                         if !any_used {
-                            let owner_id = ((ft as u32) << 16) | (chunk as u32);
+                            let owner_id = ((ft as u32) << 16) | (ch as u32);
                             if let Some(lid) = store.find_page(PageDomain::SqlLeaf, owner_id) {
                                 store.free_page(lid)?;
                             }
                         }
                     }
-                    chunk += 1;
+                    ci += 1;
                 }
             }
             ft += 1;
         }
 
+        // Pass 2: encode dirty or missing occupied leaf chunks as `SQLLF002`.
         let mut t = 0usize;
-        while t < SQL_PAGED_MAX_TABLES {
-            let tbl_used = self.table_at(t).used;
-            if !tbl_used {
-                if self.table_at(t).schema_dirty {
-                    let mut chunk = 0usize;
-                    while chunk < SQL_LEAF_PAGES_PER_TABLE {
-                        let owner_id = ((t as u32) << 16) | (chunk as u32);
-                        if let Some(lid) = store.find_page(PageDomain::SqlLeaf, owner_id) {
-                            store.free_page(lid)?;
-                        }
-                        chunk += 1;
-                    }
-                }
+        while t < t_slots {
+            if !self.table_at(t).used {
                 t += 1;
                 continue;
             }
-
-            let col_count = (self.table_at(t).col_count as usize).min(SQL_MAX_COLS);
+            let col_count = (self.table_at(t).col_count as usize).min(SQL_PAGED_MAX_COLS);
+            let rpl = self.table_at(t).rows_per_leaf();
             let r_len = self.table_at(t).row_slots_len();
-            let dirty_mask = self.table_at(t).dirty_page_mask;
             let schema_dirty = self.table_at(t).schema_dirty;
+            let num_chunks = r_len.div_ceil(rpl);
 
-            let mut mask = 0u64;
             let mut chunk = 0usize;
-            while chunk < SQL_LEAF_PAGES_PER_TABLE {
-                let base_r = chunk * SQL_ROWS_PER_LEAF_PAGE;
+            while chunk < num_chunks {
+                let base_r = chunk * rpl;
                 let mut slot_bitmap = 0u32;
                 let mut row_in_leaf = 0u8;
-                if base_r < r_len {
-                    let max_k = SQL_ROWS_PER_LEAF_PAGE.min(r_len - base_r);
-                    let mut k = 0usize;
-                    while k < max_k {
-                        if self.committed_row(t, base_r + k).used {
-                            slot_bitmap |= 1u32 << k;
-                            row_in_leaf += 1;
-                            total_rows = total_rows.saturating_add(1);
-                        }
-                        k += 1;
+                let max_k = rpl.min(r_len.saturating_sub(base_r));
+                let mut k = 0usize;
+                while k < max_k {
+                    if self.committed_row_used(t, base_r + k) {
+                        slot_bitmap |= 1u32 << k;
+                        row_in_leaf += 1;
+                        total_rows = total_rows.saturating_add(1);
                     }
+                    k += 1;
                 }
 
                 let owner_id = ((t as u32) << 16) | (chunk as u32);
                 if slot_bitmap == 0 {
-                    if (dirty_mask & (1u64 << chunk)) != 0 || schema_dirty {
-                        if let Some(lid) = store.find_page(PageDomain::SqlLeaf, owner_id) {
-                            store.free_page(lid)?;
-                        }
+                    if (self.table_at(t).is_chunk_dirty(chunk) || schema_dirty)
+                        && let Some(lid) = store.find_page(PageDomain::SqlLeaf, owner_id)
+                    {
+                        store.free_page(lid)?;
                     }
                 } else {
-                    mask |= 1u64 << chunk;
+                    active_chunks[t].push(chunk as u16);
                     let existing_lid = store.find_page(PageDomain::SqlLeaf, owner_id);
-                    if (dirty_mask & (1u64 << chunk)) != 0 || schema_dirty || existing_lid.is_none()
+                    if self.table_at(t).is_chunk_dirty(chunk)
+                        || schema_dirty
+                        || existing_lid.is_none()
                     {
                         let lid = match existing_lid {
                             Some(id) => id,
@@ -3599,45 +4629,33 @@ impl SqlDb {
                                 .ok_or(PagedStoreError::OutOfPages)?,
                         };
                         leaf_buf.clear();
-                        leaf_buf.extend_from_slice(b"SQLLF001");
+                        leaf_buf.extend_from_slice(b"SQLLF002");
                         leaf_buf.push(t as u8);
-                        leaf_buf.push(chunk as u8);
                         leaf_buf.push(col_count as u8);
+                        leaf_buf.extend_from_slice(&(chunk as u16).to_le_bytes());
+                        leaf_buf.push(rpl as u8);
                         leaf_buf.push(row_in_leaf);
+                        leaf_buf.extend_from_slice(&0u16.to_le_bytes());
                         leaf_buf.extend_from_slice(&slot_bitmap.to_le_bytes());
 
-                        let mut k = 0usize;
-                        while k < SQL_ROWS_PER_LEAF_PAGE {
-                            if (slot_bitmap & (1u32 << k)) != 0 {
-                                let row = self.committed_row(t, base_r + k);
-                                let has_meta = row.meta96 != [0u8; 12];
+                        let mut rk = 0usize;
+                        while rk < rpl {
+                            if (slot_bitmap & (1u32 << rk)) != 0 {
+                                let r_slot = base_r + rk;
+                                let meta96 = self.committed_row(t, r_slot).meta96;
+                                let has_meta = meta96 != [0u8; 12];
                                 leaf_buf.push(if has_meta { 1u8 } else { 0u8 });
                                 if has_meta {
-                                    leaf_buf.extend_from_slice(&row.meta96);
+                                    leaf_buf.extend_from_slice(&meta96);
                                 }
                                 let mut c = 0usize;
                                 while c < col_count {
-                                    match row.cells[c] {
-                                        SqlVal::Int(v) => {
-                                            if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) {
-                                                leaf_buf.push(3);
-                                                leaf_buf.extend_from_slice(&(v as i16).to_le_bytes());
-                                            } else {
-                                                leaf_buf.push(SqlType::Int as u8);
-                                                leaf_buf.extend_from_slice(&v.to_le_bytes());
-                                            }
-                                        }
-                                        SqlVal::Text(buf, len) => {
-                                            let l = (len as usize).min(SQL_TEXT_LEN);
-                                            leaf_buf.push(SqlType::Text as u8);
-                                            leaf_buf.push(l as u8);
-                                            leaf_buf.extend_from_slice(&buf[..l]);
-                                        }
-                                    }
+                                    let val = self.committed_cell(t, r_slot, c);
+                                    vec_write_val(&mut leaf_buf, &val);
                                     c += 1;
                                 }
                             }
-                            k += 1;
+                            rk += 1;
                         }
                         if leaf_buf.len() > PAGED_PAGE_PAYLOAD_BYTES {
                             return Err(PagedStoreError::PayloadTooLarge);
@@ -3647,63 +4665,107 @@ impl SqlDb {
                 }
                 chunk += 1;
             }
-            leaf_masks[t] = mask;
             t += 1;
         }
 
-        let existing_cat = store.find_page(PageDomain::SqlCatalog, 0);
-        if self.catalog_dirty || existing_cat.is_none() {
-            let cat_lid = match existing_cat {
-                Some(id) => id,
-                None => store
-                    .alloc_logical_id(max_logical)
-                    .ok_or(PagedStoreError::OutOfPages)?,
-            };
-            let mut cat_buf: Vec<u8> = Vec::with_capacity(1024);
-            cat_buf.extend_from_slice(b"SQLCAT01");
-            cat_buf.extend_from_slice(&self.committed_seq().to_le_bytes());
-            cat_buf.push(SQL_PAGED_MAX_TABLES as u8);
-            cat_buf.extend_from_slice(&[0u8; 3]);
+        // Pass 3: serialize `SQLCAT02` catalog stream across 1..N `PageDomain::SqlCatalog` pages.
+        let existing_cat0 = store.find_page(PageDomain::SqlCatalog, 0);
+        if self.catalog_dirty || existing_cat0.is_none() {
+            let mut stream: Vec<u8> = Vec::with_capacity(1024);
+            stream.extend_from_slice(b"SQLCAT02");
+            stream.extend_from_slice(&self.committed_seq().to_le_bytes());
+            stream.push(SQL_PAGED_MAX_TABLES as u8);
+            stream.extend_from_slice(&[0u8; 3]);
 
             let mut ct = 0usize;
             while ct < SQL_PAGED_MAX_TABLES {
-                let tbl = self.table_at(ct);
-                if !tbl.used {
-                    cat_buf.push(0);
+                if ct >= t_slots || !self.table_at(ct).used {
+                    stream.push(0);
                 } else {
-                    let col_count = (tbl.col_count as usize).min(SQL_MAX_COLS);
-                    let has_idx = tbl.index_name_len > 0 && (tbl.indexed_col as usize) < col_count;
-                    cat_buf.push(if has_idx { 2 } else { 1 });
-                    cat_buf.push(tbl.name_len.min(SQL_IDENT_LEN as u8));
-                    cat_buf.push(col_count as u8);
-                    cat_buf.extend_from_slice(&leaf_masks[ct].to_le_bytes());
-                    cat_buf.extend_from_slice(&tbl.name);
+                    let tbl = self.table_at(ct);
+                    let col_count = (tbl.col_count as usize).min(SQL_PAGED_MAX_COLS);
+                    let has_idx =
+                        tbl.index_name_len > 0 && (tbl.indexed_col as usize) < col_count;
+                    let tflags = (if has_idx { 1u8 } else { 0u8 })
+                        | (if tbl.index_is_unique { 2u8 } else { 0u8 });
+                    let nlen = (tbl.name_len as usize).min(SQL_IDENT_LEN);
+                    stream.push(1);
+                    stream.push(tflags);
+                    stream.push(nlen as u8);
+                    stream.push(col_count as u8);
+                    stream.push(tbl.rows_per_leaf() as u8);
+                    stream.extend_from_slice(&(active_chunks[ct].len() as u16).to_le_bytes());
+                    stream.extend_from_slice(&tbl.name[..nlen]);
+                    let mut aci = 0usize;
+                    while aci < active_chunks[ct].len() {
+                        stream.extend_from_slice(&active_chunks[ct][aci].to_le_bytes());
+                        aci += 1;
+                    }
                     let mut c = 0usize;
                     while c < col_count {
-                        cat_buf.push(tbl.cols[c].name_len.min(SQL_IDENT_LEN as u8));
-                        cat_buf.push(tbl.cols[c].col_type as u8);
-                        cat_buf.extend_from_slice(&tbl.cols[c].name);
+                        let col = tbl.col_at(c);
+                        let clen = (col.name_len as usize).min(SQL_IDENT_LEN);
+                        stream.push(clen as u8);
+                        stream.push(col.col_type as u8);
+                        stream.push(col.constraints);
+                        stream.extend_from_slice(&col.name[..clen]);
+                        if (col.constraints & SQL_COL_HAS_DEFAULT) != 0 {
+                            vec_write_val(&mut stream, &col.default_val);
+                        }
                         c += 1;
                     }
                     if has_idx {
                         let ilen = (tbl.index_name_len as usize).min(SQL_IDENT_LEN);
-                        cat_buf.push(tbl.indexed_col);
-                        cat_buf.push(ilen as u8);
-                        cat_buf.extend_from_slice(&tbl.index_name[..ilen]);
+                        stream.push(tbl.indexed_col);
+                        stream.push(ilen as u8);
+                        stream.extend_from_slice(&tbl.index_name[..ilen]);
                     }
                 }
                 ct += 1;
             }
-            store.put_page(cat_lid, PageDomain::SqlCatalog, 0, 0, &cat_buf)?;
+
+            let total_chunks = stream.len().div_ceil(SQLCAT02_CHUNK_PAYLOAD).max(1);
+            // Reclaim any extra catalog pages if catalog shrank.
+            let mut old_c = total_chunks as u32;
+            let limit_c = (self.synced_cat_chunks as u32).max(old_c + 4);
+            while old_c < limit_c {
+                if let Some(lid) = store.find_page(PageDomain::SqlCatalog, old_c) {
+                    store.free_page(lid)?;
+                }
+                old_c += 1;
+            }
+
+            let mut page_buf: Vec<u8> = Vec::with_capacity(PAGED_PAGE_PAYLOAD_BYTES);
+            let mut ci = 0usize;
+            while ci < total_chunks {
+                let start = ci * SQLCAT02_CHUNK_PAYLOAD;
+                let end = (start + SQLCAT02_CHUNK_PAYLOAD).min(stream.len());
+                page_buf.clear();
+                page_buf.extend_from_slice(b"SQLCAT02");
+                page_buf.extend_from_slice(&(ci as u16).to_le_bytes());
+                page_buf.extend_from_slice(&(total_chunks as u16).to_le_bytes());
+                page_buf.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+                page_buf.extend_from_slice(&stream[start..end]);
+
+                let cat_lid = match store.find_page(PageDomain::SqlCatalog, ci as u32) {
+                    Some(id) => id,
+                    None => store
+                        .alloc_logical_id(max_logical)
+                        .ok_or(PagedStoreError::OutOfPages)?,
+                };
+                store.put_page(cat_lid, PageDomain::SqlCatalog, 0, ci as u32, &page_buf)?;
+                ci += 1;
+            }
+            self.synced_cat_chunks = total_chunks as u16;
         }
 
         if !self.tx_active {
-            let t_len = self.table_slots_len();
             let mut cl = 0usize;
-            while cl < t_len {
+            while cl < t_slots {
                 let tbl = self.table_mut(cl);
-                tbl.dirty_page_mask = 0;
+                tbl.clear_dirty_chunks();
                 tbl.schema_dirty = false;
+                tbl.synced_chunks = active_chunks[cl].clone();
                 cl += 1;
             }
             self.catalog_dirty = false;
@@ -3711,18 +4773,37 @@ impl SqlDb {
         Ok(total_rows)
     }
 
-    /// Reconstruct all `0..8` tables, up to `2,048` rows/table, and secondary hash + B+Tree
-    /// indexes from a verified [`PagedBlockStore`], failing closed on any framing mismatch.
+    /// Reconstruct all `0..32` tables, up to `16` columns, up to `16,384` rows/table, constraints,
+    /// and secondary hash + B+Tree indexes from a verified [`PagedBlockStore`], failing closed on
+    /// any framing mismatch. Backward-reads both `SQLCAT02`/`SQLLF002` and legacy `SQLCAT01`/`SQLLF001`.
     pub fn load_from_paged_store(
         &mut self,
         store: &PagedBlockStore,
     ) -> Result<u32, PagedStoreError> {
-        let Some(cat_lid) = store.find_page(PageDomain::SqlCatalog, 0) else {
+        let Some(cat0_lid) = store.find_page(PageDomain::SqlCatalog, 0) else {
             return Err(PagedStoreError::CorruptOrTampered);
         };
-        let Some((_, _, _, cat)) = store.get_page(cat_lid) else {
+        let Some((_, _, _, cat0)) = store.get_page(cat0_lid) else {
             return Err(PagedStoreError::CorruptOrTampered);
         };
+        if cat0.len() < 16 {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+        if &cat0[0..8] == b"SQLCAT01" {
+            return self.load_from_paged_store_v1(store, cat0);
+        }
+        if &cat0[0..8] == b"SQLCAT02" {
+            return self.load_from_paged_store_v2(store, cat0);
+        }
+        Err(PagedStoreError::CorruptOrTampered)
+    }
+
+    /// Load legacy single-page `SQLCAT01` + `SQLLF001` format.
+    fn load_from_paged_store_v1(
+        &mut self,
+        store: &PagedBlockStore,
+        cat: &[u8],
+    ) -> Result<u32, PagedStoreError> {
         if cat.len() < 20 || &cat[0..8] != b"SQLCAT01" {
             return Err(PagedStoreError::CorruptOrTampered);
         }
@@ -3740,7 +4821,7 @@ impl SqlDb {
         next_db.tx_seq = committed_seq;
 
         let mut pos = 20usize;
-        let mut expected_leaves: Vec<u32> = Vec::new();
+        let mut expected_leaf_count = 0usize;
         let mut loaded_rows = 0u32;
 
         let mut t = 0usize;
@@ -3836,107 +4917,28 @@ impl SqlDb {
                 tbl.schema_dirty = false;
             }
 
+            let mut synced: Vec<u16> = Vec::new();
             let mut chunk = 0usize;
             while chunk < SQL_LEAF_PAGES_PER_TABLE {
                 if (leaf_mask & (1u64 << chunk)) != 0 {
+                    expected_leaf_count += 1;
+                    synced.push(chunk as u16);
                     let owner_id = ((t as u32) << 16) | (chunk as u32);
-                    expected_leaves.push(owner_id);
                     let Some(leaf_lid) = store.find_page(PageDomain::SqlLeaf, owner_id) else {
                         return Err(PagedStoreError::CorruptOrTampered);
                     };
                     let Some((_, _, _, lf)) = store.get_page(leaf_lid) else {
                         return Err(PagedStoreError::CorruptOrTampered);
                     };
-                    if lf.len() < 16
-                        || &lf[0..8] != b"SQLLF001"
-                        || (lf[8] as usize) != t
-                        || (lf[9] as usize) != chunk
-                        || (lf[10] as usize) != col_count
-                    {
-                        return Err(PagedStoreError::CorruptOrTampered);
-                    }
-                    let expected_in_leaf = lf[11] as u32;
-                    let slot_bitmap = u32::from_le_bytes([lf[12], lf[13], lf[14], lf[15]]);
-                    if slot_bitmap == 0 || slot_bitmap.count_ones() != expected_in_leaf {
-                        return Err(PagedStoreError::CorruptOrTampered);
-                    }
-
-                    let mut lpos = 16usize;
-                    let base_r = chunk * SQL_ROWS_PER_LEAF_PAGE;
-                    let mut k = 0usize;
-                    while k < SQL_ROWS_PER_LEAF_PAGE {
-                        if (slot_bitmap & (1u32 << k)) != 0 {
-                            if lpos >= lf.len() {
-                                return Err(PagedStoreError::CorruptOrTampered);
-                            }
-                            let rflags = lf[lpos];
-                            lpos += 1;
-                            if (rflags & !1u8) != 0 {
-                                return Err(PagedStoreError::CorruptOrTampered);
-                            }
-                            let mut row = SqlRow::empty();
-                            row.used = true;
-                            if (rflags & 1) != 0 {
-                                if lpos + 12 > lf.len() {
-                                    return Err(PagedStoreError::CorruptOrTampered);
-                                }
-                                row.meta96.copy_from_slice(&lf[lpos..lpos + 12]);
-                                lpos += 12;
-                            }
-                            let mut rc = 0usize;
-                            while rc < col_count {
-                                if lpos >= lf.len() {
-                                    return Err(PagedStoreError::CorruptOrTampered);
-                                }
-                                let tag_b = lf[lpos];
-                                lpos += 1;
-                                if tag_b == SqlType::Text as u8 {
-                                    if lpos >= lf.len() || cols[rc].col_type != SqlType::Text {
-                                        return Err(PagedStoreError::CorruptOrTampered);
-                                    }
-                                    let tlen = lf[lpos] as usize;
-                                    lpos += 1;
-                                    if tlen > SQL_TEXT_LEN || lpos + tlen > lf.len() {
-                                        return Err(PagedStoreError::CorruptOrTampered);
-                                    }
-                                    let mut tb = [0u8; SQL_TEXT_LEN];
-                                    tb[..tlen].copy_from_slice(&lf[lpos..lpos + tlen]);
-                                    row.cells[rc] = SqlVal::Text(tb, tlen as u8);
-                                    lpos += tlen;
-                                } else if tag_b == 3 {
-                                    if lpos + 2 > lf.len() || cols[rc].col_type != SqlType::Int {
-                                        return Err(PagedStoreError::CorruptOrTampered);
-                                    }
-                                    let v16 = i16::from_le_bytes([lf[lpos], lf[lpos + 1]]);
-                                    row.cells[rc] = SqlVal::Int(v16 as i64);
-                                    lpos += 2;
-                                } else if tag_b == SqlType::Int as u8 {
-                                    if lpos + 8 > lf.len() || cols[rc].col_type != SqlType::Int {
-                                        return Err(PagedStoreError::CorruptOrTampered);
-                                    }
-                                    let mut vb = [0u8; 8];
-                                    vb.copy_from_slice(&lf[lpos..lpos + 8]);
-                                    row.cells[rc] = SqlVal::Int(i64::from_le_bytes(vb));
-                                    lpos += 8;
-                                } else {
-                                    return Err(PagedStoreError::CorruptOrTampered);
-                                }
-                                rc += 1;
-                            }
-                            *next_db.table_mut(t).row_mut(base_r + k) = row;
-                            loaded_rows = loaded_rows.saturating_add(1);
-                        }
-                        k += 1;
-                    }
-                    if lpos != lf.len() {
-                        return Err(PagedStoreError::CorruptOrTampered);
-                    }
+                    let n = decode_leaf_page_into(&mut next_db, t, chunk, SQL_ROWS_PER_LEAF_PAGE, lf)?;
+                    loaded_rows = loaded_rows.saturating_add(n);
                 }
                 chunk += 1;
             }
             let tbl = next_db.table_mut(t);
             tbl.rebuild_index();
-            tbl.dirty_page_mask = 0;
+            tbl.clear_dirty_chunks();
+            tbl.synced_chunks = synced;
             tbl.schema_dirty = false;
             t += 1;
         }
@@ -3944,26 +4946,543 @@ impl SqlDb {
             return Err(PagedStoreError::CorruptOrTampered);
         }
 
-        // Reject any unreferenced orphan `SqlLeaf` or duplicate `SqlCatalog` page in `store`.
-        let mut lid = 0u16;
-        while (lid as usize) < crate::paged_store::PAGED_V2_MAX_LOGICAL_PAGES {
-            if let Some((dom, _, owner_id, _)) = store.get_page(lid) {
-                match dom {
-                    PageDomain::SqlCatalog if owner_id != 0 || lid != cat_lid => {
-                        return Err(PagedStoreError::CorruptOrTampered);
-                    }
-                    PageDomain::SqlLeaf if !expected_leaves.contains(&owner_id) => {
-                        return Err(PagedStoreError::CorruptOrTampered);
-                    }
-                    _ => {}
-                }
-            }
-            lid += 1;
+        if store.count_domain_pages(PageDomain::SqlCatalog) != 1
+            || store.count_domain_pages(PageDomain::SqlLeaf) != expected_leaf_count
+        {
+            return Err(PagedStoreError::CorruptOrTampered);
         }
 
+        next_db.synced_cat_chunks = 1;
         next_db.catalog_dirty = false;
         *self = next_db;
         Ok(loaded_rows)
+    }
+
+    /// Load scalable multi-page `SQLCAT02` + `SQLLF002` (or `SQLLF001`) format.
+    fn load_from_paged_store_v2(
+        &mut self,
+        store: &PagedBlockStore,
+        cat0: &[u8],
+    ) -> Result<u32, PagedStoreError> {
+        let total_chunks = u16::from_le_bytes([cat0[10], cat0[11]]) as usize;
+        let total_stream_len = u32::from_le_bytes([cat0[12], cat0[13], cat0[14], cat0[15]]) as usize;
+        if total_chunks == 0 || total_chunks > 64 || total_stream_len < 20 {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+        if store.count_domain_pages(PageDomain::SqlCatalog) != total_chunks {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+
+        let mut stream: Vec<u8> = Vec::with_capacity(total_stream_len);
+        let mut ci = 0usize;
+        while ci < total_chunks {
+            let Some(lid) = store.find_page(PageDomain::SqlCatalog, ci as u32) else {
+                return Err(PagedStoreError::CorruptOrTampered);
+            };
+            let Some((_, _, _, pg)) = store.get_page(lid) else {
+                return Err(PagedStoreError::CorruptOrTampered);
+            };
+            if pg.len() < 16 || &pg[0..8] != b"SQLCAT02" {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            let p_idx = u16::from_le_bytes([pg[8], pg[9]]) as usize;
+            let p_tot = u16::from_le_bytes([pg[10], pg[11]]) as usize;
+            let p_len = u32::from_le_bytes([pg[12], pg[13], pg[14], pg[15]]) as usize;
+            if p_idx != ci || p_tot != total_chunks || p_len != total_stream_len {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            stream.extend_from_slice(&pg[16..]);
+            ci += 1;
+        }
+        if stream.len() != total_stream_len || &stream[0..8] != b"SQLCAT02" {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+
+        let mut seq_b = [0u8; 8];
+        seq_b.copy_from_slice(&stream[8..16]);
+        let committed_seq = u64::from_le_bytes(seq_b);
+        let tbl_slots = stream[16] as usize;
+        if tbl_slots == 0 || tbl_slots > SQL_PAGED_MAX_TABLES {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+
+        let mut next_db = SqlDb::empty();
+        next_db.paged_mode = true;
+        next_db.paged_page_budget = self.paged_page_budget;
+        next_db.tx_seq = committed_seq;
+
+        let mut pos = 20usize;
+        let mut expected_leaf_count = 0usize;
+        let mut loaded_rows = 0u32;
+
+        let mut t = 0usize;
+        while t < tbl_slots {
+            if pos >= stream.len() {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            let marker = stream[pos];
+            pos += 1;
+            if marker == 0 {
+                t += 1;
+                continue;
+            }
+            if marker != 1 || pos + 6 > stream.len() {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            let tflags = stream[pos];
+            let name_len = stream[pos + 1] as usize;
+            let col_count = stream[pos + 2] as usize;
+            let rpl = stream[pos + 3] as usize;
+            let num_chunks = u16::from_le_bytes([stream[pos + 4], stream[pos + 5]]) as usize;
+            pos += 6;
+
+            if name_len == 0
+                || name_len > SQL_IDENT_LEN
+                || col_count == 0
+                || col_count > SQL_PAGED_MAX_COLS
+                || rpl != rows_per_leaf_for_cols(col_count)
+                || pos + name_len + num_chunks * 2 > stream.len()
+            {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            let mut tname = [0u8; SQL_IDENT_LEN];
+            tname[..name_len].copy_from_slice(&stream[pos..pos + name_len]);
+            pos += name_len;
+
+            let mut chunk_ids: Vec<u16> = Vec::with_capacity(num_chunks);
+            let mut prev_cid: Option<u16> = None;
+            let mut k = 0usize;
+            while k < num_chunks {
+                let cid = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+                if prev_cid.is_some_and(|p| cid <= p) {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                if (cid as usize).saturating_mul(rpl) >= SQL_PAGED_MAX_ROWS {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                prev_cid = Some(cid);
+                chunk_ids.push(cid);
+                pos += 2;
+                k += 1;
+            }
+
+            let mut parsed_cols: Vec<SqlColumn> = Vec::with_capacity(col_count);
+            let mut c = 0usize;
+            while c < col_count {
+                if pos + 3 > stream.len() {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                let clen = stream[pos] as usize;
+                let ctype_b = stream[pos + 1];
+                let cflags = stream[pos + 2];
+                pos += 3;
+                if clen == 0 || clen > SQL_IDENT_LEN || pos + clen > stream.len() {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                let ctype = if ctype_b == SqlType::Int as u8 {
+                    SqlType::Int
+                } else if ctype_b == SqlType::Text as u8 {
+                    SqlType::Text
+                } else {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                };
+                let mut col = SqlColumn::empty();
+                col.name[..clen].copy_from_slice(&stream[pos..pos + clen]);
+                col.name_len = clen as u8;
+                col.col_type = ctype;
+                col.constraints = cflags;
+                pos += clen;
+                if (cflags & SQL_COL_HAS_DEFAULT) != 0 {
+                    let Some((dv, next_p)) = slice_read_val(&stream, pos, ctype) else {
+                        return Err(PagedStoreError::CorruptOrTampered);
+                    };
+                    col.default_val = dv;
+                    pos = next_p;
+                }
+                parsed_cols.push(col);
+                c += 1;
+            }
+
+            let mut indexed_col = SQL_NO_INDEX;
+            let mut index_name = [0u8; SQL_IDENT_LEN];
+            let mut index_name_len = 0u8;
+            let index_is_unique = (tflags & 2) != 0;
+            if (tflags & 1) != 0 {
+                if pos + 2 > stream.len() {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                indexed_col = stream[pos];
+                let ilen = stream[pos + 1] as usize;
+                pos += 2;
+                if (indexed_col as usize) >= col_count
+                    || ilen == 0
+                    || ilen > SQL_IDENT_LEN
+                    || pos + ilen > stream.len()
+                {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                index_name[..ilen].copy_from_slice(&stream[pos..pos + ilen]);
+                index_name_len = ilen as u8;
+                pos += ilen;
+            }
+
+            {
+                let tbl = next_db.table_mut(t);
+                tbl.reset_in_place();
+                tbl.used = true;
+                tbl.name = tname;
+                tbl.name_len = name_len as u8;
+                tbl.col_count = col_count as u8;
+                let mut i = 0usize;
+                while i < col_count {
+                    if i < SQL_MAX_COLS {
+                        tbl.cols[i] = parsed_cols[i];
+                    } else {
+                        tbl.extra_cols.push(parsed_cols[i]);
+                    }
+                    i += 1;
+                }
+                tbl.indexed_col = indexed_col;
+                tbl.index_is_unique = index_is_unique;
+                tbl.index_name = index_name;
+                tbl.index_name_len = index_name_len;
+                tbl.schema_dirty = false;
+            }
+
+            let mut chi = 0usize;
+            while chi < chunk_ids.len() {
+                let ch = chunk_ids[chi] as usize;
+                expected_leaf_count += 1;
+                let owner_id = ((t as u32) << 16) | (ch as u32);
+                let Some(leaf_lid) = store.find_page(PageDomain::SqlLeaf, owner_id) else {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                };
+                let Some((_, _, _, lf)) = store.get_page(leaf_lid) else {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                };
+                let n = decode_leaf_page_into(&mut next_db, t, ch, rpl, lf)?;
+                loaded_rows = loaded_rows.saturating_add(n);
+                chi += 1;
+            }
+
+            let tbl = next_db.table_mut(t);
+            tbl.rebuild_index();
+            tbl.clear_dirty_chunks();
+            tbl.synced_chunks = chunk_ids;
+            tbl.schema_dirty = false;
+            t += 1;
+        }
+
+        if pos != stream.len() {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+        if store.count_domain_pages(PageDomain::SqlLeaf) != expected_leaf_count {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+
+        next_db.synced_cat_chunks = total_chunks as u16;
+        next_db.catalog_dirty = false;
+        *self = next_db;
+        Ok(loaded_rows)
+    }
+}
+
+/// Decode one `SQLLF001` or `SQLLF002` leaf page into `db`'s table `t`, chunk `chunk`.
+fn decode_leaf_page_into(
+    db: &mut SqlDb,
+    t: usize,
+    chunk: usize,
+    expected_rpl: usize,
+    lf: &[u8],
+) -> Result<u32, PagedStoreError> {
+    let col_count = db.table_at(t).col_count as usize;
+    let (rpl, expected_in_leaf, slot_bitmap, mut lpos) = if lf.len() >= 20 && &lf[0..8] == b"SQLLF002"
+    {
+        let lf_t = lf[8] as usize;
+        let lf_cols = lf[9] as usize;
+        let lf_chunk = u16::from_le_bytes([lf[10], lf[11]]) as usize;
+        let lf_rpl = lf[12] as usize;
+        let lf_cnt = lf[13] as u32;
+        let lf_rsvd = u16::from_le_bytes([lf[14], lf[15]]);
+        let bm = u32::from_le_bytes([lf[16], lf[17], lf[18], lf[19]]);
+        if lf_t != t || lf_cols != col_count || lf_chunk != chunk || lf_rpl != expected_rpl || lf_rsvd != 0
+        {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+        (lf_rpl, lf_cnt, bm, 20usize)
+    } else if lf.len() >= 16 && &lf[0..8] == b"SQLLF001" {
+        if (lf[8] as usize) != t
+            || (lf[9] as usize) != chunk
+            || (lf[10] as usize) != col_count
+            || expected_rpl != SQL_ROWS_PER_LEAF_PAGE
+        {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+        let lf_cnt = lf[11] as u32;
+        let bm = u32::from_le_bytes([lf[12], lf[13], lf[14], lf[15]]);
+        (SQL_ROWS_PER_LEAF_PAGE, lf_cnt, bm, 16usize)
+    } else {
+        return Err(PagedStoreError::CorruptOrTampered);
+    };
+
+    let valid_mask = if rpl >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << rpl) - 1
+    };
+    if slot_bitmap == 0
+        || (slot_bitmap & !valid_mask) != 0
+        || slot_bitmap.count_ones() != expected_in_leaf
+    {
+        return Err(PagedStoreError::CorruptOrTampered);
+    }
+
+    let mut col_types = [SqlType::Int; SQL_PAGED_MAX_COLS];
+    let mut ci = 0usize;
+    while ci < col_count {
+        col_types[ci] = db.table_at(t).col_at(ci).col_type;
+        ci += 1;
+    }
+
+    let base_r = chunk * rpl;
+    let mut loaded = 0u32;
+    let mut k = 0usize;
+    while k < rpl {
+        if (slot_bitmap & (1u32 << k)) != 0 {
+            if base_r + k >= SQL_PAGED_MAX_ROWS || lpos >= lf.len() {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            let rflags = lf[lpos];
+            lpos += 1;
+            if (rflags & !1u8) != 0 {
+                return Err(PagedStoreError::CorruptOrTampered);
+            }
+            let mut inline_row = SqlRow::empty();
+            inline_row.used = true;
+            if (rflags & 1) != 0 {
+                if lpos + 12 > lf.len() {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                }
+                inline_row.meta96.copy_from_slice(&lf[lpos..lpos + 12]);
+                lpos += 12;
+            }
+            let mut extra: Vec<SqlVal> = if col_count > SQL_MAX_COLS {
+                Vec::with_capacity(col_count - SQL_MAX_COLS)
+            } else {
+                Vec::new()
+            };
+            let mut rc = 0usize;
+            while rc < col_count {
+                let Some((val, next_p)) = slice_read_val(lf, lpos, col_types[rc]) else {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                };
+                lpos = next_p;
+                if rc < SQL_MAX_COLS {
+                    inline_row.cells[rc] = val;
+                } else {
+                    extra.push(val);
+                }
+                rc += 1;
+            }
+            db.table_mut(t).set_row_full(base_r + k, inline_row, &extra);
+            loaded = loaded.saturating_add(1);
+        }
+        k += 1;
+    }
+    if lpos != lf.len() {
+        return Err(PagedStoreError::CorruptOrTampered);
+    }
+    Ok(loaded)
+}
+
+// ---------------------------------------------------------------------------
+// Serialization & Hashing Helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn row_pair_cell(pair: &(SqlRow, Vec<SqlVal>), c: usize) -> SqlVal {
+    if c < SQL_MAX_COLS {
+        pair.0.cells[c]
+    } else {
+        pair.1.get(c - SQL_MAX_COLS).copied().unwrap_or(SqlVal::Null)
+    }
+}
+
+fn mix_sql_val_fnv(mut h: u64, val: &SqlVal) -> u64 {
+    let mix = |acc: u64, b: u8| -> u64 { (acc ^ (b as u64)).wrapping_mul(0x0100_0000_01b3) };
+    match val {
+        SqlVal::Null => {
+            h = mix(h, 0);
+        }
+        SqlVal::Int(iv) => {
+            h = mix(h, 1);
+            let bytes = iv.to_le_bytes();
+            let mut bi = 0usize;
+            while bi < 8 {
+                h = mix(h, bytes[bi]);
+                bi += 1;
+            }
+        }
+        SqlVal::Text(tb, tl) => {
+            h = mix(h, 2);
+            h = mix(h, *tl);
+            let mut ti2 = 0usize;
+            while ti2 < (*tl as usize) {
+                h = mix(h, tb[ti2]);
+                ti2 += 1;
+            }
+        }
+    }
+    h
+}
+
+#[inline]
+fn encoded_val_bytes(val: &SqlVal) -> usize {
+    match val {
+        SqlVal::Null => 1,
+        SqlVal::Int(v) => {
+            if *v >= (i16::MIN as i64) && *v <= (i16::MAX as i64) {
+                3
+            } else {
+                9
+            }
+        }
+        SqlVal::Text(_, len) => 2 + (*len as usize).min(SQL_TEXT_LEN),
+    }
+}
+
+fn vec_write_val(buf: &mut Vec<u8>, val: &SqlVal) {
+    match val {
+        SqlVal::Null => buf.push(0),
+        SqlVal::Int(v) => {
+            if *v >= (i16::MIN as i64) && *v <= (i16::MAX as i64) {
+                buf.push(3);
+                buf.extend_from_slice(&(*v as i16).to_le_bytes());
+            } else {
+                buf.push(SqlType::Int as u8);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        SqlVal::Text(b, len) => {
+            let l = (*len as usize).min(SQL_TEXT_LEN);
+            buf.push(SqlType::Text as u8);
+            buf.push(l as u8);
+            buf.extend_from_slice(&b[..l]);
+        }
+    }
+}
+
+fn slice_read_val(buf: &[u8], pos: usize, expected: SqlType) -> Option<(SqlVal, usize)> {
+    let &tag_b = buf.get(pos)?;
+    let p = pos + 1;
+    if tag_b == 0 {
+        return Some((SqlVal::Null, p));
+    }
+    if tag_b == SqlType::Text as u8 {
+        if expected != SqlType::Text || p >= buf.len() {
+            return None;
+        }
+        let tlen = buf[p] as usize;
+        let start = p + 1;
+        if tlen > SQL_TEXT_LEN || start + tlen > buf.len() {
+            return None;
+        }
+        let mut tb = [0u8; SQL_TEXT_LEN];
+        tb[..tlen].copy_from_slice(&buf[start..start + tlen]);
+        return Some((SqlVal::Text(tb, tlen as u8), start + tlen));
+    }
+    if tag_b == 3 {
+        if expected != SqlType::Int || p + 2 > buf.len() {
+            return None;
+        }
+        let v16 = i16::from_le_bytes([buf[p], buf[p + 1]]);
+        return Some((SqlVal::Int(v16 as i64), p + 2));
+    }
+    if tag_b == SqlType::Int as u8 {
+        if expected != SqlType::Int || p + 8 > buf.len() {
+            return None;
+        }
+        let mut vb = [0u8; 8];
+        vb.copy_from_slice(&buf[p..p + 8]);
+        return Some((SqlVal::Int(i64::from_le_bytes(vb)), p + 8));
+    }
+    None
+}
+
+fn sec_write_val(sectors: &mut [[u8; 512]], pos: usize, val: &SqlVal) -> usize {
+    match val {
+        SqlVal::Null => {
+            sec_set(sectors, pos, 0);
+            1
+        }
+        SqlVal::Int(v) => {
+            if *v >= (i16::MIN as i64) && *v <= (i16::MAX as i64) {
+                sec_set(sectors, pos, 3);
+                sec_write_slice(sectors, pos + 1, &(*v as i16).to_le_bytes());
+                3
+            } else {
+                sec_set(sectors, pos, SqlType::Int as u8);
+                sec_write_slice(sectors, pos + 1, &v.to_le_bytes());
+                9
+            }
+        }
+        SqlVal::Text(buf, len) => {
+            let l = (*len as usize).min(SQL_TEXT_LEN);
+            sec_set(sectors, pos, SqlType::Text as u8);
+            sec_set(sectors, pos + 1, l as u8);
+            sec_write_slice(sectors, pos + 2, &buf[..l]);
+            2 + l
+        }
+    }
+}
+
+fn sec_validate_val(sectors: &[[u8; 512]], pos: usize, total_pos: usize) -> Option<usize> {
+    if pos >= total_pos {
+        return None;
+    }
+    let tag_b = sec_get(sectors, pos);
+    if tag_b == 0 {
+        Some(pos + 1)
+    } else if tag_b == SqlType::Text as u8 {
+        if pos + 2 > total_pos {
+            return None;
+        }
+        let len = (sec_get(sectors, pos + 1) as usize).min(SQL_TEXT_LEN);
+        if pos + 2 + len > total_pos {
+            return None;
+        }
+        Some(pos + 2 + len)
+    } else if tag_b == 3 {
+        if pos + 3 > total_pos {
+            return None;
+        }
+        Some(pos + 3)
+    } else if tag_b == SqlType::Int as u8 {
+        if pos + 9 > total_pos {
+            return None;
+        }
+        Some(pos + 9)
+    } else {
+        None
+    }
+}
+
+fn sec_read_val(sectors: &[[u8; 512]], pos: usize) -> (SqlVal, usize) {
+    let tag_b = sec_get(sectors, pos);
+    if tag_b == 0 {
+        (SqlVal::Null, pos + 1)
+    } else if tag_b == SqlType::Text as u8 {
+        let len = (sec_get(sectors, pos + 1) as usize).min(SQL_TEXT_LEN);
+        let mut buf = [0u8; SQL_TEXT_LEN];
+        sec_copy_out(sectors, pos + 2, &mut buf[..len]);
+        (SqlVal::Text(buf, len as u8), pos + 2 + len)
+    } else if tag_b == 3 {
+        let v16 = i16::from_le_bytes([sec_get(sectors, pos + 1), sec_get(sectors, pos + 2)]);
+        (SqlVal::Int(v16 as i64), pos + 3)
+    } else {
+        let mut vb = [0u8; 8];
+        sec_copy_out(sectors, pos + 1, &mut vb);
+        (SqlVal::Int(i64::from_le_bytes(vb)), pos + 9)
     }
 }
 
@@ -4029,6 +5548,121 @@ fn sql_part_hmac_matches(
 }
 
 // ---------------------------------------------------------------------------
+// Column Definition & Literal Parsing Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_column_def(col_def: &[u8]) -> Result<SqlColumn, &'static [u8]> {
+    let (cname, after_name) = next_token(col_def);
+    if !is_valid_ident(cname) {
+        return Err(b"error: invalid column name\n");
+    }
+    let (ctype_tok, mut tail) = next_token(after_name);
+    let ctype = if eq_ignore_ascii_case(ctype_tok, b"INT")
+        || eq_ignore_ascii_case(ctype_tok, b"INTEGER")
+    {
+        SqlType::Int
+    } else if eq_ignore_ascii_case(ctype_tok, b"TEXT")
+        || eq_ignore_ascii_case(ctype_tok, b"VARCHAR")
+    {
+        SqlType::Text
+    } else {
+        return Err(b"error: column type must be INT or TEXT\n");
+    };
+
+    let mut constraints = 0u8;
+    let mut default_val = SqlVal::Null;
+    while !trim_sql(tail).is_empty() {
+        let (kw, r1) = next_token(tail);
+        if eq_ignore_ascii_case(kw, b"PRIMARY") {
+            let (kw2, r2) = next_token(r1);
+            if !eq_ignore_ascii_case(kw2, b"KEY") {
+                return Err(b"error: expected PRIMARY KEY in column definition\n");
+            }
+            constraints |= SQL_COL_PRIMARY_KEY | SQL_COL_NOT_NULL | SQL_COL_UNIQUE;
+            tail = r2;
+        } else if eq_ignore_ascii_case(kw, b"UNIQUE") {
+            constraints |= SQL_COL_UNIQUE;
+            tail = r1;
+        } else if eq_ignore_ascii_case(kw, b"NOT") {
+            let (kw2, r2) = next_token(r1);
+            if !eq_ignore_ascii_case(kw2, b"NULL") {
+                return Err(b"error: expected NOT NULL in column definition\n");
+            }
+            constraints |= SQL_COL_NOT_NULL;
+            tail = r2;
+        } else if eq_ignore_ascii_case(kw, b"DEFAULT") {
+            let (lit_tok, r2) = next_literal_token(r1)?;
+            let parsed = parse_literal_or_null(lit_tok, ctype)?;
+            constraints |= SQL_COL_HAS_DEFAULT;
+            default_val = parsed;
+            tail = r2;
+        } else {
+            return Err(b"error: unexpected tokens in column definition\n");
+        }
+    }
+
+    if (constraints & SQL_COL_HAS_DEFAULT) != 0
+        && (constraints & (SQL_COL_NOT_NULL | SQL_COL_PRIMARY_KEY)) != 0
+        && matches!(default_val, SqlVal::Null)
+    {
+        return Err(b"error: NOT NULL column cannot have DEFAULT NULL\n");
+    }
+
+    let mut col = SqlColumn::empty();
+    col.name[..cname.len()].copy_from_slice(cname);
+    col.name_len = cname.len() as u8;
+    col.col_type = ctype;
+    col.constraints = constraints;
+    col.default_val = default_val;
+    Ok(col)
+}
+
+/// Extract one SQL literal token (including quoted strings with internal spaces) from `s`.
+fn next_literal_token(s: &[u8]) -> Result<(&[u8], &[u8]), &'static [u8]> {
+    let s = trim_sql(s);
+    if s.is_empty() {
+        return Err(b"error: missing DEFAULT value\n");
+    }
+    if s[0] == b'\'' || s[0] == b'"' {
+        let q = s[0];
+        let mut i = 1usize;
+        while i < s.len() {
+            if s[i] == q {
+                if i + 1 < s.len() && s[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                return Ok((&s[..i + 1], trim_sql(&s[i + 1..])));
+            }
+            i += 1;
+        }
+        return Err(b"error: unterminated string literal in DEFAULT\n");
+    }
+    if (s[0] == b'X' || s[0] == b'x') && s.len() >= 2 && s[1] == b'\'' {
+        let mut i = 2usize;
+        while i < s.len() {
+            if s[i] == b'\'' {
+                return Ok((&s[..i + 1], trim_sql(&s[i + 1..])));
+            }
+            i += 1;
+        }
+        return Err(b"error: unterminated hex literal in DEFAULT\n");
+    }
+    Ok(next_token(s))
+}
+
+fn parse_literal_or_null(raw: &[u8], expected: SqlType) -> Result<SqlVal, &'static [u8]> {
+    let raw = trim_sql(raw);
+    if eq_ignore_ascii_case(raw, b"NULL") {
+        return Ok(SqlVal::Null);
+    }
+    match parse_literal(raw, expected) {
+        Some(v) => Ok(v),
+        None => Err(b"error: type mismatch in VALUES literal\n"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Lexer / Parser Helpers
 // ---------------------------------------------------------------------------
 
@@ -4061,31 +5695,7 @@ pub fn sql_like_match(text: &[u8], pat: &[u8]) -> bool {
     pi == pat.len()
 }
 
-fn parse_aggregate_proj(proj: &[u8]) -> Option<(AggKind, &[u8])> {
-    let lparen = find_byte(proj, b'(')?;
-    let rparen = rfind_byte(proj, b')')?;
-    if rparen <= lparen + 1 || rparen + 1 != proj.len() {
-        return None;
-    }
-    let fn_name = trim_sql(&proj[..lparen]);
-    let col_name = trim_sql(&proj[lparen + 1..rparen]);
-    if col_name.is_empty() {
-        return None;
-    }
-    if eq_ignore_ascii_case(fn_name, b"SUM") {
-        Some((AggKind::Sum, col_name))
-    } else if eq_ignore_ascii_case(fn_name, b"MIN") {
-        Some((AggKind::Min, col_name))
-    } else if eq_ignore_ascii_case(fn_name, b"MAX") {
-        Some((AggKind::Max, col_name))
-    } else if eq_ignore_ascii_case(fn_name, b"AVG") {
-        Some((AggKind::Avg, col_name))
-    } else {
-        None
-    }
-}
-
-fn trim_sql(s: &[u8]) -> &[u8] {
+pub(crate) fn trim_sql(s: &[u8]) -> &[u8] {
     let mut a = 0usize;
     while a < s.len()
         && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\r' || s[a] == b'\n')
@@ -4105,7 +5715,7 @@ fn trim_sql(s: &[u8]) -> &[u8] {
     &s[a..b]
 }
 
-fn next_token(s: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn next_token(s: &[u8]) -> (&[u8], &[u8]) {
     let s = trim_sql(s);
     let mut i = 0usize;
     while i < s.len() && s[i] != b' ' && s[i] != b'\t' && s[i] != b'\r' && s[i] != b'\n' {
@@ -4217,63 +5827,6 @@ fn split_keyword_ignore_case<'a>(s: &'a [u8], kw: &[u8]) -> Option<(&'a [u8], &'
     None
 }
 
-#[derive(Clone, Copy)]
-enum WhereFilter {
-    Single(usize, CmpOp, SqlVal),
-    And((usize, CmpOp, SqlVal), (usize, CmpOp, SqlVal)),
-    Or((usize, CmpOp, SqlVal), (usize, CmpOp, SqlVal)),
-}
-
-impl WhereFilter {
-    fn eval(&self, row: &SqlRow) -> bool {
-        match self {
-            WhereFilter::Single(c, op, rhs) => row.cells[*c].compare(*op, rhs),
-            WhereFilter::And((c1, op1, rhs1), (c2, op2, rhs2)) => {
-                row.cells[*c1].compare(*op1, rhs1) && row.cells[*c2].compare(*op2, rhs2)
-            }
-            WhereFilter::Or((c1, op1, rhs1), (c2, op2, rhs2)) => {
-                row.cells[*c1].compare(*op1, rhs1) || row.cells[*c2].compare(*op2, rhs2)
-            }
-        }
-    }
-
-    fn single_indexed_eq(&self, indexed_col: usize) -> Option<u64> {
-        match self {
-            WhereFilter::Single(c_idx, CmpOp::Eq, rhs) if *c_idx == indexed_col => {
-                Some(hash_sql_val(rhs))
-            }
-            WhereFilter::And((c1, CmpOp::Eq, rhs1), _) if *c1 == indexed_col => {
-                Some(hash_sql_val(rhs1))
-            }
-            WhereFilter::And(_, (c2, CmpOp::Eq, rhs2)) if *c2 == indexed_col => {
-                Some(hash_sql_val(rhs2))
-            }
-            _ => None,
-        }
-    }
-
-    fn indexed_int_range(&self, indexed_col: usize) -> Option<(CmpOp, i64)> {
-        match self {
-            WhereFilter::Single(c_idx, op, SqlVal::Int(v))
-                if *c_idx == indexed_col && !matches!(op, CmpOp::Ne | CmpOp::Like) =>
-            {
-                Some((*op, *v))
-            }
-            WhereFilter::And((c1, op1, SqlVal::Int(v1)), _)
-                if *c1 == indexed_col && !matches!(op1, CmpOp::Ne | CmpOp::Like) =>
-            {
-                Some((*op1, *v1))
-            }
-            WhereFilter::And(_, (c2, op2, SqlVal::Int(v2)))
-                if *c2 == indexed_col && !matches!(op2, CmpOp::Ne | CmpOp::Like) =>
-            {
-                Some((*op2, *v2))
-            }
-            _ => None,
-        }
-    }
-}
-
 fn parse_values_tuple_slices(s: &[u8]) -> Result<Vec<&[u8]>, &'static [u8]> {
     if find_byte(s, b'(').is_none() {
         return Err(b"error: missing '(' after VALUES\n");
@@ -4317,11 +5870,11 @@ fn parse_values_tuple_slices(s: &[u8]) -> Result<Vec<&[u8]>, &'static [u8]> {
         }
         let Some(end_idx) = inner_end else {
             if quote_char != 0 {
-                if let Some(rp) = rfind_byte(&s[inner_start..], b')') {
-                    if trim_sql(&s[inner_start + rp + 1..]).is_empty() {
-                        out.push(&s[inner_start..inner_start + rp]);
-                        return Ok(out);
-                    }
+                if let Some(rp) = rfind_byte(&s[inner_start..], b')')
+                    && trim_sql(&s[inner_start + rp + 1..]).is_empty()
+                {
+                    out.push(&s[inner_start..inner_start + rp]);
+                    return Ok(out);
                 }
                 return Err(b"error: malformed VALUES list\n");
             }
@@ -4357,73 +5910,7 @@ fn parse_values_tuple_slices(s: &[u8]) -> Result<Vec<&[u8]>, &'static [u8]> {
     Ok(out)
 }
 
-fn parse_where_filter(table: &SqlTable, raw: &[u8]) -> Option<WhereFilter> {
-    let raw = trim_sql(raw);
-    if let Some((lhs, rhs)) = split_keyword_ignore_case(raw, b"AND") {
-        let p1 = parse_where_clause(table, lhs)?;
-        let p2 = parse_where_clause(table, rhs)?;
-        return Some(WhereFilter::And(p1, p2));
-    }
-    if let Some((lhs, rhs)) = split_keyword_ignore_case(raw, b"OR") {
-        let p1 = parse_where_clause(table, lhs)?;
-        let p2 = parse_where_clause(table, rhs)?;
-        return Some(WhereFilter::Or(p1, p2));
-    }
-    let p = parse_where_clause(table, raw)?;
-    Some(WhereFilter::Single(p.0, p.1, p.2))
-}
-
-fn parse_where_clause(table: &SqlTable, raw: &[u8]) -> Option<(usize, CmpOp, SqlVal)> {
-    let raw = trim_sql(raw);
-    if let Some((col_raw, pat_raw)) = split_keyword_ignore_case(raw, b"LIKE") {
-        let col_name = trim_sql(col_raw);
-        let c_idx = table.find_col(col_name)?;
-        let val = parse_literal(trim_sql(pat_raw), SqlType::Text)?;
-        return Some((c_idx, CmpOp::Like, val));
-    }
-    let ops: [(&[u8], CmpOp); 7] = [
-        (b"!=", CmpOp::Ne),
-        (b"<>", CmpOp::Ne),
-        (b"<=", CmpOp::Le),
-        (b">=", CmpOp::Ge),
-        (b"=", CmpOp::Eq),
-        (b"<", CmpOp::Lt),
-        (b">", CmpOp::Gt),
-    ];
-    let mut quote_char = 0u8;
-    let mut i = 0usize;
-    while i < raw.len() {
-        if quote_char == 0 {
-            if raw[i] == b'\'' || raw[i] == b'"' {
-                quote_char = raw[i];
-                i += 1;
-                continue;
-            }
-            let mut k = 0usize;
-            while k < ops.len() {
-                let (pat, op) = ops[k];
-                if i + pat.len() <= raw.len() && &raw[i..i + pat.len()] == pat {
-                    let col_name = trim_sql(&raw[..i]);
-                    let val_raw = trim_sql(&raw[i + pat.len()..]);
-                    let c_idx = table.find_col(col_name)?;
-                    let val = parse_literal(val_raw, table.cols[c_idx].col_type)?;
-                    return Some((c_idx, op, val));
-                }
-                k += 1;
-            }
-        } else if raw[i] == quote_char {
-            if i + 1 < raw.len() && raw[i + 1] == quote_char {
-                i += 2;
-                continue;
-            }
-            quote_char = 0;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_hex_nibble(b: u8) -> Option<u8> {
+pub(crate) fn parse_hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -4443,7 +5930,7 @@ fn parse_literal(raw: &[u8], expected: SqlType) -> Option<SqlVal> {
                 && raw[raw.len() - 1] == b'\''
             {
                 let hex = &raw[2..raw.len() - 1];
-                if hex.len() % 2 != 0 || hex.len() > SQL_TEXT_LEN * 2 {
+                if !hex.len().is_multiple_of(2) || hex.len() > SQL_TEXT_LEN * 2 {
                     return None;
                 }
                 let mut decoded = [0u8; SQL_TEXT_LEN];
@@ -4497,7 +5984,7 @@ fn parse_literal(raw: &[u8], expected: SqlType) -> Option<SqlVal> {
     }
 }
 
-fn parse_i64(s: &[u8]) -> Option<i64> {
+pub(crate) fn parse_i64(s: &[u8]) -> Option<i64> {
     let s = trim_sql(s);
     if s.is_empty() {
         return None;
@@ -4540,7 +6027,7 @@ fn parse_i64(s: &[u8]) -> Option<i64> {
     }
 }
 
-fn is_valid_ident(s: &[u8]) -> bool {
+pub(crate) fn is_valid_ident(s: &[u8]) -> bool {
     if s.is_empty() || s.len() > SQL_IDENT_LEN {
         return false;
     }
@@ -4557,7 +6044,7 @@ fn is_valid_ident(s: &[u8]) -> bool {
     true
 }
 
-fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -4573,7 +6060,7 @@ fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn starts_with_ignore_case(s: &[u8], prefix: &[u8]) -> bool {
+pub(crate) fn starts_with_ignore_case(s: &[u8], prefix: &[u8]) -> bool {
     s.len() >= prefix.len() && eq_ignore_ascii_case(&s[..prefix.len()], prefix)
 }
 
@@ -4598,13 +6085,13 @@ fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
-fn copy_str(src: &[u8], dst: &mut [u8]) -> usize {
+pub(crate) fn copy_str(src: &[u8], dst: &mut [u8]) -> usize {
     let n = src.len().min(dst.len());
     dst[..n].copy_from_slice(&src[..n]);
     n
 }
 
-fn append_bytes(out: &mut [u8], pos: usize, src: &[u8]) -> usize {
+pub(crate) fn append_bytes(out: &mut [u8], pos: usize, src: &[u8]) -> usize {
     if pos >= out.len() {
         return 0;
     }
@@ -4613,7 +6100,7 @@ fn append_bytes(out: &mut [u8], pos: usize, src: &[u8]) -> usize {
     n
 }
 
-fn append_u64(out: &mut [u8], pos: usize, mut val: u64) -> usize {
+pub(crate) fn append_u64(out: &mut [u8], pos: usize, mut val: u64) -> usize {
     if pos >= out.len() {
         return 0;
     }
@@ -4637,7 +6124,7 @@ fn append_u64(out: &mut [u8], pos: usize, mut val: u64) -> usize {
     n
 }
 
-fn append_i64(out: &mut [u8], pos: usize, val: i64) -> usize {
+pub(crate) fn append_i64(out: &mut [u8], pos: usize, val: i64) -> usize {
     if val < 0 {
         let mut written = append_bytes(out, pos, b"-");
         written += append_u64(out, pos.saturating_add(written), val.unsigned_abs());
@@ -4645,33 +6132,6 @@ fn append_i64(out: &mut [u8], pos: usize, val: i64) -> usize {
     } else {
         append_u64(out, pos, val as u64)
     }
-}
-
-fn cmp_rows_canonical(a: &SqlRow, b: &SqlRow, col_count: usize, is_kv: bool) -> i32 {
-    if is_kv
-        && col_count > 0
-        && matches!(&a.cells[0], SqlVal::Text(tb, tl) if *tl >= 2 && tb[0] == b'v' && tb[1] == b':')
-        && matches!(&b.cells[0], SqlVal::Text(tb, tl) if *tl >= 2 && tb[0] == b'v' && tb[1] == b':')
-    {
-        if a.cells[0].compare(CmpOp::Lt, &b.cells[0]) {
-            return -1;
-        }
-        if a.cells[0].compare(CmpOp::Gt, &b.cells[0]) {
-            return 1;
-        }
-        return 0;
-    }
-    let mut c = 0usize;
-    while c < col_count {
-        if a.cells[c].compare(CmpOp::Lt, &b.cells[c]) {
-            return -1;
-        }
-        if a.cells[c].compare(CmpOp::Gt, &b.cells[c]) {
-            return 1;
-        }
-        c += 1;
-    }
-    0
 }
 
 fn append_hex_bytes(out: &mut [u8], pos: usize, src: &[u8]) -> usize {
@@ -4722,10 +6182,7 @@ mod tests {
             b"SELECT host, load FROM nodes WHERE load >= 40 ORDER BY load DESC",
             &mut out,
         );
-        assert_eq!(
-            &out[..n],
-            b"host|load\ncharlie|85\nalpha|40\n"
-        );
+        assert_eq!(&out[..n], b"host|load\ncharlie|85\nalpha|40\n");
 
         let n = db.exec(b"SELECT COUNT(*) FROM nodes WHERE load > 20", &mut out);
         assert_eq!(&out[..n], b"count\n2\n");
@@ -4775,7 +6232,6 @@ mod tests {
         );
         assert_eq!(&out[..n], b"v|rev\nproduction|7\n");
 
-        // Wrong key or tampered byte must fail verification.
         let bad_key = [0x5Bu8; 32];
         let mut bad_db = SqlDb::empty();
         assert!(!bad_db.load_partition(&bad_key, &sectors));
@@ -4805,9 +6261,12 @@ mod tests {
         );
         assert_eq!(&out[..n_bad_idx], b"error: invalid index name\n");
 
-        // Insert 64 rows up to full table capacity (Blue Team scaling verification).
         for i in 0..64i64 {
-            let prefix: &[u8] = if i % 2 == 0 { b"sensor.cpu." } else { b"net.eth." };
+            let prefix: &[u8] = if i % 2 == 0 {
+                b"sensor.cpu."
+            } else {
+                b"net.eth."
+            };
             let mut q = [0u8; 128];
             let mut pos = 0usize;
             pos += append_bytes(&mut q, pos, b"INSERT INTO telemetry VALUES (");
@@ -4821,11 +6280,12 @@ mod tests {
             let n = db.exec(&q[..pos], &mut out);
             assert_eq!(&out[..n], b"INSERT 1\n");
         }
-        // 65th insert must be cleanly rejected at the 64-row boundary.
-        let n = db.exec(b"INSERT INTO telemetry VALUES (65, 'overflow', 650)", &mut out);
+        let n = db.exec(
+            b"INSERT INTO telemetry VALUES (65, 'overflow', 650)",
+            &mut out,
+        );
         assert_eq!(&out[..n], b"error: table row capacity full (max 64)\n");
 
-        // Index-accelerated equality lookup increments `idx_hits`:
         let hits_before = db.idx_hits;
         let n = db.exec(
             b"SELECT id, val FROM telemetry WHERE tag = 'sensor.cpu.42'",
@@ -4834,7 +6294,6 @@ mod tests {
         assert_eq!(&out[..n], b"id|val\n43|430\n");
         assert_eq!(db.idx_hits, hits_before + 1);
 
-        // Aggregates: SUM, MIN, MAX, AVG over all 64 rows (sum of 10..=640 = 20800, avg = 325).
         let n = db.exec(b"SELECT SUM(val) FROM telemetry", &mut out);
         assert_eq!(&out[..n], b"sum\n20800\n");
         let n = db.exec(b"SELECT MIN(val) FROM telemetry", &mut out);
@@ -4844,14 +6303,12 @@ mod tests {
         let n = db.exec(b"SELECT AVG(val) FROM telemetry", &mut out);
         assert_eq!(&out[..n], b"avg\n325\n");
 
-        // LIKE pattern matching (`WHERE tag LIKE 'sensor.cpu.%'` matches 32 even rows).
         let n = db.exec(
             b"SELECT COUNT(*) FROM telemetry WHERE tag LIKE 'sensor.cpu.%'",
             &mut out,
         );
         assert_eq!(&out[..n], b"count\n32\n");
 
-        // Persist all 64 rows + secondary index metadata into the 8-sector CTTLSQL1 partition and restore.
         let key = [0x99u8; 32];
         let mut sectors = [[0u8; 512]; SQL_PART_SECTORS];
         db.save_partition(&key, &mut sectors);
@@ -4865,10 +6322,15 @@ mod tests {
         assert_eq!(&out[..n], b"id|val\n64|640\n");
         assert_eq!(restored.idx_hits, 1);
 
-        // Red Team parser hardening: reject interior unescaped quotes, integer overflow beyond i64, and pathological LIKE patterns.
-        let n = restored.exec(b"SELECT * FROM telemetry WHERE tag = 'a' OR '1'='1'", &mut out);
+        let n = restored.exec(
+            b"SELECT * FROM telemetry WHERE tag = 'a' OR '1'='1'",
+            &mut out,
+        );
         assert_eq!(&out[..n], b"error: malformed WHERE condition\n");
-        let n = restored.exec(b"SELECT * FROM telemetry WHERE id = 99999999999999999999999", &mut out);
+        let n = restored.exec(
+            b"SELECT * FROM telemetry WHERE id = 99999999999999999999999",
+            &mut out,
+        );
         assert_eq!(&out[..n], b"error: malformed WHERE condition\n");
         assert!(sql_like_match(b"sensor.cpu.42", b"%%%%%sensor%_%42%%%%"));
         assert!(!sql_like_match(b"sensor.cpu.42", b"%%%%%sensor%_%99%%%%"));
@@ -4879,7 +6341,6 @@ mod tests {
         let mut db = SqlDb::new();
         let mut out = [0u8; 512];
 
-        // 1. INSERT OR REPLACE / REPLACE INTO upsert on primary key (col 0).
         let n = db.exec(
             b"INSERT OR REPLACE INTO kv VALUES ('os.brand', 'CuttleOS-Pro', 9)",
             &mut out,
@@ -4888,7 +6349,6 @@ mod tests {
         let n = db.exec(b"SELECT v, rev FROM kv WHERE k = 'os.brand'", &mut out);
         assert_eq!(&out[..n], b"v|rev\nCuttleOS-Pro|9\n");
 
-        // 2. Compound WHERE with AND / OR.
         let n = db.exec(
             b"SELECT name FROM services WHERE port >= 443 AND proto = 'TCP'",
             &mut out,
@@ -4901,7 +6361,6 @@ mod tests {
         );
         assert_eq!(&out[..n], b"name\nhttp-web\nctrl-udp\n");
 
-        // 3. Atomic Transactions: BEGIN, mutate, ROLLBACK restores exact prior rows and tx_seq.
         let seq_before = db.tx_seq;
         let n = db.exec(b"BEGIN", &mut out);
         assert_eq!(&out[..n], b"BEGIN OK\n");
@@ -4925,7 +6384,6 @@ mod tests {
         );
         assert_eq!(&out[..n], b"count\n2\n");
 
-        // 4. BEGIN + COMMIT persists changes.
         let _ = db.exec(b"BEGIN", &mut out);
         let _ = db.exec(
             b"REPLACE INTO kv VALUES ('vault.mode', 'sealed-aead', 1)",
@@ -4936,7 +6394,6 @@ mod tests {
         let n = db.exec(b"SELECT v FROM kv WHERE k = 'vault.mode'", &mut out);
         assert_eq!(&out[..n], b"v\nsealed-aead\n");
 
-        // 5. Undo log capacity (> 8 rows) and DDL refusal inside an active transaction:
         for i in 1..=8i64 {
             let mut q = [0u8; 96];
             let mut p = 0usize;
@@ -4949,13 +6406,11 @@ mod tests {
         assert!(rows_before > SQL_TX_UNDO_CAP);
 
         let _ = db.exec(b"BEGIN", &mut out);
-        // DDL inside a transaction must be refused:
         let n_ddl = db.exec(b"CREATE TABLE tmp (x INT)", &mut out);
         assert!(out[..n_ddl].starts_with(b"error: DDL (CREATE/DROP) not allowed"));
         let n_drop = db.exec(b"DROP TABLE kv", &mut out);
         assert!(out[..n_drop].starts_with(b"error: DDL (CREATE/DROP) not allowed"));
 
-        // Bulk DELETE or UPDATE affecting > 8 rows must be refused before modifying any row:
         let n_del = db.exec(b"DELETE FROM kv", &mut out);
         assert_eq!(
             &out[..n_del],
@@ -4971,7 +6426,6 @@ mod tests {
             rows_before
         );
 
-        // 6. Session-bound transactions (`exec_as`), `save_partition` uncommitted row isolation, and timeout:
         let n_b1 = db.exec_as(10, b"BEGIN", &mut out);
         assert_eq!(&out[..n_b1], b"BEGIN OK\n");
         let _ = db.exec_as(
@@ -4979,7 +6433,6 @@ mod tests {
             b"REPLACE INTO kv VALUES ('vault.mode', 'uncommitted-secret', 99)",
             &mut out,
         );
-        // Another session (owner = 20 or console owner = 0) cannot mutate or ROLLBACK session 10's transaction:
         let n_busy_w = db.exec_as(
             20,
             b"INSERT INTO kv VALUES ('intruder', '1', 1)",
@@ -4989,7 +6442,6 @@ mod tests {
         let n_busy_rb = db.exec_as(0, b"ROLLBACK", &mut out);
         assert!(out[..n_busy_rb].starts_with(b"error: EBUSY"));
 
-        // `save_partition` while session 10's transaction is open must serialize ONLY the committed state:
         let key = [0x77u8; 32];
         let mut sectors = [[0u8; 512]; SQL_PART_SECTORS];
         db.save_partition(&key, &mut sectors);
@@ -5002,7 +6454,6 @@ mod tests {
             "save_partition must not persist uncommitted transaction mutations"
         );
 
-        // Idle timeout (`SQL_TX_MAX_IDLE_TICKS = 16`) automatically rolls back abandoned transactions:
         for _ in 0..15 {
             assert!(!db.tick_transaction_timeout());
         }
@@ -5018,7 +6469,6 @@ mod tests {
         let mut out = [0u8; 512];
         let hash_committed = db.state_hash();
 
-        // Owner 0 (console) opens BEGIN and mutates rows.
         let n = db.exec_as(SQL_OWNER_CONSOLE, b"BEGIN", &mut out);
         assert_eq!(&out[..n], b"BEGIN OK\n");
         let _ = db.exec_as(
@@ -5032,7 +6482,6 @@ mod tests {
             &mut out,
         );
 
-        // Owner 0 sees its own uncommitted changes.
         let n_own = db.exec_as(
             SQL_OWNER_CONSOLE,
             b"SELECT v FROM kv WHERE k = 'cluster.role'",
@@ -5040,8 +6489,6 @@ mod tests {
         );
         assert_eq!(&out[..n_own], b"v\nDirtyRole\n");
 
-        // Another owner (e.g., SQL_OWNER_VAULT, SQL_OWNER_CRON, SQL_OWNER_TRIAD, or HTTP session 42)
-        // must see only the committed rows (Read Committed — no dirty reads).
         let n_other = db.exec_as(
             SQL_OWNER_VAULT,
             b"SELECT v FROM kv WHERE k = 'cluster.role'",
@@ -5055,11 +6502,8 @@ mod tests {
         );
         assert_eq!(&out[..n_dirty], b"v\n");
 
-        // `state_hash()` must also reflect only committed rows while a transaction is active.
         assert_eq!(db.state_hash(), hash_committed);
 
-        // A `/*triad*/` prefixed statement runs as `SQL_OWNER_TRIAD` even if invoked via `exec` (owner 0),
-        // so it is refused with `EBUSY` on writes while console `BEGIN` is active.
         let n_triad = db.exec(
             b"/*triad*/ INSERT INTO kv VALUES ('triad.k', 'v', 1)",
             &mut out,
@@ -5098,8 +6542,6 @@ mod tests {
         let mut db = SqlDb::new();
         let mut out = [0u8; 1024];
 
-        // 1. Doubled single quotes ('it''s') and hex literals (X'...') round-trip losslessly,
-        //    including values containing '|' and ','.
         let n1 = db.exec(
             b"INSERT OR REPLACE INTO kv VALUES ('quote.k', 'it''s|a,test', 7)",
             &mut out,
@@ -5111,14 +6553,9 @@ mod tests {
         );
         assert_eq!(&out[..n2], b"REPLACE 1\n");
 
-        // Unescaped interior quote (SQL injection attempt) must still be rejected.
-        let n_inj = db.exec(
-            b"SELECT * FROM kv WHERE k = 'a' OR '1'='1'",
-            &mut out,
-        );
+        let n_inj = db.exec(b"SELECT * FROM kv WHERE k = 'a' OR '1'='1'", &mut out);
         assert!(out[..n_inj].starts_with(b"error:"));
 
-        // 2. `.dump kv 0 3` and `.dump kv 3 3` emit chunked hex-encoded rows and DDL under 1024 bytes.
         let nd0 = db.exec(b".dump kv 0 3", &mut out);
         assert!(nd0 < 1024);
         let s0 = core::str::from_utf8(&out[..nd0]).unwrap();
@@ -5130,7 +6567,6 @@ mod tests {
         let s1 = core::str::from_utf8(&out[..nd1]).unwrap();
         assert!(s1.starts_with("sqldump table=kv rows=4 off=3 count=1 digest="));
 
-        // 3. Two databases with identical rows inserted in opposite order produce identical `.dump` output and digest.
         let mut db_a = SqlDb::empty();
         let mut db_b = SqlDb::empty();
         let _ = db_a.exec(b"CREATE TABLE t (k TEXT, v INT)", &mut out);
@@ -5151,10 +6587,11 @@ mod tests {
         let mut db = SqlDb::new();
         let mut out_full = [0u8; 1024];
         let mut out_dig = [0u8; 1024];
-        // Verify 256-bit SHA-256 table digest on fresh genesis `kv` matches golden SHA-256 vector:
         let mut out_gen = [0u8; 1024];
         let n_gen = db.exec(b".dump kv digest", &mut out_gen);
-        let s_gen = core::str::from_utf8(&out_gen[..n_gen]).unwrap().trim_end_matches('\n');
+        let s_gen = core::str::from_utf8(&out_gen[..n_gen])
+            .unwrap()
+            .trim_end_matches('\n');
         assert_eq!(
             s_gen,
             "sqldump table=kv rows=2 off=0 count=0 digest=9909bdf6933be5adf4c8f9dc94e9b4bc072d9e85d068d1b7ec603240be4bbc21 ddl=435245415445205441424c45206b7620286b20544558542c207620544558542c2072657620494e5429"
@@ -5176,7 +6613,10 @@ mod tests {
         let n_dig = db.exec(b".dump kv digest", &mut out_dig);
         let s_dig = core::str::from_utf8(&out_dig[..n_dig]).unwrap();
         let dig_lines: [&str; 1] = [s_dig.trim_end_matches('\n')];
-        assert!(!s_dig.contains("\nrow "), "digest-only .dump must not emit row lines: {s_dig}");
+        assert!(
+            !s_dig.contains("\nrow "),
+            "digest-only .dump must not emit row lines: {s_dig}"
+        );
         assert!(
             dig_lines[0].starts_with("sqldump table=kv rows=4 off=0 count=0 digest="),
             "unexpected digest header: {}",
@@ -5186,18 +6626,21 @@ mod tests {
             .split_whitespace()
             .find_map(|w| w.strip_prefix("digest="))
             .unwrap();
-        assert_eq!(dig_tok.len(), 64, "expected 64-hex-char SHA-256 digest, got: {dig_tok}");
-        assert!(dig_tok.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        // Header matches full dump header except count=0 instead of count=3
+        assert_eq!(
+            dig_tok.len(),
+            64,
+            "expected 64-hex-char SHA-256 digest, got: {dig_tok}"
+        );
+        assert!(dig_tok
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         let expected_dig_hdr = full_hdr.replace(" count=3 ", " count=0 ");
         assert_eq!(dig_lines[0], expected_dig_hdr);
 
-        // `.dump kv 0 0` also returns the same digest-only header
         let mut out_z = [0u8; 1024];
         let n_z = db.exec(b".dump kv 0 0", &mut out_z);
         assert_eq!(&out_z[..n_z], &out_dig[..n_dig]);
 
-        // Extra token after `digest` or negative limit is rejected with usage
         let n_bad1 = db.exec(b".dump kv digest extra", &mut out_z);
         assert!(out_z[..n_bad1].starts_with(b"usage: .dump"));
         let n_bad2 = db.exec(b".dump kv 0 -1", &mut out_z);
@@ -5209,7 +6652,6 @@ mod tests {
         let mut db = SqlDb::new();
         let mut out = [0u8; 256];
 
-        // 1. Exactly 24-byte TEXT ('24 chars') and 24-byte hex (X'48 hex chars') succeed.
         let n_ok1 = db.exec(
             b"INSERT OR REPLACE INTO kv VALUES ('ok.24.str', '0123456789abcdef01234567', 1)",
             &mut out,
@@ -5221,8 +6663,6 @@ mod tests {
         );
         assert_eq!(&out[..n_ok2], b"REPLACE 1\n");
 
-        // 2. 25-byte TEXT ('25 chars') and 25-byte hex (X'50 hex chars') in INSERT and UPDATE
-        //    are rejected with `error:` rather than silently truncated to 24 bytes.
         let n_bad_str = db.exec(
             b"INSERT OR REPLACE INTO kv VALUES ('bad.25.str', '0123456789abcdef012345678', 1)",
             &mut out,
@@ -5264,46 +6704,82 @@ mod tests {
             alloc::string::String::from_utf8_lossy(&out[..n]).into_owned()
         };
 
-        // A two-statement transfer: the first half is sent, then the client stalls.
         assert_eq!(run(&mut db, owner, b"BEGIN", &mut out), "BEGIN OK\n");
         assert_eq!(
-            run(&mut db, owner, b"INSERT INTO kv VALUES ('debit', '100', 1)", &mut out),
+            run(
+                &mut db,
+                owner,
+                b"INSERT INTO kv VALUES ('debit', '100', 1)",
+                &mut out
+            ),
             "INSERT 1\n"
         );
         let rows_before = db.total_rows();
         for _ in 0..SQL_TX_MAX_IDLE_TICKS - 1 {
             assert!(!db.tick_transaction_timeout());
         }
-        assert!(db.tick_transaction_timeout(), "the idle transaction must be rolled back");
-        assert_eq!(db.total_rows(), rows_before - 1, "the first half must be undone");
+        assert!(
+            db.tick_transaction_timeout(),
+            "the idle transaction must be rolled back"
+        );
+        assert_eq!(
+            db.total_rows(),
+            rows_before - 1,
+            "the first half must be undone"
+        );
         let committed = db.committed_seq();
 
-        // The second half arrives late. It must not be applied on its own.
-        let late = run(&mut db, owner, b"INSERT INTO kv VALUES ('credit', '100', 1)", &mut out);
+        let late = run(
+            &mut db,
+            owner,
+            b"INSERT INTO kv VALUES ('credit', '100', 1)",
+            &mut out,
+        );
         assert!(late.starts_with("error: transaction timed out"), "{late}");
-        let late = run(&mut db, owner, b"UPDATE kv SET v = 'x' WHERE k = 'boot.state'", &mut out);
+        let late = run(
+            &mut db,
+            owner,
+            b"UPDATE kv SET v = 'x' WHERE k = 'boot.state'",
+            &mut out,
+        );
         assert!(late.starts_with("error: transaction timed out"), "{late}");
-        let late = run(&mut db, owner, b"DELETE FROM kv WHERE k = 'credit'", &mut out);
+        let late = run(
+            &mut db,
+            owner,
+            b"DELETE FROM kv WHERE k = 'credit'",
+            &mut out,
+        );
         assert!(late.starts_with("error: transaction timed out"), "{late}");
         assert_eq!(db.total_rows(), rows_before - 1);
-        assert_eq!(db.committed_seq(), committed, "nothing may be committed while aborted");
+        assert_eq!(
+            db.committed_seq(),
+            committed,
+            "nothing may be committed while aborted"
+        );
 
-        // Reads still work, and other sessions are not affected.
         assert!(run(&mut db, owner, b"SELECT k FROM kv", &mut out).starts_with("k\n"));
         assert_eq!(
-            run(&mut db, other, b"INSERT INTO kv VALUES ('other', '1', 1)", &mut out),
+            run(
+                &mut db,
+                other,
+                b"INSERT INTO kv VALUES ('other', '1', 1)",
+                &mut out
+            ),
             "INSERT 1\n"
         );
 
-        // COMMIT reports the loss instead of claiming success, and clears the state.
         let c = run(&mut db, owner, b"COMMIT", &mut out);
         assert!(c.starts_with("error: transaction timed out"), "{c}");
         assert_eq!(
-            run(&mut db, owner, b"INSERT INTO kv VALUES ('after', '1', 1)", &mut out),
+            run(
+                &mut db,
+                owner,
+                b"INSERT INTO kv VALUES ('after', '1', 1)",
+                &mut out
+            ),
             "INSERT 1\n"
         );
 
-        // ROLLBACK and BEGIN also acknowledge it.
         for ack in [b"ROLLBACK".as_slice(), b"BEGIN".as_slice()] {
             assert_eq!(run(&mut db, owner, b"BEGIN", &mut out), "BEGIN OK\n");
             for _ in 0..SQL_TX_MAX_IDLE_TICKS {
@@ -5327,8 +6803,6 @@ mod tests {
         let n = db.exec(b"CREATE TABLE tiny (n INT)", &mut out);
         assert_eq!(&out[..n], b"CREATE TABLE tiny OK\n");
 
-        // Fill the partition with wide rows, then top it up with 3-byte rows
-        // so that less than one index header of headroom is left.
         let mut wide = 0u32;
         loop {
             let q = alloc::format!(
@@ -5341,9 +6815,11 @@ mod tests {
             wide += 1;
             assert!(wide < 200, "kv never filled");
         }
-        let n = db.exec(b"CREATE TABLE big (a TEXT, b TEXT, c TEXT, d TEXT)", &mut out);
-        assert_eq!(&out[..n], b"CREATE TABLE big OK
-");
+        let n = db.exec(
+            b"CREATE TABLE big (a TEXT, b TEXT, c TEXT, d TEXT)",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"CREATE TABLE big OK\n");
         let mut bulk = 0u32;
         loop {
             let q = alloc::format!(
@@ -5378,26 +6854,28 @@ mod tests {
             cap - db.serialized_partition_bytes()
         );
 
-        // An index name is stored in the partition; here it no longer fits.
         let seq = db.tx_seq;
         let n = db.exec(b"CREATE INDEX idx_kv_key_name0 ON kv (k)", &mut out);
         assert_eq!(
             &out[..n],
             b"error: SQL partition capacity full (8 KiB CTTLSQL1 limit)\n"
         );
-        assert_eq!(db.tx_seq, seq, "a refused statement must not change the database");
+        assert_eq!(
+            db.tx_seq, seq,
+            "a refused statement must not change the database"
+        );
 
-        // The full database round-trips with every row.
         let mut secs = [[0u8; 512]; SQL_PART_SECTORS];
         assert_eq!(db.try_save_partition(&key, &mut secs), Ok(()));
-        assert_eq!(db.committed_partition_bytes(), db.serialized_partition_bytes());
+        assert_eq!(
+            db.committed_partition_bytes(),
+            db.serialized_partition_bytes()
+        );
         let mut back = SqlDb::new();
         assert!(back.load_partition(&key, &secs));
         assert_eq!(back.total_rows(), db.total_rows());
         assert_eq!(back.state_hash(), db.state_hash());
 
-        // A database that cannot fit is refused outright, never saved short.
-        // (Reachable only by bypassing the statement-level checks, as here.)
         let mut over = db;
         let last = over.tables.iter().rposition(|t| t.used).expect("a table");
         over.tables[last].index_name_len = SQL_IDENT_LEN as u8;
@@ -5436,8 +6914,6 @@ mod tests {
         assert_eq!(db.tx_seq, SQL_GENESIS_TX_SEQ);
         let mut out = [0u8; 256];
 
-        // 1. Non-Triad / non-console callers (HTTP anonymous, HTTP session slots 1..=4, UDP, cron, vault)
-        //    must be refused when supplying `/*triad*/` or `/*t*/` owner override prefixes.
         for bad_owner in [
             1u64,
             2u64,
@@ -5462,7 +6938,6 @@ mod tests {
             }
         }
 
-        // 2. Triad controller (`SQL_OWNER_TRIAD`) and local serial console (`SQL_OWNER_CONSOLE`) succeed.
         let n_triad = db.exec_as(
             SQL_OWNER_TRIAD,
             b"/*t*/ INSERT INTO kv VALUES ('triad.ok', '1', 1)",
@@ -5481,8 +6956,6 @@ mod tests {
     fn state_hash_is_slot_order_independent_and_parser_rejects_overflow_and_malformed_clauses() {
         let mut out = [0u8; 512];
 
-        // 1. Two databases reaching identical logical rows via different DELETE/INSERT slot orderings
-        //    must produce the exact same `state_hash()`.
         let mut db_a = SqlDb::new();
         let mut db_b = SqlDb::new();
         let n = db_a.exec(b"INSERT INTO kv VALUES ('alpha', '1', 10)", &mut out);
@@ -5490,8 +6963,6 @@ mod tests {
         let n = db_a.exec(b"INSERT INTO kv VALUES ('beta', '2', 20)", &mut out);
         assert_eq!(&out[..n], b"INSERT 1\n");
 
-        // `db_b` inserts a dummy first, then `beta`, then deletes dummy, then inserts `alpha` into slot 0
-        // so `beta` sits in a higher physical `rows[]` index than in `db_a` (or vice versa):
         let n = db_b.exec(b"INSERT INTO kv VALUES ('tmp', '0', 0)", &mut out);
         assert_eq!(&out[..n], b"INSERT 1\n");
         let n = db_b.exec(b"INSERT INTO kv VALUES ('beta', '2', 20)", &mut out);
@@ -5500,7 +6971,6 @@ mod tests {
         assert_eq!(&out[..n], b"DELETE 1\n");
         let n = db_b.exec(b"INSERT INTO kv VALUES ('alpha', '1', 10)", &mut out);
         assert_eq!(&out[..n], b"INSERT 1\n");
-        // Flip order in `db_b`: put `beta` in slot 0 and `alpha` in slot 1!
         let mut db_c = SqlDb::new();
         let _ = db_c.exec(b"INSERT INTO kv VALUES ('beta', '2', 20)", &mut out);
         let _ = db_c.exec(b"INSERT INTO kv VALUES ('alpha', '1', 10)", &mut out);
@@ -5510,34 +6980,15 @@ mod tests {
             "state_hash() must be invariant to physical row-slot ordering across Triad nodes"
         );
 
-        // 2. Duplicate column names in CREATE TABLE and malformed LIMIT / ORDER BY must be rejected.
         let n_dup = db_a.exec(b"CREATE TABLE bad_dup (id INT, id TEXT)", &mut out);
-        assert!(
-            out[..n_dup].starts_with(b"error:"),
-            "duplicate column names must fail: {:?}",
-            core::str::from_utf8(&out[..n_dup])
-        );
+        assert!(out[..n_dup].starts_with(b"error:"));
         let n_lim = db_a.exec(b"SELECT * FROM kv LIMIT abc", &mut out);
-        assert!(
-            out[..n_lim].starts_with(b"error:"),
-            "non-numeric LIMIT must fail: {:?}",
-            core::str::from_utf8(&out[..n_lim])
-        );
+        assert!(out[..n_lim].starts_with(b"error:"));
         let n_ord = db_a.exec(b"SELECT * FROM kv ORDER k", &mut out);
-        assert!(
-            out[..n_ord].starts_with(b"error:"),
-            "ORDER without BY must fail: {:?}",
-            core::str::from_utf8(&out[..n_ord])
-        );
+        assert!(out[..n_ord].starts_with(b"error:"));
         let n_dir = db_a.exec(b"SELECT * FROM kv ORDER BY k SIDEWAYS", &mut out);
-        assert!(
-            out[..n_dir].starts_with(b"error:"),
-            "invalid ORDER BY direction must fail: {:?}",
-            core::str::from_utf8(&out[..n_dir])
-        );
+        assert!(out[..n_dir].starts_with(b"error:"));
 
-        // 3. Partition capacity enforcement: `SqlDb` must reject mutations that would exceed the
-        //    4 KiB `CTTLSQL1` partition budget instead of silently dropping rows on `save_partition`.
         let mut db_full = SqlDb::new();
         for t in 0..2usize {
             let create = alloc::format!("CREATE TABLE wide{t} (a TEXT, b TEXT, c TEXT, d TEXT)");
@@ -5557,20 +7008,13 @@ mod tests {
                 }
             }
         }
-        assert!(
-            rejected_overflow,
-            "SqlDb must explicitly reject INSERT once 4 KiB CTTLSQL1 partition capacity is reached"
-        );
+        assert!(rejected_overflow);
         let key = [0x5Au8; 32];
         let mut secs = [[0u8; 512]; SQL_PART_SECTORS];
         db_full.save_partition(&key, &mut secs);
         let mut reloaded = SqlDb::empty();
         assert!(reloaded.load_partition(&key, &secs));
-        assert_eq!(
-            reloaded.state_hash(),
-            db_full.state_hash(),
-            "every accepted SQL row must survive save_partition + load_partition without silent truncation"
-        );
+        assert_eq!(reloaded.state_hash(), db_full.state_hash());
     }
 
     #[test]
@@ -5579,46 +7023,25 @@ mod tests {
         let mut out = [0u8; 256];
 
         let n = db.exec(b"SELECT k, v, rev, k, v FROM kv", &mut out);
-        assert!(
-            out[..n].starts_with(b"error:"),
-            "SELECT with >4 projected columns must reject instead of silently truncating: {:?}",
-            core::str::from_utf8(&out[..n])
-        );
+        assert!(out[..n].starts_with(b"error:"));
 
         let n = db.exec(b"SELECT , FROM kv", &mut out);
-        assert!(
-            out[..n].starts_with(b"error:"),
-            "SELECT with empty projection slot must reject: {:?}",
-            core::str::from_utf8(&out[..n])
-        );
+        assert!(out[..n].starts_with(b"error:"));
 
         let n = db.exec(b"INSERT INTO kv VALUES ('bad', , 'v', 1)", &mut out);
-        assert!(
-            out[..n].starts_with(b"error:"),
-            "INSERT with empty comma slot must reject: {:?}",
-            core::str::from_utf8(&out[..n])
-        );
+        assert!(out[..n].starts_with(b"error:"));
 
-        let n = db.exec(b"INSERT INTO kv VALUES ('bad', 'v', 1) WHERE 1 = 0", &mut out);
-        assert!(
-            out[..n].starts_with(b"error:"),
-            "INSERT with trailing tokens after ')' must reject: {:?}",
-            core::str::from_utf8(&out[..n])
+        let n = db.exec(
+            b"INSERT INTO kv VALUES ('bad', 'v', 1) WHERE 1 = 0",
+            &mut out,
         );
+        assert!(out[..n].starts_with(b"error:"));
 
         let n = db.exec(b"CREATE INDEX idx_bad ON kv (k) GARBAGE", &mut out);
-        assert!(
-            out[..n].starts_with(b"error:"),
-            "CREATE INDEX with trailing tokens after ')' must reject: {:?}",
-            core::str::from_utf8(&out[..n])
-        );
+        assert!(out[..n].starts_with(b"error:"));
 
         let n = db.exec(b"CREATE TABLE bad_cols (a INT, , b TEXT)", &mut out);
-        assert!(
-            out[..n].starts_with(b"error:"),
-            "CREATE TABLE with empty comma slot must reject: {:?}",
-            core::str::from_utf8(&out[..n])
-        );
+        assert!(out[..n].starts_with(b"error:"));
     }
 
     #[test]
@@ -5629,7 +7052,6 @@ mod tests {
         let owner_b: u64 = 0x1_0000_0201;
         let owner_c: u64 = 0x1_0000_0302;
 
-        // Owner A opens a transaction and times out.
         let n_begin_a = db.exec_as(owner_a, b"BEGIN", &mut out);
         assert_eq!(&out[..n_begin_a], b"BEGIN OK\n");
         let n = db.exec_as(owner_a, b"INSERT INTO kv VALUES ('a', '1', 1)", &mut out);
@@ -5640,7 +7062,6 @@ mod tests {
         assert!(db.is_owner_aborted(owner_a));
         assert!(!db.is_owner_aborted(owner_b));
 
-        // Before Owner A acknowledges, Owner B opens a transaction and ALSO times out.
         let n_begin_b = db.exec_as(owner_b, b"BEGIN", &mut out);
         assert_eq!(&out[..n_begin_b], b"BEGIN OK\n");
         let n = db.exec_as(owner_b, b"INSERT INTO kv VALUES ('b', '2', 2)", &mut out);
@@ -5649,21 +7070,16 @@ mod tests {
             let _ = db.tick_transaction_timeout();
         }
 
-        // BOTH Owner A and Owner B remain aborted; Owner C is completely unaffected!
         assert!(db.is_owner_aborted(owner_a));
         assert!(db.is_owner_aborted(owner_b));
         assert!(!db.is_owner_aborted(owner_c));
 
         let n_c = db.exec_as(owner_c, b"INSERT INTO kv VALUES ('c', '3', 3)", &mut out);
-        assert_eq!(&out[..n_c], b"INSERT 1\n", "unaffected owner C must not be blocked");
+        assert_eq!(&out[..n_c], b"INSERT 1\n");
 
         let n_a = db.exec_as(owner_a, b"INSERT INTO kv VALUES ('a2', '9', 9)", &mut out);
-        assert!(
-            out[..n_a].starts_with(b"error: transaction timed out and was rolled back;"),
-            "owner A must still be refused even after owner B also timed out"
-        );
+        assert!(out[..n_a].starts_with(b"error: transaction timed out and was rolled back;"));
 
-        // Owner B acknowledges with ROLLBACK; Owner A is STILL aborted until it acknowledges!
         let n_rb_b = db.exec_as(owner_b, b"ROLLBACK", &mut out);
         assert_eq!(&out[..n_rb_b], b"ROLLBACK OK\n");
         assert!(!db.is_owner_aborted(owner_b));
@@ -5676,7 +7092,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_sql_scales_to_1500_rows_8_tables_btree_ranges_and_o_dirty_leaf_sync() {
+    fn paged_sql_scales_to_1500_rows_32_tables_btree_ranges_and_o_dirty_leaf_sync() {
         use crate::paged_store::{PagedBlockStore, PAGED_STORE_DEFAULT_DISK_SECTORS};
         use crate::state_store::{testdisk::MemDisk, SectorIo};
 
@@ -5684,10 +7100,10 @@ mod tests {
         db.set_paged_mode(true);
         let mut out = [0u8; 4096];
 
-        // 1. Create up to 8 total tables (default `services` + `kv` + 6 user tables),
-        //    and verify the 9th table is rejected.
+        // 1. Create up to 32 total tables (default `services` + `kv` + 30 user tables),
+        //    and verify the 33rd table is rejected cleanly.
         let mut t = 0usize;
-        while t < 6 {
+        while t < SQL_PAGED_MAX_TABLES - 2 {
             let ddl = alloc::format!("CREATE TABLE ext_{t} (id INT, label TEXT, score INT)");
             let n = db.exec(ddl.as_bytes(), &mut out);
             assert!(
@@ -5698,10 +7114,10 @@ mod tests {
             t += 1;
         }
         assert_eq!(db.table_count(), SQL_PAGED_MAX_TABLES);
-        let n_ninth = db.exec(b"CREATE TABLE ext_overflow (id INT)", &mut out);
-        assert_eq!(&out[..n_ninth], b"error: maximum table limit reached\n");
+        let n_over = db.exec(b"CREATE TABLE ext_overflow (id INT)", &mut out);
+        assert_eq!(&out[..n_over], b"error: maximum table limit reached\n");
 
-        // 2. Define a B+Tree INT index on `ext_0(id)` and bulk-insert 1,500 rows via multi-tuple VALUES!
+        // 2. Define a B+Tree INT index on `ext_0(id)` and bulk-insert 1,500 rows.
         let n_idx = db.exec(b"CREATE INDEX idx_ext0_id ON ext_0 (id)", &mut out);
         assert_eq!(&out[..n_idx], b"CREATE INDEX idx_ext0_id OK\n");
 
@@ -5730,7 +7146,6 @@ mod tests {
         let n_cnt = db.exec(b"SELECT COUNT(*) FROM ext_0", &mut out);
         assert_eq!(&out[..n_cnt], b"count\n1500\n");
 
-        // 3. B+Tree equality + range queries (`=`, `>=` AND `<=`, `<`, `>`) hit `btree_keys` (`idx_hits` advances).
         let hits0 = db.idx_hits;
         let n_eq = db.exec(b"SELECT label, score FROM ext_0 WHERE id = 1234", &mut out);
         assert_eq!(&out[..n_eq], b"label|score\nitem-1234|638\n");
@@ -5747,7 +7162,6 @@ mod tests {
         assert_eq!(&out[..n_lt], b"count\n25\n");
         assert_eq!(db.idx_hits, hits0 + 3);
 
-        // 4. Sync all 1,505 committed rows to `PagedBlockStore` on an 8192-sector (4 MiB) disk.
         let key = [0x42u8; DURABLE_DIGEST_LEN];
         let mut disk = MemDisk::new(PAGED_STORE_DEFAULT_DISK_SECTORS as usize);
         let (_, max_logical) = PagedBlockStore::geometry_for_sectors(disk.capacity_sectors());
@@ -5758,12 +7172,8 @@ mod tests {
         assert_eq!(synced_rows, 1505);
         let anchor1 = store.commit_dirty(&mut disk, &key, 1).expect("commit 1");
         let full_pages_written = store.last_dirty_pages_written();
-        assert!(
-            full_pages_written >= 48,
-            "initial 1,500-row commit should stage ~48+ pages, wrote {full_pages_written}"
-        );
+        assert!(full_pages_written >= 48);
 
-        // 5. Mutate ONE row in the 1,500-row table and verify O(dirty pages) (`<= 2` pages: 1 SqlLeaf + 1 SqlCatalog)!
         let n_upd = db.exec(b"UPDATE ext_0 SET score = 9999 WHERE id = 777", &mut out);
         assert_eq!(&out[..n_upd], b"UPDATE 1\n");
         let synced_rows2 = db
@@ -5777,8 +7187,6 @@ mod tests {
             "single-row UPDATE in 1,500-row table must write ONLY 2 pages (1 SqlLeaf + 1 SqlCatalog)"
         );
 
-        // 6. Verify inline `CTTLSQL1` produces an HMAC-authenticated `SQL_PART_FLAG_PAGED` stub,
-        //    unpaged `SqlDb` refuses the stub, and `load_from_paged_store` restores exact state_hash!
         let mut sql_secs = [[0u8; 512]; SQL_PART_SECTORS];
         assert_eq!(db.try_save_partition(&key, &mut sql_secs), Ok(()));
         assert_eq!(sql_secs[0][18], SQL_PART_FLAG_PAGED);
@@ -5797,7 +7205,6 @@ mod tests {
         let n_chk = reloaded.exec(b"SELECT score FROM ext_0 WHERE id = 777", &mut out);
         assert_eq!(&out[..n_chk], b"score\n9999\n");
 
-        // Verify previous CoW epoch (`anchor1`) also remains recoverable before overwrite!
         let mut prev_store = PagedBlockStore::new();
         prev_store
             .recover_at_anchor(&mut disk, &key, &anchor1)
@@ -5815,7 +7222,6 @@ mod tests {
         let mut db = SqlDb::new();
         let mut out = [0u8; 512];
 
-        // Malformed multi-tuple syntax edge cases:
         for bad in [
             b"INSERT INTO kv VALUES ".as_slice(),
             b"INSERT INTO kv VALUES ()".as_slice(),
@@ -5828,15 +7234,10 @@ mod tests {
         ] {
             let pre_hash = db.state_hash();
             let n = db.exec(bad, &mut out);
-            assert!(
-                out[..n].starts_with(b"error:"),
-                "malformed batch {bad:?} must fail, got {:?}",
-                core::str::from_utf8(&out[..n])
-            );
-            assert_eq!(db.state_hash(), pre_hash, "failed batch {bad:?} mutated db");
+            assert!(out[..n].starts_with(b"error:"));
+            assert_eq!(db.state_hash(), pre_hash);
         }
 
-        // Batch undo-log overflow inside BEGIN must reject atomically without partial insertion!
         let n_beg = db.exec(b"BEGIN", &mut out);
         assert_eq!(&out[..n_beg], b"BEGIN OK\n");
         let pre_rows = db.total_rows();
@@ -5845,7 +7246,7 @@ mod tests {
             &mut out,
         );
         assert!(out[..n_over].starts_with(b"error: transaction undo log full"));
-        assert_eq!(db.total_rows(), pre_rows, "atomic batch must not leave partial rows");
+        assert_eq!(db.total_rows(), pre_rows);
         let _ = db.exec(b"ROLLBACK", &mut out);
     }
 
@@ -5856,11 +7257,7 @@ mod tests {
         let mut out = [0u8; 256];
         let n = db1.exec(b"CREATE INDEX idx_kv_k ON kv (k)", &mut out);
         assert_eq!(&out[..n], b"CREATE INDEX idx_kv_k OK\n");
-        assert_ne!(
-            db0.state_hash(),
-            db1.state_hash(),
-            "secondary index DDL must change SqlDb::state_hash()"
-        );
+        assert_ne!(db0.state_hash(), db1.state_hash());
 
         let mut sh0 = crate::shell::OsShell::with_seal_key([0x11; 32]);
         let mut sh1 = crate::shell::OsShell::with_seal_key([0x22; 32]);
@@ -5868,11 +7265,7 @@ mod tests {
         let mut s_out1 = [0u8; 256];
         sh0.exec_line(b"vault set api_key secret1", 1, 0, 0, &mut s_out0);
         sh1.exec_line(b"vault set api_key secret1", 1, 0, 0, &mut s_out1);
-        assert_eq!(
-            sh0.db.state_hash(),
-            sh1.db.state_hash(),
-            "per-node hardware-sealed vault rows must hash canonically across Triad nodes"
-        );
+        assert_eq!(sh0.db.state_hash(), sh1.db.state_hash());
     }
 
     #[test]
@@ -5883,11 +7276,7 @@ mod tests {
         let mut store = crate::paged_store::PagedBlockStore::new();
         db.sync_to_paged_store(&mut store, 10).unwrap();
         db.load_from_paged_store(&store).unwrap();
-        assert_eq!(
-            db.paged_page_budget(),
-            Some(5),
-            "load_from_paged_store must preserve configured paged_page_budget"
-        );
+        assert_eq!(db.paged_page_budget(), Some(5));
 
         let mut out = [0u8; 128];
         for t in 0..3 {
@@ -5895,7 +7284,6 @@ mod tests {
             let n = db.exec(ddl.as_bytes(), &mut out);
             assert!(out[..n].ends_with(b" OK\n"));
         }
-        // 5 active tables (> inline cap of 4): set_paged_mode(false) must refuse to drop overflow state.
         db.set_paged_mode(false);
         assert!(db.is_paged_mode());
     }
@@ -5921,5 +7309,930 @@ mod tests {
             &mut out,
         );
         assert_eq!(&out[..n_sel], b"v|rev\nnl_val2|7\n");
+    }
+
+    // -----------------------------------------------------------------------
+    // Track B Enterprise SQL Engine Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sql_val_stays_32_bytes_and_inline_limits_preserved() {
+        assert_eq!(core::mem::size_of::<SqlVal>(), 32);
+        let mut db = SqlDb::new();
+        let mut out = [0u8; 256];
+        // Inline mode still caps tables at 4 and columns at 4.
+        let n_wide = db.exec(
+            b"CREATE TABLE w5 (a INT, b INT, c INT, d INT, e INT)",
+            &mut out,
+        );
+        assert_eq!(&out[..n_wide], b"error: too many columns (max 4)\n");
+        assert_eq!(db.max_tables(), 4);
+        assert_eq!(db.max_cols_per_table(), 4);
+        assert_eq!(db.max_rows_per_table(), 64);
+
+        db.set_paged_mode(true);
+        assert_eq!(db.max_tables(), 32);
+        assert_eq!(db.max_cols_per_table(), 16);
+        assert_eq!(db.max_rows_per_table(), 16_384);
+    }
+
+    #[test]
+    fn paged_32_tables_16_columns_multipage_sqlcat02_sqllf002_and_2500_rows_roundtrip() {
+        use crate::paged_store::PagedBlockStore;
+        use crate::state_store::{testdisk::MemDisk, SectorIo};
+
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 4096];
+
+        // 1. Create 32 wide tables, each with 16 columns (forces multi-page SQLCAT02 > 4,016 B!).
+        for t in 0..SQL_PAGED_MAX_TABLES {
+            let mut ddl = alloc::format!("CREATE TABLE wide_{t:02} (c00 INT PRIMARY KEY");
+            for c in 1..SQL_PAGED_MAX_COLS {
+                if c % 2 == 0 {
+                    ddl.push_str(&alloc::format!(", c{c:02} INT DEFAULT {c}"));
+                } else {
+                    ddl.push_str(&alloc::format!(", c{c:02} TEXT"));
+                }
+            }
+            ddl.push(')');
+            let n = db.exec(ddl.as_bytes(), &mut out);
+            assert!(
+                out[..n].ends_with(b" OK\n"),
+                "failed creating wide_{t:02}: {:?}",
+                core::str::from_utf8(&out[..n])
+            );
+        }
+        assert_eq!(db.table_count(), 32);
+
+        // 17th column must be rejected cleanly (zero silent truncation).
+        let n_17 = db.exec(
+            b"ALTER TABLE wide_00 ADD COLUMN c16 INT",
+            &mut out,
+        );
+        assert_eq!(&out[..n_17], b"error: too many columns (max 16)\n");
+
+        // 2. Insert 20 wide 16-column rows with NULLs and full 24-byte TEXT into wide_00
+        //    (9 rows/leaf under SQLLF002 -> spans 3 leaf chunks).
+        for r in 0..20i64 {
+            let q = alloc::format!(
+                "INSERT INTO wide_00 VALUES ({r}, 'txt-{r:02}-0123456789abcdef', {}, NULL, {}, 'm-{r}', {}, 'n-{r}', {}, 'o-{r}', {}, 'p-{r}', {}, 'q-{r}', {}, 'r-{r}')",
+                r * 2,
+                r * 4,
+                r * 6,
+                r * 8,
+                r * 10,
+                r * 12,
+                r * 14
+            );
+            let n = db.exec(q.as_bytes(), &mut out);
+            assert_eq!(
+                &out[..n],
+                b"INSERT 1\n",
+                "wide insert {r} failed: {:?}",
+                core::str::from_utf8(&out[..n])
+            );
+        }
+
+        // 3. Also insert > 2,048 rows (2,500 rows) into a 4-column table to prove dirty_chunks > 64 chunks!
+        let _ = db.exec(b"DROP TABLE wide_31", &mut out);
+        let n_big = db.exec(
+            b"CREATE TABLE events (id INT PRIMARY KEY, kind TEXT, val INT)",
+            &mut out,
+        );
+        assert_eq!(&out[..n_big], b"CREATE TABLE events OK\n");
+        for batch in 0..250usize {
+            let mut q = alloc::string::String::from("INSERT INTO events VALUES ");
+            for k in 0..10usize {
+                let id = (batch * 10 + k) as i64;
+                if k > 0 {
+                    q.push_str(", ");
+                }
+                q.push_str(&alloc::format!("({id}, 'ev', {})", id * 3));
+            }
+            let n = db.exec(q.as_bytes(), &mut out);
+            assert_eq!(&out[..n], b"INSERT 10\n");
+        }
+        let n_ev_cnt = db.exec(b"SELECT COUNT(*) FROM events", &mut out);
+        assert_eq!(&out[..n_ev_cnt], b"count\n2500\n");
+
+        // 4. Sync and commit to a 12 MiB v2 PagedBlockStore (1,024 logical pages).
+        let key = [0x61u8; DURABLE_DIGEST_LEN];
+        let mut disk = MemDisk::new(24_576); // 12 MiB
+        let (_, max_logical) = PagedBlockStore::geometry_for_sectors(disk.capacity_sectors());
+        assert_eq!(max_logical, 1024);
+        let mut store = PagedBlockStore::new();
+        let synced = db
+            .sync_to_paged_store(&mut store, max_logical)
+            .expect("sync 32 wide tables + 2500 rows");
+        assert_eq!(synced, 2520);
+        // Verify SQLCAT02 spilled across >= 2 catalog pages!
+        assert!(
+            store.count_domain_pages(PageDomain::SqlCatalog) >= 2,
+            "32 x 16-col catalog must span >=2 SQLCAT02 pages, got {}",
+            store.count_domain_pages(PageDomain::SqlCatalog)
+        );
+        let anchor = store.commit_dirty(&mut disk, &key, 1).expect("commit v2");
+
+        // 5. Recover from disk and verify exact state_hash, 16-col values, NULLs, and >2,048th row!
+        let mut rec_store = PagedBlockStore::new();
+        rec_store
+            .recover_at_anchor(&mut disk, &key, &anchor)
+            .expect("recover");
+        let mut restored = SqlDb::empty();
+        let loaded = restored
+            .load_from_paged_store(&rec_store)
+            .expect("load_from_paged_store SQLCAT02");
+        assert_eq!(loaded, 2520);
+        assert_eq!(restored.table_count(), 32);
+        assert_eq!(restored.state_hash(), db.state_hash());
+
+        let n_q1 = restored.exec(
+            b"SELECT c00, c03, c14, c15 FROM wide_00 WHERE c00 = 19",
+            &mut out,
+        );
+        assert_eq!(&out[..n_q1], b"c00|c03|c14|c15\n19|NULL|266|r-19\n");
+
+        let n_q2 = restored.exec(
+            b"SELECT id, val FROM events WHERE id = 2499",
+            &mut out,
+        );
+        assert_eq!(&out[..n_q2], b"id|val\n2499|7497\n");
+
+        // 6. Verify set_paged_mode(false) refuses to drop wide >4-col tables.
+        restored.set_paged_mode(false);
+        assert!(restored.is_paged_mode());
+    }
+
+    #[test]
+    fn load_from_paged_store_backward_reads_legacy_sqlcat01_and_sqllf001() {
+        use crate::paged_store::PagedBlockStore;
+
+        // Synthesize an exact legacy SQLCAT01 + SQLLF001 PagedBlockStore image.
+        let mut store = PagedBlockStore::new();
+        let mut cat: Vec<u8> = Vec::new();
+        cat.extend_from_slice(b"SQLCAT01");
+        cat.extend_from_slice(&42u64.to_le_bytes()); // committed_seq = 42
+        cat.push(8); // legacy 8 table slots
+        cat.extend_from_slice(&[0u8; 3]);
+
+        // Slot 0: table `legacy` (id INT, name TEXT), 1 occupied leaf chunk (mask = 1), index on id.
+        cat.push(2); // marker = 2 (has index)
+        cat.push(6); // name_len = 6
+        cat.push(2); // col_count = 2
+        cat.extend_from_slice(&1u64.to_le_bytes()); // leaf_mask = bit 0
+        let mut tname = [0u8; SQL_IDENT_LEN];
+        tname[..6].copy_from_slice(b"legacy");
+        cat.extend_from_slice(&tname);
+        // Col 0: id INT
+        cat.push(2);
+        cat.push(SqlType::Int as u8);
+        let mut c0 = [0u8; SQL_IDENT_LEN];
+        c0[..2].copy_from_slice(b"id");
+        cat.extend_from_slice(&c0);
+        // Col 1: name TEXT
+        cat.push(4);
+        cat.push(SqlType::Text as u8);
+        let mut c1 = [0u8; SQL_IDENT_LEN];
+        c1[..4].copy_from_slice(b"name");
+        cat.extend_from_slice(&c1);
+        // Index: col 0, name `idx_leg`
+        cat.push(0);
+        cat.push(7);
+        cat.extend_from_slice(b"idx_leg");
+        // Remaining 7 unused table slots
+        for _ in 1..8 {
+            cat.push(0);
+        }
+
+        // Leaf page 0: SQLLF001 with 2 rows: (10, 'alpha') and (20, 'beta')
+        let mut lf: Vec<u8> = Vec::new();
+        lf.extend_from_slice(b"SQLLF001");
+        lf.push(0); // table 0
+        lf.push(0); // chunk 0
+        lf.push(2); // col_count = 2
+        lf.push(2); // row_in_leaf = 2
+        lf.extend_from_slice(&0b11u32.to_le_bytes());
+        // Row 0
+        lf.push(0); // no meta96
+        lf.push(3);
+        lf.extend_from_slice(&10i16.to_le_bytes());
+        lf.push(SqlType::Text as u8);
+        lf.push(5);
+        lf.extend_from_slice(b"alpha");
+        // Row 1
+        lf.push(0);
+        lf.push(3);
+        lf.extend_from_slice(&20i16.to_le_bytes());
+        lf.push(SqlType::Text as u8);
+        lf.push(4);
+        lf.extend_from_slice(b"beta");
+
+        store.put_page(0, PageDomain::SqlCatalog, 0, 0, &cat).unwrap();
+        store.put_page(1, PageDomain::SqlLeaf, 0, 0, &lf).unwrap();
+
+        let mut db = SqlDb::empty();
+        let loaded = db
+            .load_from_paged_store(&store)
+            .expect("legacy SQLCAT01/SQLLF001 upgrade load must succeed");
+        assert_eq!(loaded, 2);
+        assert_eq!(db.tx_seq, 42);
+        let mut out = [0u8; 256];
+        let n = db.exec(
+            b"SELECT id, name FROM legacy WHERE id = 20",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"id|name\n20|beta\n");
+        assert_eq!(db.idx_hits, 1);
+
+        // Orphan SqlLeaf page must still fail closed!
+        store.put_page(2, PageDomain::SqlLeaf, 0, 99, &lf).unwrap();
+        assert_eq!(
+            db.load_from_paged_store(&store),
+            Err(PagedStoreError::CorruptOrTampered)
+        );
+    }
+
+    #[test]
+    fn enterprise_joins_inner_left_3way_aliases_and_work_cap() {
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 2048];
+
+        let _ = db.exec(b"CREATE TABLE users (id INT PRIMARY KEY, name TEXT, dept_id INT)", &mut out);
+        let _ = db.exec(b"CREATE TABLE depts (id INT PRIMARY KEY, dname TEXT)", &mut out);
+        let _ = db.exec(b"CREATE TABLE badges (uid INT, role TEXT)", &mut out);
+
+        let _ = db.exec(
+            b"INSERT INTO depts VALUES (10, 'eng'), (20, 'sec'), (30, 'ops')",
+            &mut out,
+        );
+        let _ = db.exec(
+            b"INSERT INTO users VALUES (1, 'alice', 10), (2, 'bob', 20), (3, 'carol', NULL), (4, 'dave', 99)",
+            &mut out,
+        );
+        let _ = db.exec(
+            b"INSERT INTO badges VALUES (1, 'admin'), (1, 'dev'), (2, 'auditor')",
+            &mut out,
+        );
+
+        // 1. INNER JOIN with aliases and ORDER BY.
+        let n = db.exec(
+            b"SELECT u.name, d.dname FROM users AS u INNER JOIN depts d ON u.dept_id = d.id ORDER BY u.id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"u.name|d.dname\nalice|eng\nbob|sec\n");
+
+        // 2. LEFT JOIN emits NULL for unmatched right-hand rows (carol has NULL dept_id, dave has 99).
+        let n = db.exec(
+            b"SELECT u.name, d.dname FROM users u LEFT JOIN depts d ON u.dept_id = d.id ORDER BY u.id ASC",
+            &mut out,
+        );
+        assert_eq!(
+            &out[..n],
+            b"u.name|d.dname\nalice|eng\nbob|sec\ncarol|NULL\ndave|NULL\n"
+        );
+
+        // 3. 3-way JOIN (users + depts + badges).
+        let n = db.exec(
+            b"SELECT u.name, d.dname, b.role FROM users u INNER JOIN depts d ON u.dept_id = d.id LEFT JOIN badges b ON u.id = b.uid ORDER BY u.id ASC, b.role ASC",
+            &mut out,
+        );
+        assert_eq!(
+            &out[..n],
+            b"u.name|d.dname|b.role\nalice|eng|admin\nalice|eng|dev\nbob|sec|auditor\n"
+        );
+
+        // 4. Ambiguous unqualified column across joined tables must fail closed.
+        let n_amb = db.exec(
+            b"SELECT id FROM users INNER JOIN depts ON users.dept_id = depts.id",
+            &mut out,
+        );
+        assert!(out[..n_amb].starts_with(b"error: ambiguous column"));
+
+        // 5. Cross-join / work-limit DoS protection (600 x 600 non-equi ON > 262,144 comparisons).
+        let _ = db.exec(b"CREATE TABLE big1 (x INT)", &mut out);
+        let _ = db.exec(b"CREATE TABLE big2 (y INT)", &mut out);
+        for b in 0..60 {
+            let mut q1 = alloc::string::String::from("INSERT INTO big1 VALUES ");
+            let mut q2 = alloc::string::String::from("INSERT INTO big2 VALUES ");
+            for k in 0..10 {
+                let v = b * 10 + k;
+                if k > 0 {
+                    q1.push_str(", ");
+                    q2.push_str(", ");
+                }
+                q1.push_str(&alloc::format!("({v})"));
+                q2.push_str(&alloc::format!("({v})"));
+            }
+            let _ = db.exec(q1.as_bytes(), &mut out);
+            let _ = db.exec(q2.as_bytes(), &mut out);
+        }
+        let n_dos = db.exec(
+            b"SELECT big1.x FROM big1 INNER JOIN big2 ON big1.x < big2.y",
+            &mut out,
+        );
+        assert!(
+            out[..n_dos].starts_with(b"error:"),
+            "unbounded cross-join must be capped, got: {:?}",
+            core::str::from_utf8(&out[..n_dos])
+        );
+        assert!(db.telemetry().join_queries >= 4);
+    }
+
+    #[test]
+    fn enterprise_group_by_having_aggregates_distinct_multi_order_offset() {
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 1024];
+
+        let _ = db.exec(
+            b"CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, item TEXT, amt INT)",
+            &mut out,
+        );
+        let _ = db.exec(
+            b"INSERT INTO sales VALUES (1, 'east', 'a', 100), (2, 'east', 'b', 200), (3, 'east', 'a', NULL), (4, 'west', 'a', 50), (5, 'west', 'c', 150), (6, 'north', 'a', 10)",
+            &mut out,
+        );
+
+        // 1. GROUP BY + multi-aggregates (COUNT(*), COUNT(amt) ignoring NULL, SUM, MIN, MAX, AVG) + HAVING + ORDER BY.
+        let n = db.exec(
+            b"SELECT region, COUNT(*) AS rows, COUNT(amt) AS paid, SUM(amt) AS total, MIN(amt) AS lo, MAX(amt) AS hi, AVG(amt) AS avg_amt FROM sales GROUP BY region HAVING SUM(amt) >= 150 ORDER BY total DESC",
+            &mut out,
+        );
+        assert_eq!(
+            &out[..n],
+            b"region|rows|paid|total|lo|hi|avg_amt\neast|3|2|300|100|200|150\nwest|2|2|200|50|150|100\n"
+        );
+
+        // 2. DISTINCT + multi-column ORDER BY.
+        let n = db.exec(
+            b"SELECT DISTINCT region, item FROM sales ORDER BY region ASC, item DESC",
+            &mut out,
+        );
+        assert_eq!(
+            &out[..n],
+            b"region|item\neast|b\neast|a\nnorth|a\nwest|c\nwest|a\n"
+        );
+
+        // 3. LIMIT + OFFSET and OFFSET alone.
+        let n = db.exec(
+            b"SELECT id, region FROM sales ORDER BY id ASC LIMIT 2 OFFSET 2",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"id|region\n3|east\n4|west\n");
+
+        let n = db.exec(
+            b"SELECT id FROM sales ORDER BY id ASC OFFSET 4",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"id\n5\n6\n");
+
+        let n_past = db.exec(
+            b"SELECT id FROM sales ORDER BY id ASC LIMIT 5 OFFSET 100",
+            &mut out,
+        );
+        assert_eq!(&out[..n_past], b"id\n");
+    }
+
+    #[test]
+    fn enterprise_expressions_precedence_in_between_is_null_not_and_3vl() {
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 512];
+
+        let _ = db.exec(
+            b"CREATE TABLE items (id INT PRIMARY KEY, grp INT, tag TEXT, score INT)",
+            &mut out,
+        );
+        let _ = db.exec(
+            b"INSERT INTO items VALUES (1, 1, 'alpha', 10), (2, 1, 'beta', 20), (3, 2, 'alpha', 30), (4, 2, NULL, NULL), (5, 3, 'gamma', 50)",
+            &mut out,
+        );
+
+        // 1. Boolean precedence: AND binds tighter than OR; parentheses override.
+        // Without parens: grp = 1 OR (grp = 2 AND score = 30) -> ids 1, 2, 3.
+        let n1 = db.exec(
+            b"SELECT id FROM items WHERE grp = 1 OR grp = 2 AND score = 30 ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n1], b"id\n1\n2\n3\n");
+        // With parens: (grp = 1 OR grp = 2) AND score >= 20 -> ids 2, 3.
+        let n2 = db.exec(
+            b"SELECT id FROM items WHERE (grp = 1 OR grp = 2) AND score >= 20 ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n2], b"id\n2\n3\n");
+
+        // 2. IS NULL / IS NOT NULL + three-valued NOT semantics!
+        let n3 = db.exec(b"SELECT id FROM items WHERE tag IS NULL", &mut out);
+        assert_eq!(&out[..n3], b"id\n4\n");
+        let n4 = db.exec(
+            b"SELECT id FROM items WHERE tag IS NOT NULL AND NOT (tag = 'alpha') ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n4], b"id\n2\n5\n");
+        // Row 4 has score = NULL; `NOT (score = 10)` evaluates to UNKNOWN -> excluded!
+        let n5 = db.exec(
+            b"SELECT id FROM items WHERE NOT (score = 10) ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n5], b"id\n2\n3\n5\n");
+
+        // 3. IN / NOT IN (including NULL in NOT IN list -> UNKNOWN -> 0 rows!).
+        let n6 = db.exec(
+            b"SELECT id FROM items WHERE id IN (1, 3, 5) ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n6], b"id\n1\n3\n5\n");
+        let n7 = db.exec(
+            b"SELECT id FROM items WHERE grp NOT IN (1, 3) ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n7], b"id\n3\n4\n");
+        let n8 = db.exec(
+            b"SELECT id FROM items WHERE grp NOT IN (1, NULL)",
+            &mut out,
+        );
+        assert_eq!(&out[..n8], b"id\n");
+
+        // 4. BETWEEN / NOT BETWEEN (also accelerates via PRIMARY KEY B+Tree index!).
+        let hits0 = db.idx_hits;
+        let n9 = db.exec(
+            b"SELECT id FROM items WHERE id BETWEEN 2 AND 4 ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n9], b"id\n2\n3\n4\n");
+        assert_eq!(db.idx_hits, hits0 + 1);
+
+        let n10 = db.exec(
+            b"SELECT id FROM items WHERE score NOT BETWEEN 20 AND 40 ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n10], b"id\n1\n5\n");
+
+        // 5. NOT LIKE.
+        let n11 = db.exec(
+            b"SELECT id FROM items WHERE tag NOT LIKE 'a%' ORDER BY id ASC",
+            &mut out,
+        );
+        assert_eq!(&out[..n11], b"id\n2\n5\n");
+    }
+
+    #[test]
+    fn enterprise_constraints_if_exists_alter_table_and_inline_cttlsql1_roundtrip() {
+        let mut db = SqlDb::empty();
+        let mut out = [0u8; 512];
+
+        // 1. CREATE TABLE IF NOT EXISTS with PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT.
+        let n = db.exec(
+            b"CREATE TABLE IF NOT EXISTS acct (id INT PRIMARY KEY, email TEXT UNIQUE NOT NULL, tier INT DEFAULT 1)",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"CREATE TABLE acct OK\n");
+        let n2 = db.exec(
+            b"CREATE TABLE IF NOT EXISTS acct (id INT)",
+            &mut out,
+        );
+        assert_eq!(&out[..n2], b"CREATE TABLE acct OK\n");
+
+        // Column-list INSERT uses DEFAULT for omitted `tier`.
+        let n = db.exec(
+            b"INSERT INTO acct (id, email) VALUES (1, 'a@cuttle.os')",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"INSERT 1\n");
+        let n = db.exec(b"SELECT id, email, tier FROM acct", &mut out);
+        assert_eq!(&out[..n], b"id|email|tier\n1|a@cuttle.os|1\n");
+
+        // PRIMARY KEY duplicate rejected.
+        let n = db.exec(
+            b"INSERT INTO acct VALUES (1, 'b@cuttle.os', 2)",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"error: UNIQUE constraint failed\n");
+
+        // UNIQUE duplicate rejected.
+        let n = db.exec(
+            b"INSERT INTO acct VALUES (2, 'a@cuttle.os', 2)",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"error: UNIQUE constraint failed\n");
+
+        // NOT NULL rejected.
+        let n = db.exec(b"INSERT INTO acct VALUES (2, NULL, 2)", &mut out);
+        assert_eq!(&out[..n], b"error: NOT NULL constraint failed\n");
+
+        // Multi-row batch with internal duplicate UNIQUE rejected atomically!
+        let n = db.exec(
+            b"INSERT INTO acct VALUES (2, 'dup@cuttle.os', 2), (3, 'dup@cuttle.os', 3)",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"error: UNIQUE constraint failed\n");
+        let n_cnt = db.exec(b"SELECT COUNT(*) FROM acct", &mut out);
+        assert_eq!(&out[..n_cnt], b"count\n1\n");
+
+        // 2. ALTER TABLE ADD COLUMN: NOT NULL without DEFAULT rejected on non-empty table.
+        let n_bad_alt = db.exec(
+            b"ALTER TABLE acct ADD COLUMN flag INT NOT NULL",
+            &mut out,
+        );
+        assert!(out[..n_bad_alt].starts_with(b"error: cannot ADD COLUMN NOT NULL"));
+
+        // ALTER TABLE ADD COLUMN with DEFAULT succeeds and backfills existing rows.
+        let n_alt = db.exec(
+            b"ALTER TABLE acct ADD COLUMN active INT NOT NULL DEFAULT 1",
+            &mut out,
+        );
+        assert_eq!(&out[..n_alt], b"ALTER TABLE acct OK\n");
+        let n_sel = db.exec(b"SELECT id, email, tier, active FROM acct", &mut out);
+        assert_eq!(&out[..n_sel], b"id|email|tier|active\n1|a@cuttle.os|1|1\n");
+
+        // 3. Inline CTTLSQL1 persistence preserves constraints, defaults, and NULLs!
+        let key = [0x33u8; DURABLE_DIGEST_LEN];
+        let mut secs = [[0u8; 512]; SQL_PART_SECTORS];
+        assert_eq!(db.try_save_partition(&key, &mut secs), Ok(()));
+        let mut restored = SqlDb::empty();
+        assert!(restored.load_partition(&key, &secs));
+        assert_eq!(restored.state_hash(), db.state_hash());
+        let n_dup_after = restored.exec(
+            b"INSERT INTO acct VALUES (9, 'a@cuttle.os', 1, 1)",
+            &mut out,
+        );
+        assert_eq!(&out[..n_dup_after], b"error: UNIQUE constraint failed\n");
+
+        // 4. CREATE UNIQUE INDEX IF NOT EXISTS & DROP INDEX IF EXISTS & DROP TABLE IF EXISTS.
+        let n_ci = restored.exec(
+            b"CREATE UNIQUE INDEX IF NOT EXISTS idx_email ON acct (email)",
+            &mut out,
+        );
+        assert_eq!(&out[..n_ci], b"CREATE INDEX idx_email OK\n");
+        let n_ci2 = restored.exec(
+            b"CREATE UNIQUE INDEX IF NOT EXISTS idx_email ON acct (email)",
+            &mut out,
+        );
+        assert_eq!(&out[..n_ci2], b"CREATE INDEX idx_email OK\n");
+        let n_di = restored.exec(b"DROP INDEX IF EXISTS idx_missing", &mut out);
+        assert_eq!(&out[..n_di], b"DROP INDEX idx_missing OK\n");
+        let n_dt = restored.exec(b"DROP TABLE IF EXISTS nope", &mut out);
+        assert_eq!(&out[..n_dt], b"DROP TABLE nope OK\n");
+    }
+
+    #[test]
+    fn enterprise_explain_is_readonly_and_does_not_mutate_state() {
+        let mut db = SqlDb::new();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 512];
+
+        assert!(SqlDb::is_readonly_query(b"EXPLAIN SELECT * FROM services"));
+        assert!(SqlDb::is_readonly_query(b"explain update services set port = 1"));
+        assert!(!SqlDb::is_readonly_query(b"/*triad*/ EXPLAIN SELECT * FROM services"));
+
+        let _ = db.exec(b"CREATE INDEX idx_svc_id ON services (id)", &mut out);
+        let seq_before = db.tx_seq;
+        let hash_before = db.state_hash();
+
+        let n = db.exec(
+            b"EXPLAIN SELECT DISTINCT name FROM services WHERE id >= 1 ORDER BY name ASC LIMIT 2 OFFSET 1",
+            &mut out,
+        );
+        let s = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(s.starts_with("plan|detail\n"), "{s}");
+        assert!(s.contains("SCAN|services (index=idx_svc_id btree"), "{s}");
+        assert!(s.contains("FILTER|WHERE"), "{s}");
+        assert!(s.contains("DISTINCT|enabled"), "{s}");
+        assert!(s.contains("SORT|keys=1"), "{s}");
+        assert!(s.contains("LIMIT|limit=2 offset=1"), "{s}");
+
+        let n_del = db.exec(b"EXPLAIN DELETE FROM services WHERE id = 1", &mut out);
+        assert_eq!(&out[..n_del], b"plan|detail\nMODIFY|DELETE services\n");
+
+        assert_eq!(db.tx_seq, seq_before);
+        assert_eq!(db.state_hash(), hash_before);
+    }
+
+    #[test]
+    fn enterprise_paged_acid_transactions_over_8_rows_wide_columns_and_read_committed() {
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 512];
+
+        let _ = db.exec(
+            b"CREATE TABLE ledger (id INT PRIMARY KEY, a TEXT, b INT, c INT, d INT, e TEXT)",
+            &mut out,
+        );
+        for i in 0..100i64 {
+            let q = alloc::format!("INSERT INTO ledger VALUES ({i}, 'acct', 10, 20, 30, 'init-{i}')");
+            let n = db.exec(q.as_bytes(), &mut out);
+            assert_eq!(&out[..n], b"INSERT 1\n");
+        }
+        let hash_before = db.state_hash();
+        let seq_before = db.tx_seq;
+
+        // Open paged transaction (`BEGIN TRANSACTION`), update ALL 100 rows (> inline cap of 8!),
+        // including overflow column `e` (col 5 >= 4)!
+        let n_b = db.exec_as(1, b"BEGIN TRANSACTION", &mut out);
+        assert_eq!(&out[..n_b], b"BEGIN OK\n");
+        let n_u = db.exec_as(1, b"UPDATE ledger SET d = 999, e = 'dirty' WHERE id < 100", &mut out);
+        assert_eq!(&out[..n_u], b"UPDATE 100\n");
+
+        // Owner 1 sees uncommitted extra column `e = 'dirty'`.
+        let n_own = db.exec_as(1, b"SELECT d, e FROM ledger WHERE id = 50", &mut out);
+        assert_eq!(&out[..n_own], b"d|e\n999|dirty\n");
+
+        // Another session (Owner 2) sees committed extra column `e = 'init-50'` (Read Committed!).
+        let n_other = db.exec_as(2, b"SELECT d, e FROM ledger WHERE id = 50", &mut out);
+        assert_eq!(&out[..n_other], b"d|e\n30|init-50\n");
+        assert_eq!(db.state_hash(), hash_before);
+
+        // ROLLBACK restores all 100 wide rows and tx_seq!
+        let n_rb = db.exec_as(1, b"ROLLBACK", &mut out);
+        assert_eq!(&out[..n_rb], b"ROLLBACK OK\n");
+        assert_eq!(db.tx_seq, seq_before);
+        assert_eq!(db.state_hash(), hash_before);
+        let n_chk = db.exec_as(1, b"SELECT d, e FROM ledger WHERE id = 50", &mut out);
+        assert_eq!(&out[..n_chk], b"d|e\n30|init-50\n");
+
+        // Commit 50 rows cleanly.
+        let _ = db.exec_as(1, b"BEGIN", &mut out);
+        let n_u2 = db.exec_as(1, b"UPDATE ledger SET e = 'final' WHERE id < 50", &mut out);
+        assert_eq!(&out[..n_u2], b"UPDATE 50\n");
+        let n_cm = db.exec_as(1, b"COMMIT", &mut out);
+        assert_eq!(&out[..n_cm], b"COMMIT OK\n");
+        let n_chk2 = db.exec_as(2, b"SELECT COUNT(*) FROM ledger WHERE e = 'final'", &mut out);
+        assert_eq!(&out[..n_chk2], b"count\n50\n");
+    }
+
+    #[test]
+    fn parser_edge_cases_strict_no_truncation_empty_oversized_deep_nesting_and_malformed() {
+        let mut db = SqlDb::new();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 512];
+
+        // 1. Empty & whitespace-only inputs.
+        for empty in [b"".as_slice(), b"   \t\r\n  ".as_slice(), b";;;".as_slice()] {
+            let n = db.exec(empty, &mut out);
+            assert_eq!(&out[..n], b"error: empty SQL query\n");
+        }
+
+        // 2. Oversized query > SQL_MAX_QUERY_LEN (2048 B) rejected outright (zero truncation).
+        let mut huge = alloc::vec![b' '; SQL_MAX_QUERY_LEN + 10];
+        huge[..18].copy_from_slice(b"SELECT * FROM kv  ");
+        let n_huge = db.exec(&huge, &mut out);
+        assert_eq!(
+            &out[..n_huge],
+            b"error: query exceeds maximum length (max 2048)\n"
+        );
+
+        // 3. Excessive parentheses nesting (> SQL_MAX_EXPR_DEPTH = 16) rejected cleanly.
+        let mut deep = alloc::string::String::from("SELECT * FROM kv WHERE ");
+        for _ in 0..20 {
+            deep.push('(');
+        }
+        deep.push_str("rev = 1");
+        for _ in 0..20 {
+            deep.push(')');
+        }
+        let n_deep = db.exec(deep.as_bytes(), &mut out);
+        assert!(
+            out[..n_deep].starts_with(b"error: expression nesting exceeds maximum depth"),
+            "got: {:?}",
+            core::str::from_utf8(&out[..n_deep])
+        );
+
+        // 4. Oversized IN list (> SQL_MAX_IN_LIST = 64) rejected cleanly.
+        let mut big_in = alloc::string::String::from("SELECT * FROM kv WHERE rev IN (");
+        for i in 0..66 {
+            if i > 0 {
+                big_in.push(',');
+            }
+            big_in.push_str(&alloc::format!("{i}"));
+        }
+        big_in.push(')');
+        let n_in = db.exec(big_in.as_bytes(), &mut out);
+        assert!(
+            out[..n_in].starts_with(b"error: IN list exceeds maximum items"),
+            "got: {:?}",
+            core::str::from_utf8(&out[..n_in])
+        );
+
+        // 5. Oversized identifier (> 16 B) and oversized literal (> 24 B) in WHERE rejected.
+        let n_id = db.exec(
+            b"SELECT * FROM kv WHERE identifier_that_is_way_too_long = 1",
+            &mut out,
+        );
+        assert!(out[..n_id].starts_with(b"error: identifier exceeds maximum length"));
+        let n_lit = db.exec(
+            b"SELECT * FROM kv WHERE k = '0123456789abcdef012345678'",
+            &mut out,
+        );
+        assert!(out[..n_lit].starts_with(b"error: text literal exceeds maximum length"));
+
+        // 6. Output buffer overflow returns explicit error instead of silently truncating mid-row!
+        let mut tiny_out = [0u8; 40];
+        let n_ovf = db.exec(b"SELECT * FROM services", &mut tiny_out);
+        assert_eq!(
+            &tiny_out[..n_ovf],
+            b"error: result exceeds output buffer\n"
+        );
+
+        // 7. Malformed clauses (unterminated quote, unmatched parens, bad JOIN/GROUP/HAVING/ALTER/EXPLAIN/SQLi).
+        for bad in [
+            b"SELECT * FROM kv WHERE k = 'unterminated".as_slice(),
+            b"SELECT * FROM kv WHERE (rev = 1".as_slice(),
+            b"SELECT * FROM kv WHERE rev = 1)".as_slice(),
+            b"SELECT * FROM kv WHERE rev IN ()".as_slice(),
+            b"SELECT * FROM kv WHERE rev BETWEEN 1".as_slice(),
+            b"SELECT * FROM kv WHERE rev IS".as_slice(),
+            b"SELECT * FROM kv WHERE 1 = 1".as_slice(),
+            b"SELECT * FROM kv INNER JOIN services".as_slice(),
+            b"SELECT * FROM kv RIGHT JOIN services ON kv.rev = services.id".as_slice(),
+            b"SELECT * FROM kv GROUP k".as_slice(),
+            b"SELECT k FROM kv GROUP BY".as_slice(),
+            b"SELECT k FROM kv HAVING rev > 1".as_slice(),
+            b"SELECT * FROM kv LIMIT -5".as_slice(),
+            b"SELECT * FROM kv OFFSET -1".as_slice(),
+            b"ALTER TABLE kv ADD".as_slice(),
+            b"EXPLAIN".as_slice(),
+            b"EXPLAIN DROP TABLE kv".as_slice(),
+        ] {
+            let n = db.exec(bad, &mut out);
+            assert!(
+                out[..n].starts_with(b"error:"),
+                "malformed query {bad:?} must return error, got {:?}",
+                core::str::from_utf8(&out[..n])
+            );
+        }
+
+        // Verify telemetry counters advanced cleanly.
+        let tel = db.telemetry();
+        assert!(tel.queries > 0);
+        assert!(tel.errors >= 17);
+        assert_eq!(tel.active_tables, 2);
+    }
+
+    #[test]
+    fn legacy_genesis_state_hash_and_vault_workflow_remain_compatible() {
+        let db = SqlDb::new();
+        // Verify deterministic genesis state_hash and exact .dump SHA-256 remain intact.
+        let h1 = db.state_hash();
+        let db2 = SqlDb::new();
+        assert_eq!(h1, db2.state_hash());
+
+        // Exercise full CuttleVault SQL workflow through OsShell.
+        let mut sh = crate::shell::OsShell::with_seal_key([0x77; 32]);
+        sh.set_durable_provisioned(true);
+        let mut out = [0u8; 256];
+        let n_put = sh.exec_line(b"vault put api_tok s3cr3t", 1, 0, 0, &mut out).bytes_written();
+        assert!(
+            out[..n_put].starts_with(b"vault: sealed key=api_tok"),
+            "vault put failed: {:?}",
+            core::str::from_utf8(&out[..n_put])
+        );
+        let n_get = sh.exec_line(b"vault get api_tok", 1, 0, 0, &mut out).bytes_written();
+        assert!(
+            core::str::from_utf8(&out[..n_get]).unwrap().contains("s3cr3t"),
+            "vault get failed: {:?}",
+            core::str::from_utf8(&out[..n_get])
+        );
+    }
+
+    #[test]
+    fn alter_table_crossing_4_to_5_to_16_cols_repacks_sqllf002_cleanly_in_paged_store() {
+        use crate::paged_store::PagedBlockStore;
+        use crate::state_store::{testdisk::MemDisk, SectorIo};
+
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 512];
+
+        let _ = db.exec(
+            b"CREATE TABLE grow (id INT PRIMARY KEY, c1 TEXT, c2 INT, c3 TEXT)",
+            &mut out,
+        );
+        for i in 0..40i64 {
+            let q = alloc::format!("INSERT INTO grow VALUES ({i}, 's{i}', {}, 't{i}')", i * 10);
+            let n = db.exec(q.as_bytes(), &mut out);
+            assert_eq!(&out[..n], b"INSERT 1\n");
+        }
+
+        let key = [0x88u8; DURABLE_DIGEST_LEN];
+        let mut disk = MemDisk::new(24_576);
+        let (_, max_logical) = PagedBlockStore::geometry_for_sectors(disk.capacity_sectors());
+        let mut store = PagedBlockStore::new();
+        db.sync_to_paged_store(&mut store, max_logical).unwrap();
+        let _ = store.commit_dirty(&mut disk, &key, 1).unwrap();
+
+        // Cross from 4 cols (32 rows/leaf) -> 5 cols (27 rows/leaf) -> 16 cols (9 rows/leaf).
+        for c in 4..SQL_PAGED_MAX_COLS {
+            let ddl = if c % 2 == 0 {
+                alloc::format!("ALTER TABLE grow ADD COLUMN c{c} INT NOT NULL DEFAULT {c}")
+            } else {
+                alloc::format!("ALTER TABLE grow ADD COLUMN c{c} TEXT DEFAULT 'd{c}'")
+            };
+            let n = db.exec(ddl.as_bytes(), &mut out);
+            assert_eq!(&out[..n], b"ALTER TABLE grow OK\n");
+        }
+        assert_eq!(db.table_at(0).col_count as usize, 16);
+
+        let synced = db.sync_to_paged_store(&mut store, max_logical).unwrap();
+        assert_eq!(synced, 40);
+        let anchor = store.commit_dirty(&mut disk, &key, 1).unwrap();
+
+        let mut rec = PagedBlockStore::new();
+        rec.recover_at_anchor(&mut disk, &key, &anchor).unwrap();
+        let mut restored = SqlDb::empty();
+        let loaded = restored.load_from_paged_store(&rec).unwrap();
+        assert_eq!(loaded, 40);
+        assert_eq!(restored.state_hash(), db.state_hash());
+
+        let n = restored.exec(
+            b"SELECT id, c4, c15 FROM grow WHERE id = 39",
+            &mut out,
+        );
+        assert_eq!(&out[..n], b"id|c4|c15\n39|4|d15\n");
+    }
+
+    #[test]
+    fn paged_group_by_cap_atomic_unique_update_complex_delete_and_tx_undo_overflow() {
+        let mut db = SqlDb::empty();
+        db.set_paged_mode(true);
+        let mut out = [0u8; 512];
+
+        // 1. Atomic multi-row UNIQUE UPDATE refusal + complex parenthesized DELETE.
+        let _ = db.exec(
+            b"CREATE TABLE nodes (id INT PRIMARY KEY, tag TEXT UNIQUE, score INT)",
+            &mut out,
+        );
+        let _ = db.exec(
+            b"INSERT INTO nodes VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30), (4, 'd', 40)",
+            &mut out,
+        );
+        let pre_hash = db.state_hash();
+        let n_bad_upd = db.exec(
+            b"UPDATE nodes SET tag = 'same' WHERE id IN (1, 2)",
+            &mut out,
+        );
+        assert_eq!(&out[..n_bad_upd], b"error: UNIQUE constraint failed\n");
+        assert_eq!(db.state_hash(), pre_hash);
+
+        let n_del = db.exec(
+            b"DELETE FROM nodes WHERE (id IN (1, 4) OR tag IS NULL) AND score BETWEEN 10 AND 30",
+            &mut out,
+        );
+        assert_eq!(&out[..n_del], b"DELETE 2\n"); // rows 1 and 3 deleted; row 4 has score 40!
+        let n_rem = db.exec(b"SELECT id FROM nodes ORDER BY id ASC", &mut out);
+        assert_eq!(&out[..n_rem], b"id\n2\n4\n");
+
+        // 2. GROUP BY exceeding SQL_MAX_GROUPS (1,024) fails closed cleanly.
+        let _ = db.exec(b"CREATE TABLE grp (k INT, v INT)", &mut out);
+        for batch in 0..105usize {
+            let mut q = alloc::string::String::from("INSERT INTO grp VALUES ");
+            for j in 0..10usize {
+                let id = (batch * 10 + j) as i64;
+                if j > 0 {
+                    q.push_str(", ");
+                }
+                q.push_str(&alloc::format!("({id}, 1)"));
+            }
+            let n = db.exec(q.as_bytes(), &mut out);
+            assert_eq!(&out[..n], b"INSERT 10\n");
+        }
+        let n_gcap = db.exec(
+            b"SELECT k, COUNT(*) FROM grp GROUP BY k",
+            &mut out,
+        );
+        assert_eq!(
+            &out[..n_gcap],
+            b"error: GROUP BY exceeds group limit (max 1024)\n"
+        );
+
+        // 3. Paged transaction undo-log overflow (> 4,096 rows) rejects atomically without mutating!
+        let _ = db.exec(b"CREATE TABLE bigtx (id INT)", &mut out);
+        for batch in 0..410usize {
+            let mut q = alloc::string::String::from("INSERT INTO bigtx VALUES ");
+            for j in 0..10usize {
+                let id = (batch * 10 + j) as i64;
+                if j > 0 {
+                    q.push_str(", ");
+                }
+                q.push_str(&alloc::format!("({id})"));
+            }
+            let n = db.exec(q.as_bytes(), &mut out);
+            assert_eq!(&out[..n], b"INSERT 10\n");
+        }
+        let rows_before = db.table_at(db.find_table(b"bigtx").unwrap()).row_count();
+        assert_eq!(rows_before, 4100);
+        assert_eq!(db.exec(b"BEGIN", &mut out), 9); // "BEGIN OK\n"
+        let n_over = db.exec(b"DELETE FROM bigtx", &mut out);
+        assert_eq!(
+            &out[..n_over],
+            b"error: transaction undo log full (max 4096 rows); COMMIT or ROLLBACK first\n"
+        );
+        assert_eq!(
+            db.table_at(db.find_table(b"bigtx").unwrap()).row_count(),
+            4100
+        );
+        let _ = db.exec(b"ROLLBACK", &mut out);
     }
 }

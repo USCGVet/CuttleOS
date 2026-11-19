@@ -118,6 +118,8 @@ pub mod serial16550;
 pub mod shell;
 pub mod sigkat;
 pub mod sql;
+pub(crate) mod sql_expr;
+pub(crate) mod sql_plan;
 pub mod svc_runtime;
 pub mod syscall;
 pub mod tick_source;
