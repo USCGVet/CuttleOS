@@ -133,6 +133,7 @@ pub mod xhci_trb;
 
 // Re-export the most commonly used items so callers don't have to
 // reach into the sub-modules for the everyday types.
+pub use crate::durable_seal::AeadEncryptError;
 pub use crate::iommu::{
     DeviceId as IommuDeviceId, DomainId as IommuDomainId, IommuImpl, ENTRIES_PER_DOMAIN,
     MAX_DEVICES, MAX_DOMAINS, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
@@ -244,12 +245,28 @@ fn fletcher32_three(a: &[u8], b: &[u8], c: &[u8]) -> u32 {
     (sum2 << 16) | sum1
 }
 
-impl cuttle_contracts::Hash for HashImpl {
-    const OUTPUT_LEN: usize = 32;
+/// Error returned by [`HashImpl::try_hash`] when the output slice is too short.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HashError {
+    /// Destination buffer length `got` was smaller than the required `min` digest size (`32`).
+    OutputBufferTooSmall {
+        /// Length of the caller-supplied output slice.
+        got: usize,
+        /// Minimum required output slice length.
+        min: usize,
+    },
+}
 
-    fn hash(input: &[u8], out: &mut [u8]) {
-        let Some(dst) = out.get_mut(..Self::OUTPUT_LEN) else {
-            return;
+impl HashImpl {
+    /// Fallible version of [`cuttle_contracts::Hash::hash`] returning
+    /// `Err(HashError::OutputBufferTooSmall { .. })` instead of panicking or silently
+    /// leaving an untouched zero buffer when `out.len() < 32`.
+    pub fn try_hash(input: &[u8], out: &mut [u8]) -> Result<(), HashError> {
+        let Some(dst) = out.get_mut(..<Self as cuttle_contracts::Hash>::OUTPUT_LEN) else {
+            return Err(HashError::OutputBufferTooSmall {
+                got: out.len(),
+                min: <Self as cuttle_contracts::Hash>::OUTPUT_LEN,
+            });
         };
         // 8 chained windows × 4 bytes each = 32 bytes.
         let state = fletcher32(input);
@@ -260,6 +277,22 @@ impl cuttle_contracts::Hash for HashImpl {
             let base = (i as usize) * 4;
             dst[base..base + 4].copy_from_slice(&h.to_be_bytes());
             i += 1;
+        }
+        Ok(())
+    }
+}
+
+impl cuttle_contracts::Hash for HashImpl {
+    const OUTPUT_LEN: usize = 32;
+
+    fn hash(input: &[u8], out: &mut [u8]) {
+        if Self::try_hash(input, out).is_err() {
+            // Locked `cuttle_contracts::Hash::hash` returns `()` and documents a panic
+            // when `out.len() < OUTPUT_LEN`; halting is strictly safer than leaving a silent zero digest.
+            #[allow(clippy::panic)]
+            {
+                panic!("HashImpl::hash output buffer smaller than OUTPUT_LEN (32)");
+            }
         }
     }
 }
@@ -529,6 +562,27 @@ mod tests {
         HashImpl::hash(b"cuttle", &mut a);
         HashImpl::hash(b"proteut", &mut b);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hash_impl_try_hash_rejects_short_buffer() {
+        let mut short = [0xAAu8; 31];
+        assert_eq!(
+            HashImpl::try_hash(b"cuttle", &mut short),
+            Err(HashError::OutputBufferTooSmall { got: 31, min: 32 })
+        );
+        let mut ok = [0u8; 32];
+        assert_eq!(HashImpl::try_hash(b"cuttle", &mut ok), Ok(()));
+        let mut via_trait = [0u8; 32];
+        HashImpl::hash(b"cuttle", &mut via_trait);
+        assert_eq!(ok, via_trait);
+    }
+
+    #[test]
+    #[should_panic(expected = "OUTPUT_LEN")]
+    fn hash_impl_trait_hash_panics_on_short_buffer_instead_of_silent_zero() {
+        let mut short = [0u8; 16];
+        HashImpl::hash(b"cuttle", &mut short);
     }
 
     #[test]

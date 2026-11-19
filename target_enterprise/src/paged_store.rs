@@ -48,11 +48,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
-#[cfg(test)]
-use crate::durable_seal::chacha20_poly1305_encrypt_in_place;
 use crate::durable_seal::{
-    chacha20_poly1305_decrypt_in_place, constant_time_eq, is_seal_key_set, seal_bytes_keyed,
-    seal_matches_keyed, zeroize_secret_bytes, AEAD_NONCE_LEN, AEAD_TAG_LEN, DURABLE_DIGEST_LEN,
+    chacha20_poly1305_decrypt_in_place, chacha20_poly1305_encrypt_in_place, constant_time_eq,
+    is_seal_key_set, seal_bytes_keyed, seal_matches_keyed, zeroize_secret_bytes, AEAD_NONCE_LEN,
+    AEAD_TAG_LEN, DURABLE_DIGEST_LEN,
 };
 use crate::state_store::{IoFault, SectorIo, SECTOR_BYTES};
 
@@ -91,6 +90,30 @@ pub const PAGED_V2_MAX_LOGICAL_PAGES: usize = 1024;
 pub const PAGED_V2_MAX_PHYS_PAGES: usize = 2048;
 /// Binary Merkle tree height over [`PAGED_V2_MAX_LOGICAL_PAGES`] (`2^10 = 1024`).
 pub const PAGED_V2_MERKLE_DEPTH: usize = 10;
+
+/// Superblock format version `1` (`256` logical / `512` physical pages, `< 8 MiB`).
+pub const PAGED_SB_VERSION_V1: u16 = 1;
+/// Superblock format version `2` (`1,024` logical / `2,048` physical pages, `8..<32 MiB`).
+pub const PAGED_SB_VERSION_V2: u16 = 2;
+/// Superblock format version `3` (self-describing scalable geometry up to `32,768` logical / `128 MiB` logical).
+pub const PAGED_SB_VERSION_V3: u16 = 3;
+
+/// Minimum device capacity in 512-byte sectors that activates `CTTLPGS1` format v3 (`32 MiB` = `65,536` sectors).
+pub const PAGED_V3_MIN_DISK_SECTORS: u64 = 65_536;
+/// Device capacity threshold for `8,192`-slot (`32 MiB` logical) v3 volumes (`68 MiB` = `139,264` sectors).
+pub const PAGED_V3_32MIB_DISK_SECTORS: u64 = 139_264;
+/// Device capacity threshold for `16,384`-slot (`64 MiB` logical) v3 volumes (`136 MiB` = `278,528` sectors).
+pub const PAGED_V3_64MIB_DISK_SECTORS: u64 = 278_528;
+/// Device capacity threshold for `32,768`-slot (`128 MiB` logical) v3 volumes (`264 MiB` = `540,672` sectors).
+pub const PAGED_V3_128MIB_DISK_SECTORS: u64 = 540_672;
+/// Maximum logical 4 KiB pages addressable in `CTTLPGS1` format v3 (`32,768` pages = `128 MiB` logical CoW).
+pub const PAGED_V3_MAX_LOGICAL_PAGES: usize = 32_768;
+/// Maximum physical 4 KiB page slots addressable by 16-bit `phys_slot` (`65,534`, reserving `0xFFFF`).
+pub const PAGED_V3_MAX_PHYS_PAGES: usize = 65_534;
+/// Maximum supported binary Merkle proof depth (`2^16 = 65,536` leaves; v3 uses up to depth `15`).
+pub const PAGED_MAX_MERKLE_DEPTH: usize = 16;
+/// Default maximum resident clean 4 KiB pages cached in RAM (`2,048` pages = `8 MiB` ceiling).
+pub const PAGED_CACHE_MAX_PAGES: usize = 2048;
 
 /// LBA of Superblock A (`2048`).
 pub const SUPERBLOCK_A_LBA: u64 = PAGED_STORE_BASE_LBA;
@@ -146,6 +169,8 @@ pub enum PageDomain {
     VfsDir = 3,
     /// VFS file data extent page.
     VfsData = 4,
+    /// Reserved domain (`5`) for enterprise multi-user RBAC & credential persistence (Track C).
+    RbacAuth = 5,
 }
 
 impl PageDomain {
@@ -157,6 +182,7 @@ impl PageDomain {
             2 => Some(Self::SqlLeaf),
             3 => Some(Self::VfsDir),
             4 => Some(Self::VfsData),
+            5 => Some(Self::RbacAuth),
             _ => None,
         }
     }
@@ -266,14 +292,45 @@ impl PageDirEntry {
 /// Binary SHA-256 Merkle inclusion proof for a single logical page entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PageMerkleProof {
-    /// Logical page index (`0..256` on v1, `0..1024` on v2).
+    /// Logical page index (`0..256` on v1, `0..1024` on v2, `0..32768` on v3).
     pub logical_id: u16,
     /// Directory entry proven by this path.
     pub entry: PageDirEntry,
-    /// Active Merkle tree height (`8` for v1 `256`-slot directories, `10` for v2 `1,024`-slot directories).
+    /// Active Merkle tree height (`8` for v1, `10` for v2, `12..=15` for v3).
     pub depth: u8,
     /// Sibling hashes from level 0 (leaf sibling) up to `depth - 1`.
-    pub siblings: [[u8; DURABLE_DIGEST_LEN]; PAGED_V2_MERKLE_DEPTH],
+    pub siblings: [[u8; DURABLE_DIGEST_LEN]; PAGED_MAX_MERKLE_DEPTH],
+}
+
+/// Read-only operational telemetry snapshot for [`PagedBlockStore`] (Track D `/metrics` seam).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PagedStoreTelemetry {
+    /// Active on-disk superblock format version (`1`, `2`, `3`, or `0` if unmounted).
+    pub format_version: u16,
+    /// Currently allocated logical 4 KiB pages.
+    pub logical_used: usize,
+    /// Maximum logical 4 KiB pages addressable under the active layout and device capacity.
+    pub logical_max: usize,
+    /// Currently occupied physical 4 KiB slots in the committed epoch.
+    pub phys_used: usize,
+    /// Total physical 4 KiB slots available under the active layout and device capacity.
+    pub phys_max: usize,
+    /// Clean/dirty pages currently resident in the bounded RAM page cache.
+    pub resident_cached_pages: usize,
+    /// Total RAM page cache hits via `read_page_with_dev`.
+    pub cache_hits: u64,
+    /// Total RAM page cache misses reloaded & decrypted from disk via `read_page_with_dev`.
+    pub cache_misses: u64,
+    /// Total clean pages evicted from the bounded RAM page cache.
+    pub cache_evictions: u64,
+    /// Total small incremental `CWAL` commits completed.
+    pub cwal_commits: u64,
+    /// Total bulk CoW commits completed.
+    pub bulk_commits: u64,
+    /// Total crash-atomic online format migrations / volume growths completed.
+    pub migrations: u64,
+    /// Total damaged home pages healed from `CWAL` redo frames during recovery.
+    pub pages_healed: u64,
 }
 
 /// Error returned by [`PagedBlockStore`] operations.
@@ -321,10 +378,12 @@ struct PagedSuperblock {
 struct CachedLogicalPage {
     allocated: bool,
     dirty: bool,
+    resident: bool,
     domain: PageDomain,
     flags: u8,
     owner_id: u32,
     payload_len: u16,
+    last_access: u64,
     payload: Vec<u8>,
 }
 
@@ -333,10 +392,12 @@ impl CachedLogicalPage {
         Self {
             allocated: false,
             dirty: false,
+            resident: false,
             domain: PageDomain::Free,
             flags: 0,
             owner_id: 0,
             payload_len: 0,
+            last_access: 0,
             payload: Vec::new(),
         }
     }
@@ -432,43 +493,169 @@ struct PagedLayoutSpec {
     dir_a_lba: u64,
     dir_b_lba: u64,
     cwal_base_lba: u64,
+    cwal_sectors: u32,
     page_pool_base_lba: u64,
 }
 
 impl PagedLayoutSpec {
-    const fn for_sectors(capacity_sectors: u64) -> Self {
-        if capacity_sectors >= PAGED_V2_MIN_DISK_SECTORS {
-            let dir_b_lba = DIR_A_LBA + PAGED_V2_DIR_SECTORS as u64;
-            let cwal_base_lba = dir_b_lba + PAGED_V2_DIR_SECTORS as u64;
-            let page_pool_base_lba = cwal_base_lba + CWAL_TOTAL_SECTORS;
-            Self {
-                ver: 2,
-                dir_sectors: PAGED_V2_DIR_SECTORS,
-                dir_slots: PAGED_V2_MAX_LOGICAL_PAGES,
-                max_phys_cap: PAGED_V2_MAX_PHYS_PAGES,
-                merkle_depth: PAGED_V2_MERKLE_DEPTH as u8,
-                dir_a_lba: DIR_A_LBA,
-                dir_b_lba,
-                cwal_base_lba,
-                page_pool_base_lba,
-            }
-        } else {
-            Self {
-                ver: 1,
-                dir_sectors: SECTORS_PER_PAGE,
-                dir_slots: PAGED_MAX_LOGICAL_PAGES,
-                max_phys_cap: PAGED_MAX_PHYS_PAGES,
-                merkle_depth: PAGED_MERKLE_DEPTH as u8,
-                dir_a_lba: DIR_A_LBA,
-                dir_b_lba: DIR_B_LBA,
-                cwal_base_lba: CWAL_BASE_LBA,
-                page_pool_base_lba: PAGE_POOL_BASE_LBA,
-            }
+    const fn v1() -> Self {
+        Self {
+            ver: PAGED_SB_VERSION_V1,
+            dir_sectors: SECTORS_PER_PAGE,
+            dir_slots: PAGED_MAX_LOGICAL_PAGES,
+            max_phys_cap: PAGED_MAX_PHYS_PAGES,
+            merkle_depth: PAGED_MERKLE_DEPTH as u8,
+            dir_a_lba: DIR_A_LBA,
+            dir_b_lba: DIR_B_LBA,
+            cwal_base_lba: CWAL_BASE_LBA,
+            cwal_sectors: CWAL_TOTAL_SECTORS as u32,
+            page_pool_base_lba: PAGE_POOL_BASE_LBA,
         }
+    }
+
+    const fn v2() -> Self {
+        let dir_b_lba = DIR_A_LBA + PAGED_V2_DIR_SECTORS as u64;
+        let cwal_base_lba = dir_b_lba + PAGED_V2_DIR_SECTORS as u64;
+        let page_pool_base_lba = cwal_base_lba + CWAL_TOTAL_SECTORS;
+        Self {
+            ver: PAGED_SB_VERSION_V2,
+            dir_sectors: PAGED_V2_DIR_SECTORS,
+            dir_slots: PAGED_V2_MAX_LOGICAL_PAGES,
+            max_phys_cap: PAGED_V2_MAX_PHYS_PAGES,
+            merkle_depth: PAGED_V2_MERKLE_DEPTH as u8,
+            dir_a_lba: DIR_A_LBA,
+            dir_b_lba,
+            cwal_base_lba,
+            cwal_sectors: CWAL_TOTAL_SECTORS as u32,
+            page_pool_base_lba,
+        }
+    }
+
+    const fn v3_at(base_meta_lba: u64, dir_slots: usize, max_phys_cap: usize, merkle_depth: u8) -> Self {
+        let dir_sectors = (dir_slots * 16) / SECTOR_BYTES;
+        let dir_a_lba = base_meta_lba;
+        let dir_b_lba = dir_a_lba + dir_sectors as u64;
+        let cwal_base_lba = dir_b_lba + dir_sectors as u64;
+        let page_pool_base_lba = cwal_base_lba + CWAL_TOTAL_SECTORS;
+        Self {
+            ver: PAGED_SB_VERSION_V3,
+            dir_sectors,
+            dir_slots,
+            max_phys_cap,
+            merkle_depth,
+            dir_a_lba,
+            dir_b_lba,
+            cwal_base_lba,
+            cwal_sectors: CWAL_TOTAL_SECTORS as u32,
+            page_pool_base_lba,
+        }
+    }
+
+    const fn for_sectors(capacity_sectors: u64) -> Self {
+        if capacity_sectors >= PAGED_V3_128MIB_DISK_SECTORS {
+            Self::v3_at(DIR_A_LBA, 32_768, PAGED_V3_MAX_PHYS_PAGES, 15)
+        } else if capacity_sectors >= PAGED_V3_64MIB_DISK_SECTORS {
+            Self::v3_at(DIR_A_LBA, 16_384, 32_768, 14)
+        } else if capacity_sectors >= PAGED_V3_32MIB_DISK_SECTORS {
+            Self::v3_at(DIR_A_LBA, 8_192, 16_384, 13)
+        } else if capacity_sectors >= PAGED_V3_MIN_DISK_SECTORS {
+            Self::v3_at(DIR_A_LBA, 4_096, 8_192, 12)
+        } else if capacity_sectors >= PAGED_V2_MIN_DISK_SECTORS {
+            Self::v2()
+        } else {
+            Self::v1()
+        }
+    }
+
+    /// Minimum disk capacity in sectors required by this layout's format tier.
+    const fn min_disk_sectors(&self) -> u64 {
+        match self.ver {
+            PAGED_SB_VERSION_V3 => PAGED_V3_MIN_DISK_SECTORS,
+            PAGED_SB_VERSION_V2 => PAGED_V2_MIN_DISK_SECTORS,
+            _ => PAGED_STORE_MIN_DISK_SECTORS,
+        }
+    }
+
+    /// Compute `(avail_phys_pages, max_logical_pages)` for THIS layout on `capacity_sectors`.
+    const fn geometry_on(&self, capacity_sectors: u64) -> (usize, usize) {
+        if capacity_sectors < self.min_disk_sectors()
+            || capacity_sectors <= self.page_pool_base_lba
+        {
+            return (0, 0);
+        }
+        let dir_a_end = self.dir_a_lba.saturating_add(self.dir_sectors as u64);
+        let dir_b_end = self.dir_b_lba.saturating_add(self.dir_sectors as u64);
+        let cwal_end = self.cwal_base_lba.saturating_add(self.cwal_sectors as u64);
+        if dir_a_end > capacity_sectors
+            || dir_b_end > capacity_sectors
+            || cwal_end > capacity_sectors
+        {
+            return (0, 0);
+        }
+        let raw_phys =
+            ((capacity_sectors - self.page_pool_base_lba) / SECTORS_PER_PAGE as u64) as usize;
+        let avail_phys = if raw_phys > self.max_phys_cap {
+            self.max_phys_cap
+        } else {
+            raw_phys
+        };
+        let half = avail_phys / 2;
+        let max_logical = if half > self.dir_slots {
+            self.dir_slots
+        } else {
+            half
+        };
+        (avail_phys, max_logical)
+    }
+
+    fn validate_regions(&self) -> bool {
+        if self.dir_slots < PAGED_MAX_LOGICAL_PAGES
+            || self.dir_slots > PAGED_V3_MAX_LOGICAL_PAGES
+            || !self.dir_slots.is_power_of_two()
+            || (self.merkle_depth as usize) != self.dir_slots.trailing_zeros() as usize
+            || self.dir_sectors != (self.dir_slots * 16) / SECTOR_BYTES
+            || self.max_phys_cap < 2
+            || self.max_phys_cap > PAGED_V3_MAX_PHYS_PAGES
+            || (self.cwal_sectors as u64) < CWAL_TOTAL_SECTORS
+        {
+            return false;
+        }
+        let ranges = [
+            (self.dir_a_lba, self.dir_sectors as u64),
+            (self.dir_b_lba, self.dir_sectors as u64),
+            (self.cwal_base_lba, self.cwal_sectors as u64),
+            (
+                self.page_pool_base_lba,
+                (self.max_phys_cap as u64).saturating_mul(SECTORS_PER_PAGE as u64),
+            ),
+        ];
+        let mut i = 0usize;
+        while i < ranges.len() {
+            let (s1, l1) = ranges[i];
+            if s1 < DIR_A_LBA || l1 == 0 {
+                return false;
+            }
+            let Some(e1) = s1.checked_add(l1) else {
+                return false;
+            };
+            let mut j = i + 1;
+            while j < ranges.len() {
+                let (s2, l2) = ranges[j];
+                let Some(e2) = s2.checked_add(l2) else {
+                    return false;
+                };
+                if s1 < e2 && s2 < e1 {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
     }
 }
 
-/// Compute the 32-byte binary SHA-256 Merkle root over a power-of-two [`PageDirEntry`] slice (`256` or `1,024` slots).
+/// Compute the 32-byte binary SHA-256 Merkle root over a power-of-two [`PageDirEntry`] slice (`256..=32,768` slots).
 pub fn compute_dir_merkle_root(entries: &[PageDirEntry]) -> [u8; DURABLE_DIGEST_LEN] {
     let n = entries.len();
     if n == 0 || !n.is_power_of_two() {
@@ -492,13 +679,13 @@ pub fn compute_dir_merkle_root(entries: &[PageDirEntry]) -> [u8; DURABLE_DIGEST_
     level[0]
 }
 
-/// Construct a cryptographic Merkle inclusion proof for `logical_id` across `entries` (`256` or `1,024` slots).
+/// Construct a cryptographic Merkle inclusion proof for `logical_id` across `entries` (`256..=32,768` slots).
 pub fn build_dir_merkle_proof(
     entries: &[PageDirEntry],
     logical_id: u16,
 ) -> Option<PageMerkleProof> {
     let n = entries.len();
-    if (n != PAGED_MAX_LOGICAL_PAGES && n != PAGED_V2_MAX_LOGICAL_PAGES) || !n.is_power_of_two() {
+    if n < PAGED_MAX_LOGICAL_PAGES || n > PAGED_V3_MAX_LOGICAL_PAGES || !n.is_power_of_two() {
         return None;
     }
     let idx0 = logical_id as usize;
@@ -506,13 +693,16 @@ pub fn build_dir_merkle_proof(
         return None;
     }
     let target_depth = n.trailing_zeros() as usize;
+    if target_depth > PAGED_MAX_MERKLE_DEPTH {
+        return None;
+    }
     let mut level: Vec<[u8; DURABLE_DIGEST_LEN]> = Vec::with_capacity(n);
     let mut i = 0usize;
     while i < n {
         level.push(merkle_leaf_hash(i as u16, &entries[i]));
         i += 1;
     }
-    let mut siblings = [[0u8; DURABLE_DIGEST_LEN]; PAGED_V2_MERKLE_DEPTH];
+    let mut siblings = [[0u8; DURABLE_DIGEST_LEN]; PAGED_MAX_MERKLE_DEPTH];
     let mut cur = idx0;
     let mut width = n;
     let mut depth = 0usize;
@@ -541,7 +731,7 @@ pub fn verify_dir_merkle_proof(
     expected_root: &[u8; DURABLE_DIGEST_LEN],
 ) -> bool {
     let pdepth = proof.depth as usize;
-    if pdepth != PAGED_MERKLE_DEPTH && pdepth != PAGED_V2_MERKLE_DEPTH {
+    if !(PAGED_MERKLE_DEPTH..=PAGED_MAX_MERKLE_DEPTH).contains(&pdepth) {
         return false;
     }
     let n = 1usize << pdepth;
@@ -582,7 +772,7 @@ fn pack_superblock(
     out[40..44].copy_from_slice(&sb.sql_rows.to_le_bytes());
     out[44..48].copy_from_slice(&sb.vfs_files.to_le_bytes());
     out[48..52].copy_from_slice(&sb.vfs_bytes.to_le_bytes());
-    if layout.ver == 2 {
+    if layout.ver >= PAGED_SB_VERSION_V2 {
         out[52..54].copy_from_slice(&(layout.dir_sectors as u16).to_le_bytes());
         out[54] = layout.merkle_depth;
         out[55] = 0;
@@ -591,23 +781,35 @@ fn pack_superblock(
     out[88..120].copy_from_slice(&sb.cwal_sha256);
     out[120..152].copy_from_slice(&sb.merkle_root);
     let mut tag = [0u8; DURABLE_DIGEST_LEN];
-    seal_bytes_keyed(mac_key, &out[0..152], &mut tag);
-    out[152..184].copy_from_slice(&tag);
+    if layout.ver == PAGED_SB_VERSION_V3 {
+        out[184..188].copy_from_slice(&(layout.dir_slots as u32).to_le_bytes());
+        out[188..192].copy_from_slice(&(layout.max_phys_cap as u32).to_le_bytes());
+        out[192..200].copy_from_slice(&layout.dir_a_lba.to_le_bytes());
+        out[200..208].copy_from_slice(&layout.dir_b_lba.to_le_bytes());
+        out[208..216].copy_from_slice(&layout.cwal_base_lba.to_le_bytes());
+        out[216..220].copy_from_slice(&layout.cwal_sectors.to_le_bytes());
+        out[220..224].copy_from_slice(&0u32.to_le_bytes());
+        out[224..232].copy_from_slice(&layout.page_pool_base_lba.to_le_bytes());
+        seal_bytes_keyed(mac_key, &out[0..232], &mut tag);
+        out[232..264].copy_from_slice(&tag);
+    } else {
+        seal_bytes_keyed(mac_key, &out[0..152], &mut tag);
+        out[152..184].copy_from_slice(&tag);
+    }
 }
 
-fn verify_superblock(
+/// Read-first self-describing superblock verifier: authenticates `sec` for `expected_slot_idx`
+/// and recovers BOTH the [`PagedSuperblock`] and its exact on-disk [`PagedLayoutSpec`] (`v1`, `v2`, or `v3`)
+/// directly from the superblock without guessing layout from disk capacity.
+fn verify_superblock_any(
     mac_key: &[u8; DURABLE_DIGEST_LEN],
-    layout: &PagedLayoutSpec,
     expected_slot_idx: u8,
     sec: &[u8; SECTOR_BYTES],
-) -> Option<PagedSuperblock> {
+) -> Option<(PagedSuperblock, PagedLayoutSpec)> {
     if sec[0..8] != PAGED_SUPER_MAGIC {
         return None;
     }
     let ver = u16::from_le_bytes([sec[8], sec[9]]);
-    if ver != layout.ver {
-        return None;
-    }
     let state = sec[10];
     if state != PAGED_STATE_IN_FLIGHT && state != PAGED_STATE_QUIESCENT {
         return None;
@@ -616,21 +818,86 @@ fn verify_superblock(
     if slot_idx != expected_slot_idx {
         return None;
     }
-    let mut expected_tag = [0u8; DURABLE_DIGEST_LEN];
-    expected_tag.copy_from_slice(&sec[152..184]);
-    if !seal_matches_keyed(mac_key, &sec[0..152], &expected_tag) {
-        return None;
-    }
-    if ver == 1 {
-        if sec[52..56] != [0u8; 4] {
-            return None;
+
+    let layout = match ver {
+        PAGED_SB_VERSION_V1 => {
+            let mut expected_tag = [0u8; DURABLE_DIGEST_LEN];
+            expected_tag.copy_from_slice(&sec[152..184]);
+            if !seal_matches_keyed(mac_key, &sec[0..152], &expected_tag) {
+                return None;
+            }
+            if sec[52..56] != [0u8; 4] {
+                return None;
+            }
+            PagedLayoutSpec::v1()
         }
-    } else {
-        let ds = u16::from_le_bytes([sec[52], sec[53]]) as usize;
-        if ds != layout.dir_sectors || sec[54] != layout.merkle_depth || sec[55] != 0 {
-            return None;
+        PAGED_SB_VERSION_V2 => {
+            let mut expected_tag = [0u8; DURABLE_DIGEST_LEN];
+            expected_tag.copy_from_slice(&sec[152..184]);
+            if !seal_matches_keyed(mac_key, &sec[0..152], &expected_tag) {
+                return None;
+            }
+            let l = PagedLayoutSpec::v2();
+            let ds = u16::from_le_bytes([sec[52], sec[53]]) as usize;
+            if ds != l.dir_sectors || sec[54] != l.merkle_depth || sec[55] != 0 {
+                return None;
+            }
+            l
         }
-    }
+        PAGED_SB_VERSION_V3 => {
+            if !sec[152..184].iter().all(|&b| b == 0) || !sec[264..512].iter().all(|&b| b == 0) {
+                return None;
+            }
+            let mut expected_tag = [0u8; DURABLE_DIGEST_LEN];
+            expected_tag.copy_from_slice(&sec[232..264]);
+            if !seal_matches_keyed(mac_key, &sec[0..232], &expected_tag) {
+                return None;
+            }
+            let ds = u16::from_le_bytes([sec[52], sec[53]]) as usize;
+            let merkle_depth = sec[54];
+            if sec[55] != 0 {
+                return None;
+            }
+            let dir_slots = u32::from_le_bytes([sec[184], sec[185], sec[186], sec[187]]) as usize;
+            let max_phys_cap =
+                u32::from_le_bytes([sec[188], sec[189], sec[190], sec[191]]) as usize;
+            let dir_a_lba = u64::from_le_bytes([
+                sec[192], sec[193], sec[194], sec[195], sec[196], sec[197], sec[198], sec[199],
+            ]);
+            let dir_b_lba = u64::from_le_bytes([
+                sec[200], sec[201], sec[202], sec[203], sec[204], sec[205], sec[206], sec[207],
+            ]);
+            let cwal_base_lba = u64::from_le_bytes([
+                sec[208], sec[209], sec[210], sec[211], sec[212], sec[213], sec[214], sec[215],
+            ]);
+            let cwal_sectors = u32::from_le_bytes([sec[216], sec[217], sec[218], sec[219]]);
+            let rsvd = u32::from_le_bytes([sec[220], sec[221], sec[222], sec[223]]);
+            let page_pool_base_lba = u64::from_le_bytes([
+                sec[224], sec[225], sec[226], sec[227], sec[228], sec[229], sec[230], sec[231],
+            ]);
+            if rsvd != 0 {
+                return None;
+            }
+            let l = PagedLayoutSpec {
+                ver: PAGED_SB_VERSION_V3,
+                dir_sectors: ds,
+                dir_slots,
+                max_phys_cap,
+                merkle_depth,
+                dir_a_lba,
+                dir_b_lba,
+                cwal_base_lba,
+                cwal_sectors,
+                page_pool_base_lba,
+            };
+            if !l.validate_regions() {
+                return None;
+            }
+            l
+        }
+        _ => return None,
+    };
+
     let allocated_pages = u16::from_le_bytes([sec[12], sec[13]]);
     let cwal_redo_count = u16::from_le_bytes([sec[14], sec[15]]);
     if (allocated_pages as usize) > layout.dir_slots
@@ -659,21 +926,24 @@ fn verify_superblock(
     dir_sha256.copy_from_slice(&sec[56..88]);
     cwal_sha256.copy_from_slice(&sec[88..120]);
     merkle_root.copy_from_slice(&sec[120..152]);
-    Some(PagedSuperblock {
-        state,
-        slot_idx,
-        boots,
-        tx_lsn,
-        prev_tx_lsn,
-        allocated_pages,
-        cwal_redo_count,
-        sql_rows,
-        vfs_files,
-        vfs_bytes,
-        dir_sha256,
-        cwal_sha256,
-        merkle_root,
-    })
+    Some((
+        PagedSuperblock {
+            state,
+            slot_idx,
+            boots,
+            tx_lsn,
+            prev_tx_lsn,
+            allocated_pages,
+            cwal_redo_count,
+            sql_rows,
+            vfs_files,
+            vfs_bytes,
+            dir_sha256,
+            cwal_sha256,
+            merkle_root,
+        },
+        layout,
+    ))
 }
 
 /// The 96-bit nonce one page image is sealed under:
@@ -739,7 +1009,7 @@ fn encrypt_page_sectors(
     flat[PAGED_PAGE_HEADER_BYTES..PAGED_PAGE_HEADER_BYTES + payload.len()].copy_from_slice(payload);
     let nonce = page_nonce(&keys.nonce, &aad, &flat[PAGED_PAGE_HEADER_BYTES..]);
     flat[28..40].copy_from_slice(&nonce);
-    let Some(tag) = crate::durable_seal::try_chacha20_poly1305_encrypt_in_place(
+    let Ok(tag) = chacha20_poly1305_encrypt_in_place(
         &keys.aead,
         &nonce,
         &aad,
@@ -843,7 +1113,8 @@ fn decode_dir_sectors(
         return None;
     }
     let mut entries = alloc::vec![PageDirEntry::empty(); layout.dir_slots];
-    let mut seen_phys = [0u64; 32]; // 2,048 bits
+    let bitmap_words = (layout.max_phys_cap + 63) / 64;
+    let mut seen_phys = alloc::vec![0u64; bitmap_words];
     let mut i = 0usize;
     while i < layout.dir_slots {
         let e = PageDirEntry::decode(&flat[i * 16..(i + 1) * 16])?;
@@ -939,6 +1210,7 @@ pub fn unpack_wal_paged_anchor(
 pub struct PagedBlockStore {
     initialized: bool,
     active_slot: u8,
+    active_layout: Option<PagedLayoutSpec>,
     tx_lsn: u64,
     boots: u64,
     sql_rows: u32,
@@ -959,6 +1231,15 @@ pub struct PagedBlockStore {
     merkle_root: [u8; DURABLE_DIGEST_LEN],
     dir: Vec<PageDirEntry>,
     pages: Vec<CachedLogicalPage>,
+    cache_max_pages: usize,
+    access_clock: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_evictions: u64,
+    cwal_commits: u64,
+    bulk_commits: u64,
+    migrations: u64,
+    pages_healed_total: u64,
 }
 
 impl Default for PagedBlockStore {
@@ -973,6 +1254,7 @@ impl PagedBlockStore {
         Self {
             initialized: false,
             active_slot: 0,
+            active_layout: None,
             tx_lsn: 0,
             boots: 0,
             sql_rows: 0,
@@ -987,6 +1269,15 @@ impl PagedBlockStore {
             merkle_root: [0u8; DURABLE_DIGEST_LEN],
             dir: Vec::new(),
             pages: Vec::new(),
+            cache_max_pages: PAGED_CACHE_MAX_PAGES,
+            access_clock: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_evictions: 0,
+            cwal_commits: 0,
+            bulk_commits: 0,
+            migrations: 0,
+            pages_healed_total: 0,
         }
     }
 
@@ -1000,6 +1291,7 @@ impl PagedBlockStore {
         self.last_recovery_fell_back_epoch = false;
         self.initialized = false;
         self.active_slot = 0;
+        self.active_layout = None;
         self.tx_lsn = 0;
         self.boots = 0;
         self.sql_rows = 0;
@@ -1017,38 +1309,123 @@ impl PagedBlockStore {
         capacity_sectors >= PAGED_STORE_MIN_DISK_SECTORS
     }
 
-    /// Compute `(avail_phys_pages, max_logical_pages)` for `capacity_sectors`.
+    /// Compute `(avail_phys_pages, max_logical_pages)` for a fresh disk of `capacity_sectors`.
     pub const fn geometry_for_sectors(capacity_sectors: u64) -> (usize, usize) {
         if capacity_sectors < PAGED_STORE_MIN_DISK_SECTORS {
             return (0, 0);
         }
-        let layout = PagedLayoutSpec::for_sectors(capacity_sectors);
-        if capacity_sectors <= layout.page_pool_base_lba {
-            return (0, 0);
+        PagedLayoutSpec::for_sectors(capacity_sectors).geometry_on(capacity_sectors)
+    }
+
+    /// Return the active on-disk superblock format version (`1`, `2`, `3`, or `0` if unmounted).
+    pub const fn active_layout_version(&self) -> u16 {
+        match self.active_layout {
+            Some(l) => l.ver,
+            None => 0,
         }
-        let raw_phys =
-            ((capacity_sectors - layout.page_pool_base_lba) / SECTORS_PER_PAGE as u64) as usize;
-        let avail_phys = if raw_phys > layout.max_phys_cap {
-            layout.max_phys_cap
-        } else {
-            raw_phys
+    }
+
+    /// Return the active superblock slot (`0` for `SB_A`, `1` for `SB_B`).
+    pub const fn active_slot(&self) -> u8 {
+        self.active_slot
+    }
+
+    /// Return the effective maximum logical 4 KiB pages for the currently mounted layout
+    /// on a device of `capacity_sectors` (falling back to fresh-disk geometry if unmounted).
+    pub const fn active_max_logical(&self, capacity_sectors: u64) -> usize {
+        match self.active_layout {
+            Some(l) => l.geometry_on(capacity_sectors).1,
+            None => Self::geometry_for_sectors(capacity_sectors).1,
+        }
+    }
+
+    /// Return `true` when `capacity_sectors` supports a higher format version or larger
+    /// logical page budget than the currently mounted layout, making [`Self::migrate_and_grow`] beneficial.
+    pub fn can_grow_for_sectors(&self, capacity_sectors: u64) -> bool {
+        let Some(cur) = self.active_layout else {
+            return false;
         };
-        let half = avail_phys / 2;
-        let max_logical = if half > layout.dir_slots {
-            layout.dir_slots
-        } else {
-            half
+        let target = PagedLayoutSpec::for_sectors(capacity_sectors);
+        let (_, cur_max) = cur.geometry_on(capacity_sectors);
+        let (_, tgt_max) = target.geometry_on(capacity_sectors);
+        target.ver > cur.ver || tgt_max > cur_max
+    }
+
+    /// Configure the maximum number of clean 4 KiB pages kept resident in the bounded RAM cache
+    /// (default [`PAGED_CACHE_MAX_PAGES`] = `2,048` pages = `8 MiB`).
+    pub fn set_cache_max_pages(&mut self, max_pages: usize) {
+        self.cache_max_pages = max_pages.max(1);
+        self.evict_clean_pages_if_over_budget();
+    }
+
+    /// Return a read-only telemetry snapshot for `/metrics` and `storage info`.
+    pub fn telemetry(&self, capacity_sectors: u64) -> PagedStoreTelemetry {
+        let (phys_max, logical_max) = match self.active_layout {
+            Some(l) => l.geometry_on(capacity_sectors),
+            None => Self::geometry_for_sectors(capacity_sectors),
         };
-        (avail_phys, max_logical)
+        let phys_used = self.dir.iter().filter(|e| e.is_mapped()).count();
+        let resident_cached_pages = self
+            .pages
+            .iter()
+            .filter(|p| p.allocated && p.resident)
+            .count();
+        PagedStoreTelemetry {
+            format_version: self.active_layout_version(),
+            logical_used: self.allocated_page_count(),
+            logical_max,
+            phys_used,
+            phys_max,
+            resident_cached_pages,
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            cache_evictions: self.cache_evictions,
+            cwal_commits: self.cwal_commits,
+            bulk_commits: self.bulk_commits,
+            migrations: self.migrations,
+            pages_healed: self.pages_healed_total,
+        }
     }
 
     fn ensure_tables_for(&mut self, min_slots: usize) {
-        let target = min_slots.max(PAGED_MAX_LOGICAL_PAGES);
+        let target = min_slots.clamp(PAGED_MAX_LOGICAL_PAGES, PAGED_V3_MAX_LOGICAL_PAGES);
         if self.dir.len() < target {
             self.dir.resize(target, PageDirEntry::empty());
         }
         if self.pages.len() < target {
             self.pages.resize_with(target, CachedLogicalPage::empty);
+        }
+    }
+
+    fn evict_clean_pages_if_over_budget(&mut self) {
+        loop {
+            let mut resident_clean = 0usize;
+            let mut victim_idx: Option<usize> = None;
+            let mut oldest_access = u64::MAX;
+            let mut i = 0usize;
+            while i < self.pages.len() {
+                let p = &self.pages[i];
+                if p.allocated && p.resident && !p.dirty {
+                    resident_clean += 1;
+                    if p.last_access <= oldest_access {
+                        oldest_access = p.last_access;
+                        victim_idx = Some(i);
+                    }
+                }
+                i += 1;
+            }
+            if resident_clean <= self.cache_max_pages {
+                break;
+            }
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let slot = &mut self.pages[idx];
+            zeroize_secret_bytes(&mut slot.payload);
+            slot.payload.clear();
+            slot.payload.shrink_to_fit();
+            slot.resident = false;
+            self.cache_evictions = self.cache_evictions.saturating_add(1);
         }
     }
 
@@ -1131,8 +1508,8 @@ impl PagedBlockStore {
         self.pages.iter().filter(|p| p.dirty).count()
     }
 
-    /// Configure this store's active directory slot ceiling (`256` for v1 `< 16,384` sectors,
-    /// `1024` for v2 `>= 16,384` sectors) for a target block device of `capacity_sectors`.
+    /// Configure this store's active directory slot ceiling (`256` for v1, `1,024` for v2,
+    /// `4,096..=32,768` for v3) for a target block device of `capacity_sectors`.
     pub fn configure_for_sectors(&mut self, capacity_sectors: u64) {
         if capacity_sectors >= PAGED_STORE_MIN_DISK_SECTORS {
             self.dir_slots = PagedLayoutSpec::for_sectors(capacity_sectors).dir_slots;
@@ -1141,22 +1518,33 @@ impl PagedBlockStore {
 
     /// Ensure this store's active directory ceiling accommodates `max_logical` logical pages.
     pub fn configure_max_logical(&mut self, max_logical: usize) {
-        if max_logical > PAGED_MAX_LOGICAL_PAGES && self.dir_slots < PAGED_V2_MAX_LOGICAL_PAGES {
-            self.dir_slots = PAGED_V2_MAX_LOGICAL_PAGES;
+        let clamped = max_logical.min(PAGED_V3_MAX_LOGICAL_PAGES);
+        let needed = if clamped <= PAGED_MAX_LOGICAL_PAGES {
+            PAGED_MAX_LOGICAL_PAGES
+        } else if clamped <= PAGED_V2_MAX_LOGICAL_PAGES {
+            PAGED_V2_MAX_LOGICAL_PAGES
+        } else {
+            clamped.next_power_of_two().min(PAGED_V3_MAX_LOGICAL_PAGES)
+        };
+        if self.dir_slots < needed {
+            self.dir_slots = needed;
         }
     }
 
     fn active_logical_slot_cap(&self) -> usize {
+        if let Some(l) = self.active_layout {
+            return l.dir_slots;
+        }
         if self.dir_slots > PAGED_MAX_LOGICAL_PAGES {
-            PAGED_V2_MAX_LOGICAL_PAGES
+            self.dir_slots.min(PAGED_V3_MAX_LOGICAL_PAGES)
         } else {
             PAGED_MAX_LOGICAL_PAGES
         }
     }
 
-    /// Stage or update a logical 4 KiB page (`0..PAGED_MAX_LOGICAL_PAGES` in v1, `0..PAGED_V2_MAX_LOGICAL_PAGES` in v2) in memory.
+    /// Stage or update a logical 4 KiB page (`0..active_cap`) in memory.
     ///
-    /// If the page is already allocated with byte-identical `(domain, flags, owner_id, payload)`,
+    /// If the page is already resident with byte-identical `(domain, flags, owner_id, payload)`,
     /// it is **not** marked dirty, avoiding redundant disk writes.
     pub fn put_page(
         &mut self,
@@ -1175,22 +1563,28 @@ impl PagedBlockStore {
             return Err(PagedStoreError::PayloadTooLarge);
         }
         self.ensure_tables_for(active_cap);
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let clock = self.access_clock;
         let slot = &mut self.pages[idx];
         if slot.allocated
+            && slot.resident
             && slot.domain == domain
             && slot.flags == flags
             && slot.owner_id == owner_id
             && slot.payload_len as usize == payload.len()
             && slot.payload.as_slice() == payload
         {
+            slot.last_access = clock;
             return Ok(());
         }
         slot.allocated = true;
         slot.dirty = true;
+        slot.resident = true;
         slot.domain = domain;
         slot.flags = flags;
         slot.owner_id = owner_id;
         slot.payload_len = payload.len() as u16;
+        slot.last_access = clock;
         slot.payload.clear();
         slot.payload.extend_from_slice(payload);
         Ok(())
@@ -1210,8 +1604,10 @@ impl PagedBlockStore {
         }
         zeroize_secret_bytes(&mut slot.payload);
         slot.payload.clear();
+        slot.payload.shrink_to_fit();
         slot.payload_len = 0;
         slot.allocated = false;
+        slot.resident = false;
         slot.domain = PageDomain::Free;
         slot.flags = 0;
         slot.owner_id = 0;
@@ -1219,10 +1615,13 @@ impl PagedBlockStore {
         Ok(())
     }
 
-    /// Borrow a cached logical page's `(domain, flags, owner_id, payload)` slice.
+    /// Borrow a cached logical page's `(domain, flags, owner_id, payload)` slice when resident in RAM.
+    ///
+    /// For clean pages evicted under the bounded `8 MiB` RAM cache on large v3 volumes,
+    /// use [`Self::read_page_with_dev`] to reload and authenticate from disk on demand.
     pub fn get_page(&self, logical_id: u16) -> Option<(PageDomain, u8, u32, &[u8])> {
         let slot = self.pages.get(logical_id as usize)?;
-        if !slot.allocated {
+        if !slot.allocated || !slot.resident {
             return None;
         }
         Some((
@@ -1231,6 +1630,97 @@ impl PagedBlockStore {
             slot.owner_id,
             &slot.payload[..slot.payload_len as usize],
         ))
+    }
+
+    /// Read a logical page into `out`, serving from the bounded RAM cache on hit or transparently
+    /// reading, decrypting, authenticating, and caching an evicted clean page from `dev` on miss.
+    pub fn read_page_with_dev<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        seal_key: &[u8; DURABLE_DIGEST_LEN],
+        logical_id: u16,
+        out: &mut [u8],
+    ) -> Result<Option<(PageDomain, u8, u32, usize)>, PagedStoreError> {
+        let idx = logical_id as usize;
+        let Some(slot) = self.pages.get(idx) else {
+            return Ok(None);
+        };
+        if !slot.allocated {
+            return Ok(None);
+        }
+        if slot.resident {
+            let plen = slot.payload_len as usize;
+            if out.len() < plen {
+                return Err(PagedStoreError::PayloadTooLarge);
+            }
+            out[..plen].copy_from_slice(&slot.payload[..plen]);
+            let dom = slot.domain;
+            let flags = slot.flags;
+            let owner = slot.owner_id;
+            self.access_clock = self.access_clock.wrapping_add(1);
+            self.pages[idx].last_access = self.access_clock;
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            return Ok(Some((dom, flags, owner, plen)));
+        }
+
+        // Evicted clean page: reload from the committed physical slot and authenticate via AEAD.
+        if !is_seal_key_set(seal_key) {
+            return Err(PagedStoreError::KeyUnset);
+        }
+        let Some(layout) = self.active_layout else {
+            return Err(PagedStoreError::CorruptOrTampered);
+        };
+        let entry = *self
+            .dir
+            .get(idx)
+            .ok_or(PagedStoreError::InvalidPageId)?;
+        if !entry.is_mapped() {
+            return Err(PagedStoreError::CorruptOrTampered);
+        }
+        let keys = PagedKeys::derive(seal_key);
+        let phys_lba =
+            layout.page_pool_base_lba + (entry.phys_slot as u64) * (SECTORS_PER_PAGE as u64);
+        let mut page_buf = Box::new([[0u8; SECTOR_BYTES]; SECTORS_PER_PAGE]);
+        dev.read_sectors(phys_lba, &mut page_buf[..])
+            .map_err(PagedStoreError::Io)?;
+        let Some(plen) = decrypt_page_sectors(&keys.aead, logical_id, &entry, &mut page_buf) else {
+            return Err(PagedStoreError::CorruptOrTampered);
+        };
+        if out.len() < plen {
+            return Err(PagedStoreError::PayloadTooLarge);
+        }
+        let flat = page_buf.as_flattened();
+        let data_slice = &flat[PAGED_PAGE_HEADER_BYTES..PAGED_PAGE_HEADER_BYTES + plen];
+        out[..plen].copy_from_slice(data_slice);
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let clock = self.access_clock;
+        let slot_mut = &mut self.pages[idx];
+        slot_mut.payload.clear();
+        slot_mut.payload.extend_from_slice(data_slice);
+        slot_mut.payload_len = plen as u16;
+        slot_mut.resident = true;
+        slot_mut.last_access = clock;
+        self.cache_misses = self.cache_misses.saturating_add(1);
+        self.evict_clean_pages_if_over_budget();
+        Ok(Some((entry.domain, entry.flags, entry.owner_id, plen)))
+    }
+
+    /// Read `(domain, owner_id)` into `out`, reloading from `dev` on bounded-cache miss.
+    pub fn read_owned_page_with_dev<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        seal_key: &[u8; DURABLE_DIGEST_LEN],
+        domain: PageDomain,
+        owner_id: u32,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, PagedStoreError> {
+        let Some(lid) = self.find_page(domain, owner_id) else {
+            return Ok(None);
+        };
+        match self.read_page_with_dev(dev, seal_key, lid, out)? {
+            Some((_, _, _, n)) => Ok(Some(n)),
+            None => Ok(None),
+        }
     }
 
     /// Find the logical page ID matching `(domain, owner_id)`, if any.
@@ -1268,9 +1758,7 @@ impl PagedBlockStore {
         payload: &[u8],
         max_logical: usize,
     ) -> Result<u16, PagedStoreError> {
-        if max_logical > PAGED_MAX_LOGICAL_PAGES && self.dir_slots < PAGED_V2_MAX_LOGICAL_PAGES {
-            self.dir_slots = PAGED_V2_MAX_LOGICAL_PAGES;
-        }
+        self.configure_max_logical(max_logical);
         let lid = match self.find_page(domain, owner_id) {
             Some(id) => id,
             None => self
@@ -1317,7 +1805,7 @@ impl PagedBlockStore {
 
     /// Allocate the lowest free logical page ID within `0..max_logical`.
     pub fn alloc_logical_id(&self, max_logical: usize) -> Option<u16> {
-        let cap = max_logical.min(PAGED_V2_MAX_LOGICAL_PAGES);
+        let cap = max_logical.min(PAGED_V3_MAX_LOGICAL_PAGES);
         let mut i = 0usize;
         while i < cap {
             let used = self.pages.get(i).map(|p| p.allocated).unwrap_or(false);
@@ -1372,11 +1860,21 @@ impl PagedBlockStore {
             return Err(PagedStoreError::KeyUnset);
         }
         let cap_secs = dev.capacity_sectors();
-        let (avail_phys, max_logical) = Self::geometry_for_sectors(cap_secs);
+        // If mounted from an existing superblock, preserve its layout (even on a resized disk)
+        // until an explicit `migrate_and_grow` transitions formats; only consult capacity for fresh disks.
+        let layout = match self.active_layout {
+            Some(l) => l,
+            None => {
+                if cap_secs < PAGED_STORE_MIN_DISK_SECTORS {
+                    return Err(PagedStoreError::DiskTooSmall);
+                }
+                PagedLayoutSpec::for_sectors(cap_secs)
+            }
+        };
+        let (avail_phys, max_logical) = layout.geometry_on(cap_secs);
         if max_logical == 0 {
             return Err(PagedStoreError::DiskTooSmall);
         }
-        let layout = PagedLayoutSpec::for_sectors(cap_secs);
         self.ensure_tables_for(layout.dir_slots);
 
         let mut dirty_allocated = Vec::new();
@@ -1428,7 +1926,8 @@ impl PagedBlockStore {
         // Build physical-slot exclusion bitmap: reserve every physical slot held by `self.dir`
         // (previous committed epoch `S0`) AND every physical slot retained by clean pages in `S1`,
         // so staging `S1` NEVER overwrites any physical page of `S0`!
-        let mut reserved_phys = [0u64; 32]; // 2,048 bits
+        let bitmap_words = layout.max_phys_cap.div_ceil(64);
+        let mut reserved_phys = alloc::vec![0u64; bitmap_words];
         let mut new_dir = alloc::vec![PageDirEntry::empty(); layout.dir_slots];
         let mut l = 0usize;
         while l < layout.dir_slots {
@@ -1649,9 +2148,7 @@ impl PagedBlockStore {
                 return Err(PagedStoreError::VerifyFailed);
             }
         }
-        for s in &mut dir_secs {
-            *s = [0u8; SECTOR_BYTES];
-        }
+        dir_secs.fill([0u8; SECTOR_BYTES]);
         dev.read_sectors(dir_lba, &mut dir_secs[..]).map_err(io)?;
         if sha256_of(dir_secs.as_flattened()) != dir_sha256 {
             return Err(PagedStoreError::VerifyFailed);
@@ -1682,9 +2179,10 @@ impl PagedBlockStore {
             return Err(PagedStoreError::VerifyFailed);
         }
 
-        // Commit succeeded: advance in-memory directory & clear dirty flags.
+        // Commit succeeded: advance in-memory directory, clear dirty flags, enforce clean RAM cache cap.
         self.dir[..layout.dir_slots].copy_from_slice(&new_dir[..]);
         self.dir_slots = layout.dir_slots;
+        self.active_layout = Some(layout);
         for slot in &mut self.pages {
             slot.dirty = false;
         }
@@ -1694,12 +2192,378 @@ impl PagedBlockStore {
         self.boots = boots;
         self.merkle_root = merkle_root;
         self.last_dirty_pages_written = dirty_allocated.len();
+        if use_cwal_redo {
+            self.cwal_commits = self.cwal_commits.saturating_add(1);
+        } else {
+            self.bulk_commits = self.bulk_commits.saturating_add(1);
+        }
+        self.evict_clean_pages_if_over_budget();
+        Ok(self.anchor())
+    }
+
+    /// Crash-atomic online migration and volume growth (`v1 -> v2`, `v1/v2 -> v3`, `v3 -> v3(larger)`).
+    ///
+    /// Writes ALL migrated data pages, directory sectors, `CWAL` header, and target superblock
+    /// exclusively to sectors strictly disjoint from the active source superblock, its directory,
+    /// and every live source page. A power cut at any sector write or flush before the target
+    /// superblock (and any caller `AB_FORMAT_V3` anchor) lands leaves the source epoch 100% intact.
+    ///
+    /// Note for coupled `AB_FORMAT_V3` callers migrating `v1 -> v2`: if `self.active_layout_version() == 1`
+    /// and `self.active_slot() == 1`, commit one normal `v1` checkpoint first so the active `v1` anchor
+    /// resides in `SB_A (2048)` before `v1 -> v2` populates `SB_B (2049)`.
+    pub fn migrate_and_grow<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        seal_key: &[u8; DURABLE_DIGEST_LEN],
+        boots: u64,
+    ) -> Result<PagedAnchor, PagedStoreError> {
+        if !is_seal_key_set(seal_key) {
+            return Err(PagedStoreError::KeyUnset);
+        }
+        let cap_secs = dev.capacity_sectors();
+        if cap_secs < PAGED_STORE_MIN_DISK_SECTORS {
+            return Err(PagedStoreError::DiskTooSmall);
+        }
+        if !self.initialized || self.tx_lsn == 0 {
+            return self.commit_dirty(dev, seal_key, boots);
+        }
+        // Flush any pending dirty writes on the existing layout first so the source epoch is clean.
+        if self.dirty_page_count() > 0 {
+            self.commit_dirty(dev, seal_key, boots)?;
+        }
+        let current = self
+            .active_layout
+            .ok_or(PagedStoreError::CorruptOrTampered)?;
+        let fresh_target = PagedLayoutSpec::for_sectors(cap_secs);
+        let (_, cur_max_logical) = current.geometry_on(cap_secs);
+        let (_, fresh_max_logical) = fresh_target.geometry_on(cap_secs);
+        if fresh_target.ver <= current.ver && fresh_max_logical <= cur_max_logical {
+            return Ok(self.anchor());
+        }
+
+        // For `v1 -> v2`, `v2` uses fixed `DIR_A = 2050..2082` (overlaps `v1 DIR_B = 2058..2066`),
+        // whereas `v2 DIR_B = 2082..2114` is strictly disjoint from `v1 DIR_A = 2050..2058`.
+        // Ensure `v1` active epoch is in Slot 0 (`SB_A`) before writing `v2` into Slot 1 (`SB_B`).
+        if current.ver == PAGED_SB_VERSION_V1
+            && fresh_target.ver == PAGED_SB_VERSION_V2
+            && self.active_slot != 0
+        {
+            self.checkpoint_to_slot_zero(dev, seal_key, boots)?;
+        }
+
+        let keys = PagedKeys::derive(seal_key);
+        let mut live_ids: Vec<u16> = Vec::new();
+        let mut src_max_live_end: u64 = current
+            .dir_a_lba
+            .saturating_add(current.dir_sectors as u64)
+            .max(current.dir_b_lba.saturating_add(current.dir_sectors as u64));
+        let mut i = 0usize;
+        while i < current.dir_slots && i < self.dir.len() {
+            let e = self.dir[i];
+            if e.is_mapped() {
+                live_ids.push(i as u16);
+                let end = current
+                    .page_pool_base_lba
+                    .saturating_add((e.phys_slot as u64 + 1) * (SECTORS_PER_PAGE as u64));
+                if end > src_max_live_end {
+                    src_max_live_end = end;
+                }
+            }
+            i += 1;
+        }
+
+        let (target, min_target_phys_slot) = if fresh_target.ver == PAGED_SB_VERSION_V2 {
+            // `v1 -> v2`: `v2` metadata (`DIR_B = 2082..2114`, `CWAL_HDR = 2114`) is disjoint from
+            // `SB_A (2048)`, `v1 DIR_A (2050..2058)`, and `v1` pool (`2194..6290`).
+            // Place every migrated page at a `v2` phys slot whose LBA >= `src_max_live_end`.
+            let min_ps = if src_max_live_end <= fresh_target.page_pool_base_lba {
+                0usize
+            } else {
+                let delta = src_max_live_end - fresh_target.page_pool_base_lba;
+                delta.div_ceil(SECTORS_PER_PAGE as u64) as usize
+            };
+            (fresh_target, min_ps)
+        } else {
+            // `src -> v3`: place the entire `v3` metadata + pool strictly at/above `reloc_base >= src_max_live_end`,
+            // aligned to 8 sectors, so ZERO sectors of `current` (either slot!) can ever be overwritten.
+            let src_end_aligned = src_max_live_end
+                .max(current.cwal_base_lba.saturating_add(current.cwal_sectors as u64))
+                .div_ceil(8)
+                * 8;
+            let reloc_base = src_end_aligned.max(DIR_A_LBA);
+            let mut chosen_v3 = PagedLayoutSpec::v3_at(
+                reloc_base,
+                fresh_target.dir_slots,
+                fresh_target.max_phys_cap,
+                fresh_target.merkle_depth,
+            );
+            // If relocating past `src_end` squeezed the top tier slightly, step down tier slots cleanly if needed.
+            while chosen_v3.geometry_on(cap_secs).1 <= cur_max_logical
+                && chosen_v3.dir_slots > PAGED_V2_MAX_LOGICAL_PAGES
+            {
+                let next_slots = chosen_v3.dir_slots / 2;
+                let next_phys = (next_slots * 2).min(PAGED_V3_MAX_PHYS_PAGES);
+                let next_depth = next_slots.trailing_zeros() as u8;
+                chosen_v3 = PagedLayoutSpec::v3_at(reloc_base, next_slots, next_phys, next_depth);
+            }
+            if !chosen_v3.validate_regions() || chosen_v3.geometry_on(cap_secs).1 <= cur_max_logical {
+                return Err(PagedStoreError::DiskTooSmall);
+            }
+            (chosen_v3, 0usize)
+        };
+
+        let (avail_phys, max_logical) = target.geometry_on(cap_secs);
+        if avail_phys < min_target_phys_slot.saturating_add(live_ids.len())
+            || live_ids.iter().any(|&lid| (lid as usize) >= max_logical)
+        {
+            return Err(PagedStoreError::OutOfPages);
+        }
+
+        let target_slot: u8 = self.active_slot ^ 1;
+        let prev_lsn = self.tx_lsn;
+        let next_lsn = prev_lsn
+            .max(self.lsn_floor)
+            .checked_add(1)
+            .ok_or(PagedStoreError::OutOfPages)?;
+        self.lsn_floor = next_lsn;
+
+        let mut new_dir = alloc::vec![PageDirEntry::empty(); target.dir_slots];
+        for (idx, &lid) in live_ids.iter().enumerate() {
+            let old_e = self.dir[lid as usize];
+            let ps = (min_target_phys_slot + idx) as u16;
+            new_dir[lid as usize] = PageDirEntry {
+                phys_slot: ps,
+                domain: old_e.domain,
+                flags: old_e.flags,
+                owner_id: old_e.owner_id,
+                page_lsn: next_lsn,
+            };
+        }
+
+        let mut dir_secs = alloc::vec![[0u8; SECTOR_BYTES]; target.dir_sectors];
+        let dir_sha256 = encode_dir_sectors(&new_dir, &mut dir_secs);
+        let merkle_root = compute_dir_merkle_root(&new_dir);
+
+        let dir_lba = if target_slot == 0 {
+            target.dir_a_lba
+        } else {
+            target.dir_b_lba
+        };
+        let sb_lba = if target_slot == 0 {
+            SUPERBLOCK_A_LBA
+        } else {
+            SUPERBLOCK_B_LBA
+        };
+        let io = PagedStoreError::Io;
+
+        // Write 1-sector bulk CWAL header (`cwal_redo_count = 0`) so recovery observes `next_lsn`
+        // without touching any redo-frame sectors (essential for `v1 -> v2` where `2115..2242` overlaps `v1` pool!).
+        let mut cwal_hdr = [0u8; SECTOR_BYTES];
+        cwal_hdr[0..8].copy_from_slice(&PAGED_CWAL_MAGIC);
+        cwal_hdr[8..16].copy_from_slice(&next_lsn.to_le_bytes());
+        cwal_hdr[16..18].copy_from_slice(&0u16.to_le_bytes());
+        cwal_hdr[18..20].copy_from_slice(&(live_ids.len() as u16).to_le_bytes());
+        let cwal_sha256 = sha256_of(&cwal_hdr[0..20]);
+        cwal_hdr[20..52].copy_from_slice(&cwal_sha256);
+        let mut cwal_tag = [0u8; DURABLE_DIGEST_LEN];
+        seal_bytes_keyed(&keys.mac, &cwal_hdr[0..52], &mut cwal_tag);
+        cwal_hdr[52..84].copy_from_slice(&cwal_tag);
+        dev.write_sector(target.cwal_base_lba, &cwal_hdr)
+            .map_err(io)?;
+        dev.flush().map_err(io)?;
+
+        // Copy & re-seal every live page into its disjoint target physical slot.
+        let mut page_buf = Box::new([[0u8; SECTOR_BYTES]; SECTORS_PER_PAGE]);
+        let mut src_buf = Box::new([[0u8; SECTOR_BYTES]; SECTORS_PER_PAGE]);
+        let mut page_digests: Vec<[u8; DURABLE_DIGEST_LEN]> = Vec::with_capacity(live_ids.len());
+        let mut scratch_payload = alloc::vec![0u8; PAGED_PAGE_PAYLOAD_BYTES];
+        for &lid in &live_ids {
+            let entry = new_dir[lid as usize];
+            let p_meta = &self.pages[lid as usize];
+            let payload_slice: &[u8] = if p_meta.resident {
+                &p_meta.payload[..p_meta.payload_len as usize]
+            } else {
+                // Reload evicted clean page from source layout on `dev`.
+                let old_e = self.dir[lid as usize];
+                let old_lba = current.page_pool_base_lba
+                    + (old_e.phys_slot as u64) * (SECTORS_PER_PAGE as u64);
+                dev.read_sectors(old_lba, &mut src_buf[..]).map_err(io)?;
+                let Some(plen) = decrypt_page_sectors(&keys.aead, lid, &old_e, &mut src_buf) else {
+                    return Err(PagedStoreError::CorruptOrTampered);
+                };
+                let flat = src_buf.as_flattened();
+                scratch_payload[..plen]
+                    .copy_from_slice(&flat[PAGED_PAGE_HEADER_BYTES..PAGED_PAGE_HEADER_BYTES + plen]);
+                &scratch_payload[..plen]
+            };
+            encrypt_page_sectors(
+                &keys,
+                lid,
+                entry.phys_slot,
+                entry.domain,
+                entry.flags,
+                entry.owner_id,
+                next_lsn,
+                payload_slice,
+                &mut page_buf,
+            )?;
+            page_digests.push(sha256_of(page_buf.as_flattened()));
+            let dst_lba =
+                target.page_pool_base_lba + (entry.phys_slot as u64) * (SECTORS_PER_PAGE as u64);
+            dev.write_sectors(dst_lba, &page_buf[..]).map_err(io)?;
+        }
+        zeroize_secret_bytes(&mut scratch_payload);
+
+        dev.write_sectors(dir_lba, &dir_secs[..]).map_err(io)?;
+        dev.flush().map_err(io)?;
+
+        // Read-back verify every migrated page and target directory before publishing `SB_target`.
+        for (idx, &lid) in live_ids.iter().enumerate() {
+            let entry = new_dir[lid as usize];
+            let dst_lba =
+                target.page_pool_base_lba + (entry.phys_slot as u64) * (SECTORS_PER_PAGE as u64);
+            dev.read_sectors(dst_lba, &mut page_buf[..]).map_err(io)?;
+            if sha256_of(page_buf.as_flattened()) != page_digests[idx] {
+                return Err(PagedStoreError::VerifyFailed);
+            }
+        }
+        dir_secs.fill([0u8; SECTOR_BYTES]);
+        dev.read_sectors(dir_lba, &mut dir_secs[..]).map_err(io)?;
+        if sha256_of(dir_secs.as_flattened()) != dir_sha256 {
+            return Err(PagedStoreError::VerifyFailed);
+        }
+
+        let sb_quiescent = PagedSuperblock {
+            state: PAGED_STATE_QUIESCENT,
+            slot_idx: target_slot,
+            boots,
+            tx_lsn: next_lsn,
+            prev_tx_lsn: prev_lsn,
+            allocated_pages: live_ids.len() as u16,
+            cwal_redo_count: 0,
+            sql_rows: self.sql_rows,
+            vfs_files: self.vfs_files,
+            vfs_bytes: self.vfs_bytes,
+            dir_sha256,
+            cwal_sha256,
+            merkle_root,
+        };
+        let mut sb_sec = [0u8; SECTOR_BYTES];
+        pack_superblock(&keys.mac, &target, &sb_quiescent, &mut sb_sec);
+        dev.write_sector(sb_lba, &sb_sec).map_err(io)?;
+        dev.flush().map_err(io)?;
+        let mut sb_back = [0u8; SECTOR_BYTES];
+        dev.read_sector(sb_lba, &mut sb_back).map_err(io)?;
+        if sb_back != sb_sec {
+            return Err(PagedStoreError::VerifyFailed);
+        }
+
+        // Migration succeeded atomically: switch in-memory store to `target`.
+        self.ensure_tables_for(target.dir_slots);
+        self.dir = new_dir;
+        self.dir_slots = target.dir_slots;
+        self.active_layout = Some(target);
+        self.active_slot = target_slot;
+        self.tx_lsn = next_lsn;
+        self.boots = boots;
+        self.merkle_root = merkle_root;
+        self.last_dirty_pages_written = live_ids.len();
+        self.migrations = self.migrations.saturating_add(1);
+        self.evict_clean_pages_if_over_budget();
+        Ok(self.anchor())
+    }
+
+    /// Checkpoint the exact current directory/pages onto Slot 0 (`SB_A` + `DIR_A`) on the current layout
+    /// so `SB_B` is freed for a `v1 -> v2` migration without touching any live physical pages.
+    pub fn checkpoint_to_slot_zero<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        seal_key: &[u8; DURABLE_DIGEST_LEN],
+        boots: u64,
+    ) -> Result<PagedAnchor, PagedStoreError> {
+        if !self.initialized || self.active_slot == 0 {
+            return Ok(self.anchor());
+        }
+        let layout = self
+            .active_layout
+            .ok_or(PagedStoreError::CorruptOrTampered)?;
+        let keys = PagedKeys::derive(seal_key);
+        let prev_lsn = self.tx_lsn;
+        let next_lsn = prev_lsn
+            .max(self.lsn_floor)
+            .checked_add(1)
+            .ok_or(PagedStoreError::OutOfPages)?;
+        self.lsn_floor = next_lsn;
+
+        let mut dir_secs = alloc::vec![[0u8; SECTOR_BYTES]; layout.dir_sectors];
+        let dir_sha256 = encode_dir_sectors(&self.dir[..layout.dir_slots], &mut dir_secs);
+        let merkle_root = compute_dir_merkle_root(&self.dir[..layout.dir_slots]);
+        let allocated_total = self.dir[..layout.dir_slots]
+            .iter()
+            .filter(|e| e.is_mapped())
+            .count() as u16;
+        let io = PagedStoreError::Io;
+
+        let mut cwal_hdr = [0u8; SECTOR_BYTES];
+        cwal_hdr[0..8].copy_from_slice(&PAGED_CWAL_MAGIC);
+        cwal_hdr[8..16].copy_from_slice(&next_lsn.to_le_bytes());
+        cwal_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let cwal_sha256 = sha256_of(&cwal_hdr[0..20]);
+        cwal_hdr[20..52].copy_from_slice(&cwal_sha256);
+        let mut cwal_tag = [0u8; DURABLE_DIGEST_LEN];
+        seal_bytes_keyed(&keys.mac, &cwal_hdr[0..52], &mut cwal_tag);
+        cwal_hdr[52..84].copy_from_slice(&cwal_tag);
+
+        dev.write_sector(layout.cwal_base_lba, &cwal_hdr)
+            .map_err(io)?;
+        dev.write_sectors(layout.dir_a_lba, &dir_secs[..])
+            .map_err(io)?;
+        dev.flush().map_err(io)?;
+
+        dir_secs.fill([0u8; SECTOR_BYTES]);
+        dev.read_sectors(layout.dir_a_lba, &mut dir_secs[..])
+            .map_err(io)?;
+        if sha256_of(dir_secs.as_flattened()) != dir_sha256 {
+            return Err(PagedStoreError::VerifyFailed);
+        }
+
+        let sb_q = PagedSuperblock {
+            state: PAGED_STATE_QUIESCENT,
+            slot_idx: 0,
+            boots,
+            tx_lsn: next_lsn,
+            prev_tx_lsn: prev_lsn,
+            allocated_pages: allocated_total,
+            cwal_redo_count: 0,
+            sql_rows: self.sql_rows,
+            vfs_files: self.vfs_files,
+            vfs_bytes: self.vfs_bytes,
+            dir_sha256,
+            cwal_sha256,
+            merkle_root,
+        };
+        let mut sb_sec = [0u8; SECTOR_BYTES];
+        pack_superblock(&keys.mac, &layout, &sb_q, &mut sb_sec);
+        dev.write_sector(SUPERBLOCK_A_LBA, &sb_sec).map_err(io)?;
+        dev.flush().map_err(io)?;
+        let mut sb_back = [0u8; SECTOR_BYTES];
+        dev.read_sector(SUPERBLOCK_A_LBA, &mut sb_back)
+            .map_err(io)?;
+        if sb_back != sb_sec {
+            return Err(PagedStoreError::VerifyFailed);
+        }
+        self.active_slot = 0;
+        self.tx_lsn = next_lsn;
+        self.boots = boots;
+        self.merkle_root = merkle_root;
+        self.last_dirty_pages_written = 0;
         Ok(self.anchor())
     }
 
     /// Raise [`Self::lsn_floor`] to the highest LSN the device shows was used:
-    /// in either authenticated superblock, or in an authenticated redo-journal
-    /// header. Sectors that cannot be read or authenticated contribute nothing.
+    /// in either authenticated superblock (any format version v1/v2/v3), or in an
+    /// authenticated redo-journal header. Sectors that cannot be read or authenticated
+    /// contribute nothing.
     fn observe_lsn_floor<D: SectorIo>(
         &mut self,
         dev: &mut D,
@@ -1707,27 +2571,35 @@ impl PagedBlockStore {
         keys: &PagedKeys,
     ) {
         let mut seen = 0u64;
+        let mut cwal_lbas: [Option<u64>; 3] = [Some(layout.cwal_base_lba), None, None];
         let mut sec = [0u8; SECTOR_BYTES];
-        if dev.read_sector(SUPERBLOCK_A_LBA, &mut sec).is_ok() {
-            if let Some(sb) = verify_superblock(&keys.mac, layout, 0, &sec) {
-                seen = seen.max(sb.tx_lsn);
-            }
-        }
-        if dev.read_sector(SUPERBLOCK_B_LBA, &mut sec).is_ok() {
-            if let Some(sb) = verify_superblock(&keys.mac, layout, 1, &sec) {
-                seen = seen.max(sb.tx_lsn);
-            }
-        }
-        if dev.read_sector(layout.cwal_base_lba, &mut sec).is_ok()
-            && sec[0..8] == PAGED_CWAL_MAGIC
+        if dev.read_sector(SUPERBLOCK_A_LBA, &mut sec).is_ok()
+            && let Some((sb, l)) = verify_superblock_any(&keys.mac, 0, &sec)
         {
-            let mut tag = [0u8; DURABLE_DIGEST_LEN];
-            tag.copy_from_slice(&sec[52..84]);
-            if seal_matches_keyed(&keys.mac, &sec[0..52], &tag) {
-                seen = seen.max(u64::from_le_bytes([
-                    sec[8], sec[9], sec[10], sec[11], sec[12], sec[13], sec[14], sec[15],
-                ]));
+            seen = seen.max(sb.tx_lsn);
+            cwal_lbas[1] = Some(l.cwal_base_lba);
+        }
+        if dev.read_sector(SUPERBLOCK_B_LBA, &mut sec).is_ok()
+            && let Some((sb, l)) = verify_superblock_any(&keys.mac, 1, &sec)
+        {
+            seen = seen.max(sb.tx_lsn);
+            cwal_lbas[2] = Some(l.cwal_base_lba);
+        }
+        let mut idx = 0usize;
+        while idx < cwal_lbas.len() {
+            if let Some(cwal_lba) = cwal_lbas[idx]
+                && dev.read_sector(cwal_lba, &mut sec).is_ok()
+                && sec[0..8] == PAGED_CWAL_MAGIC
+            {
+                let mut tag = [0u8; DURABLE_DIGEST_LEN];
+                tag.copy_from_slice(&sec[52..84]);
+                if seal_matches_keyed(&keys.mac, &sec[0..52], &tag) {
+                    seen = seen.max(u64::from_le_bytes([
+                        sec[8], sec[9], sec[10], sec[11], sec[12], sec[13], sec[14], sec[15],
+                    ]));
+                }
             }
+            idx += 1;
         }
         if seen > self.lsn_floor {
             self.lsn_floor = seen;
@@ -1772,12 +2644,12 @@ impl PagedBlockStore {
             return Err(PagedStoreError::KeyUnset);
         }
         let cap_secs = dev.capacity_sectors();
-        let (avail_phys, max_logical) = Self::geometry_for_sectors(cap_secs);
-        if max_logical == 0 {
+        if cap_secs < PAGED_STORE_MIN_DISK_SECTORS {
             return Err(PagedStoreError::DiskTooSmall);
         }
-        let layout = PagedLayoutSpec::for_sectors(cap_secs);
 
+        // Read superblocks FIRST before deriving layout from disk capacity (Claude Medium 3):
+        // capacity is consulted ONLY for formatting a completely blank disk.
         let mut sec_a = [0u8; SECTOR_BYTES];
         let mut sec_b = [0u8; SECTOR_BYTES];
         let a_ok = dev.read_sector(SUPERBLOCK_A_LBA, &mut sec_a).is_ok();
@@ -1791,31 +2663,40 @@ impl PagedBlockStore {
             if expected_anchor.is_some() {
                 return Err(PagedStoreError::RollbackOrAnchorMismatch);
             }
+            let fresh_layout = PagedLayoutSpec::for_sectors(cap_secs);
+            if fresh_layout.geometry_on(cap_secs).1 == 0 {
+                return Err(PagedStoreError::DiskTooSmall);
+            }
             self.reset();
-            self.dir_slots = layout.dir_slots;
+            self.dir_slots = fresh_layout.dir_slots;
             return Ok(None);
         }
 
         let keys = PagedKeys::derive(seal_key);
-        // Every LSN the region shows was used counts, including an epoch this
-        // recovery is about to pass over because the anchor names another one.
-        self.observe_lsn_floor(dev, &layout, &keys);
-
         let sb_a = if a_ok {
-            verify_superblock(&keys.mac, &layout, 0, &sec_a)
+            verify_superblock_any(&keys.mac, 0, &sec_a)
         } else {
             None
         };
         let sb_b = if b_ok {
-            verify_superblock(&keys.mac, &layout, 1, &sec_b)
+            verify_superblock_any(&keys.mac, 1, &sec_b)
         } else {
             None
         };
 
-        // Order candidate superblocks: highest `tx_lsn` first, filtered by `expected_anchor` when provided.
-        let mut candidates: [Option<PagedSuperblock>; 2] = match (sb_a, sb_b) {
+        let floor_layout = sb_b
+            .map(|(_, l)| l)
+            .or_else(|| sb_a.map(|(_, l)| l))
+            .unwrap_or_else(|| PagedLayoutSpec::for_sectors(cap_secs));
+        // Every LSN the region shows was used counts, including an epoch this
+        // recovery is about to pass over because the anchor names another one.
+        self.observe_lsn_floor(dev, &floor_layout, &keys);
+
+        // Order candidate superblocks: highest `tx_lsn` first, each paired with its OWN
+        // self-described `PagedLayoutSpec` (so mid-migration mixed v1/v2 or v2/v3 superblocks recover cleanly!).
+        let mut candidates: [Option<(PagedSuperblock, PagedLayoutSpec)>; 2] = match (sb_a, sb_b) {
             (Some(a), Some(b)) => {
-                if b.tx_lsn >= a.tx_lsn {
+                if b.0.tx_lsn >= a.0.tx_lsn {
                     [Some(b), Some(a)]
                 } else {
                     [Some(a), Some(b)]
@@ -1829,7 +2710,7 @@ impl PagedBlockStore {
         if let Some(exp) = expected_anchor {
             let mut c = 0usize;
             while c < 2 {
-                if let Some(sb) = candidates[c] {
+                if let Some((sb, _)) = candidates[c] {
                     if sb.tx_lsn != exp.tx_lsn
                         || !constant_time_eq(&sb.merkle_root, &exp.merkle_root)
                     {
@@ -1848,11 +2729,17 @@ impl PagedBlockStore {
 
         let mut c_idx = 0usize;
         while c_idx < 2 {
-            let Some(sb) = candidates[c_idx] else {
+            let Some((sb, sb_layout)) = candidates[c_idx] else {
                 c_idx += 1;
                 continue;
             };
-            match self.try_load_superblock(dev, &layout, &keys, avail_phys, max_logical, &sb) {
+            let (avail_phys, max_logical) = sb_layout.geometry_on(cap_secs);
+            if avail_phys == 0 || max_logical == 0 {
+                last_err = PagedStoreError::DiskTooSmall;
+                c_idx += 1;
+                continue;
+            }
+            match self.try_load_superblock(dev, &sb_layout, &keys, avail_phys, max_logical, &sb) {
                 Ok(anchor) => {
                     if expected_anchor.is_none() {
                         self.last_recovery_fell_back_epoch =
@@ -1985,6 +2872,8 @@ impl PagedBlockStore {
         let mut page_buf = Box::new([[0u8; SECTOR_BYTES]; SECTORS_PER_PAGE]);
         // Home pages rewritten from the redo journal: where, and what they must read back as.
         let mut healed: Vec<(u64, [u8; DURABLE_DIGEST_LEN])> = Vec::new();
+        let mut resident_loaded = 0usize;
+        let mut load_evictions = 0u64;
 
         let mut lid = 0usize;
         while lid < layout.dir_slots {
@@ -2031,18 +2920,28 @@ impl PagedBlockStore {
                     }
                 };
 
-                let flat = page_buf.as_flattened();
-                let mut payload = Vec::with_capacity(payload_len);
-                payload.extend_from_slice(
-                    &flat[PAGED_PAGE_HEADER_BYTES..PAGED_PAGE_HEADER_BYTES + payload_len],
-                );
+                let (resident, payload) = if resident_loaded < self.cache_max_pages {
+                    let flat = page_buf.as_flattened();
+                    let mut p = Vec::with_capacity(payload_len);
+                    p.extend_from_slice(
+                        &flat[PAGED_PAGE_HEADER_BYTES..PAGED_PAGE_HEADER_BYTES + payload_len],
+                    );
+                    resident_loaded += 1;
+                    (true, p)
+                } else {
+                    load_evictions = load_evictions.saturating_add(1);
+                    (false, Vec::new())
+                };
+                self.access_clock = self.access_clock.wrapping_add(1);
                 loaded_pages[lid] = CachedLogicalPage {
                     allocated: true,
                     dirty: false,
+                    resident,
                     domain: e.domain,
                     flags: e.flags,
                     owner_id: e.owner_id,
                     payload_len: payload_len as u16,
+                    last_access: self.access_clock,
                     payload,
                 };
             }
@@ -2090,6 +2989,7 @@ impl PagedBlockStore {
 
         self.dir = entries;
         self.dir_slots = layout.dir_slots;
+        self.active_layout = Some(*layout);
         self.pages = loaded_pages;
         self.initialized = true;
         self.active_slot = sb.slot_idx;
@@ -2100,6 +3000,8 @@ impl PagedBlockStore {
         self.vfs_bytes = sb.vfs_bytes;
         self.last_dirty_pages_written = 0;
         self.last_recovery_healed = healed.len();
+        self.pages_healed_total = self.pages_healed_total.saturating_add(healed.len() as u64);
+        self.cache_evictions = self.cache_evictions.saturating_add(load_evictions);
         self.last_recovery_rolled_forward = rolled_forward;
         self.merkle_root = sb.merkle_root;
         Ok(self.anchor())
@@ -2487,8 +3389,9 @@ mod fault_tests {
 
     /// The disk as a power cycle would leave it: flushed contents only.
     fn clone_disk(d: &MemDisk) -> MemDisk {
-        let mut c = MemDisk::new(SECTORS);
-        for l in 0..SECTORS as u64 {
+        let n = d.capacity_sectors() as usize;
+        let mut c = MemDisk::new(n);
+        for l in 0..n as u64 {
             let sec = d.peek(l);
             c.poke(l, |s| *s = sec);
         }
@@ -2618,7 +3521,8 @@ mod fault_tests {
                 &nonce,
                 &aad,
                 &mut flat[PAGED_PAGE_HEADER_BYTES..],
-            );
+            )
+            .expect("legacy page AEAD seal must succeed");
             flat[40..56].copy_from_slice(&tag);
         }
         let n = decrypt_page_sectors(&keys.aead, 2, &entry, &mut secs).expect("legacy page");
@@ -3125,5 +4029,275 @@ mod fault_tests {
         assert_eq!(sh2.db.total_rows(), 16_384);
         assert_eq!(sh2.db.state_hash(), expected_hash);
         assert_eq!(sh2.fs.stat(b"/data/vol_6.bin").unwrap().size, 32 * 1024);
+    }
+
+    #[test]
+    fn medium3_read_first_superblock_opens_v1_on_resized_disk_and_migrates_v1_v2_v3_atomically() {
+        let k = key();
+        // 1. Format & populate a `v1` store on a 4 MiB (8,192-sector) disk.
+        let mut disk_v1 = MemDisk::new(8_192);
+        let mut s = PagedBlockStore::new();
+        for lid in 0..16u16 {
+            s.put_page(lid, PageDomain::VfsData, 0, lid as u32, &body(1, lid))
+                .unwrap();
+        }
+        let a1 = s.commit_dirty(&mut disk_v1, &k, 1).unwrap();
+        assert_eq!(s.active_layout_version(), PAGED_SB_VERSION_V1);
+        assert_eq!(s.active_slot(), 0);
+        disk_v1.reboot();
+
+        let resize_disk = |src: &MemDisk, new_cap: usize| -> MemDisk {
+            let mut out = MemDisk::new(new_cap);
+            let copy_len = (src.capacity_sectors() as usize).min(new_cap);
+            for lba in 0..copy_len as u64 {
+                let sec = src.peek(lba);
+                out.poke(lba, |dst| *dst = sec);
+            }
+            out
+        };
+
+        // 2. Grow the underlying raw disk past 8 MiB (12 MiB = 24,576 sectors) WITHOUT reformatting.
+        let mut grown_12m = resize_disk(&disk_v1, PAGED_STORE_LARGE_DISK_SECTORS as usize);
+        assert_eq!(grown_12m.capacity_sectors(), PAGED_STORE_LARGE_DISK_SECTORS);
+
+        // Read-first boot opens the existing `v1` superblock cleanly and preserves ALL data!
+        let mut r_v1 = PagedBlockStore::new();
+        let got_a1 = r_v1.recover_at_anchor(&mut grown_12m, &k, &a1).unwrap();
+        assert_eq!(got_a1, a1);
+        assert_eq!(r_v1.active_layout_version(), PAGED_SB_VERSION_V1);
+        assert!(r_v1.can_grow_for_sectors(grown_12m.capacity_sectors()));
+        for lid in 0..16u16 {
+            assert_eq!(page(&r_v1, lid), body(1, lid));
+        }
+
+        // 3. Power-cut sweep across EVERY op of `v1 -> v2` migration:
+        //    anchor `a1` (in `SB_A`) MUST remain 100% intact on every aborted cut!
+        let mut dry = clone_disk(&grown_12m);
+        let mut s_dry = PagedBlockStore::new();
+        s_dry.recover_at_anchor(&mut dry, &k, &a1).unwrap();
+        dry.ops = 0;
+        let a2 = s_dry.migrate_and_grow(&mut dry, &k, 2).unwrap();
+        assert_eq!(s_dry.active_layout_version(), PAGED_SB_VERSION_V2);
+        let total_v1_v2_ops = dry.ops;
+        assert!(total_v1_v2_ops > 100);
+
+        for cut in 0..total_v1_v2_ops {
+            let mut d = clone_disk(&grown_12m);
+            let mut w = PagedBlockStore::new();
+            w.recover_at_anchor(&mut d, &k, &a1).unwrap();
+            d.ops = 0;
+            d.cache_loss = if cut % 2 == 0 {
+                CacheLoss::DropAll
+            } else {
+                CacheLoss::KeepAll
+            };
+            d.power_cut_at = Some(cut);
+            assert!(w.migrate_and_grow(&mut d, &k, 2).is_err());
+            d.reboot();
+
+            // Old `v1` anchor `a1` MUST ALWAYS still recover intact!
+            let mut old_rec = PagedBlockStore::new();
+            old_rec
+                .recover_at_anchor(&mut d, &k, &a1)
+                .unwrap_or_else(|e| panic!("v1->v2 cut={cut}: old v1 anchor damaged: {e:?}"));
+            assert_eq!(old_rec.active_layout_version(), PAGED_SB_VERSION_V1);
+            for lid in 0..16u16 {
+                assert_eq!(page(&old_rec, lid), body(1, lid));
+            }
+            // Standalone `recover_latest` recovers EITHER exact `a1` (v1) OR exact `a2` (v2).
+            let mut lat = PagedBlockStore::new();
+            let got_lat = lat.recover_latest(&mut d, &k).unwrap().unwrap();
+            assert!(got_lat == a1 || got_lat == a2);
+            for lid in 0..16u16 {
+                assert_eq!(page(&lat, lid), body(1, lid));
+            }
+        }
+
+        // Complete `v1 -> v2` migration cleanly and write a page above the old v1 ceiling (`lid = 600`).
+        let mut s_v2 = PagedBlockStore::new();
+        s_v2.recover_at_anchor(&mut grown_12m, &k, &a1).unwrap();
+        let a2_live = s_v2.migrate_and_grow(&mut grown_12m, &k, 2).unwrap();
+        assert_eq!(a2_live, a2);
+        assert_eq!(s_v2.active_layout_version(), PAGED_SB_VERSION_V2);
+        s_v2.put_page(600, PageDomain::SqlLeaf, 0, 600, &body(2, 600))
+            .unwrap();
+        let a2_b = s_v2.commit_dirty(&mut grown_12m, &k, 2).unwrap();
+        grown_12m.reboot();
+
+        // 4. Grow disk further to 36 MiB (73,728 sectors) -> power-cut sweep `v2 -> v3` migration!
+        let mut grown_36m = resize_disk(&grown_12m, 73_728);
+        let mut dry3 = clone_disk(&grown_36m);
+        let mut s_dry3 = PagedBlockStore::new();
+        s_dry3.recover_at_anchor(&mut dry3, &k, &a2_b).unwrap();
+        assert_eq!(s_dry3.active_layout_version(), PAGED_SB_VERSION_V2);
+        assert!(s_dry3.can_grow_for_sectors(dry3.capacity_sectors()));
+        dry3.ops = 0;
+        let a3 = s_dry3.migrate_and_grow(&mut dry3, &k, 3).unwrap();
+        assert_eq!(s_dry3.active_layout_version(), PAGED_SB_VERSION_V3);
+        let total_v2_v3_ops = dry3.ops;
+
+        // Sweep cuts across every step of `v2 -> v3` (step by 1 on first/last 40 ops and stride 5 in middle for speed).
+        for cut in (0..total_v2_v3_ops)
+            .filter(|&c| c < 40 || c + 40 >= total_v2_v3_ops || c % 5 == 0)
+        {
+            let mut d = clone_disk(&grown_36m);
+            let mut w = PagedBlockStore::new();
+            w.recover_at_anchor(&mut d, &k, &a2_b).unwrap();
+            d.ops = 0;
+            d.cache_loss = CacheLoss::DropAll;
+            d.power_cut_at = Some(cut);
+            assert!(w.migrate_and_grow(&mut d, &k, 3).is_err());
+            d.reboot();
+
+            let mut old_rec = PagedBlockStore::new();
+            old_rec
+                .recover_at_anchor(&mut d, &k, &a2_b)
+                .unwrap_or_else(|e| panic!("v2->v3 cut={cut}: old v2 anchor damaged: {e:?}"));
+            assert_eq!(old_rec.active_layout_version(), PAGED_SB_VERSION_V2);
+            assert_eq!(page(&old_rec, 600), body(2, 600));
+        }
+
+        // Complete `v2 -> v3` and verify writing beyond v2's 1,024 ceiling (`lid = 2,500`) + depth-12 Merkle proof!
+        let mut s_v3 = PagedBlockStore::new();
+        s_v3.recover_at_anchor(&mut grown_36m, &k, &a2_b).unwrap();
+        let a3_live = s_v3.migrate_and_grow(&mut grown_36m, &k, 3).unwrap();
+        assert_eq!(a3_live, a3);
+        assert_eq!(s_v3.active_layout_version(), PAGED_SB_VERSION_V3);
+        assert!(s_v3.active_max_logical(grown_36m.capacity_sectors()) > 3_000);
+        s_v3.put_page(2500, PageDomain::RbacAuth, 0, 42, b"rbac-v3-blob")
+            .unwrap();
+        let a3_b = s_v3.commit_dirty(&mut grown_36m, &k, 3).unwrap();
+        grown_36m.reboot();
+
+        let mut s_v3_re = PagedBlockStore::new();
+        s_v3_re.recover_at_anchor(&mut grown_36m, &k, &a3_b).unwrap();
+        assert_eq!(s_v3_re.active_layout_version(), PAGED_SB_VERSION_V3);
+        assert_eq!(page(&s_v3_re, 0), body(1, 0));
+        assert_eq!(page(&s_v3_re, 600), body(2, 600));
+        assert_eq!(
+            s_v3_re.get_page(2500),
+            Some((PageDomain::RbacAuth, 0, 42, &b"rbac-v3-blob"[..]))
+        );
+        let proof = s_v3_re.merkle_proof(2500).expect("v3 depth-12 merkle proof");
+        assert_eq!(proof.depth, 12);
+        assert!(verify_dir_merkle_proof(&proof, &a3_b.merkle_root));
+
+        // 5. Shrinking a `v3` disk below its pool must fail closed (`DiskTooSmall`).
+        let mut shrunk_v3 = resize_disk(&grown_36m, 8_192);
+        let mut shrunk_rec = PagedBlockStore::new();
+        assert_eq!(
+            shrunk_rec.recover_at_anchor(&mut shrunk_v3, &k, &a3_b),
+            Err(PagedStoreError::DiskTooSmall)
+        );
+    }
+
+    #[test]
+    fn gap3_v3_64mib_scale_depth14_merkle_and_bounded_lru_cache_eviction() {
+        // Sparse 136 MiB disk (`PAGED_V3_64MIB_DISK_SECTORS` = 278,528 sectors -> 16,384 logical = 64 MiB!)
+        struct SparseDisk {
+            cap: u64,
+            sectors: alloc::collections::BTreeMap<u64, [u8; SECTOR_BYTES]>,
+        }
+        impl SectorIo for SparseDisk {
+            fn capacity_sectors(&self) -> u64 {
+                self.cap
+            }
+            fn read_sector(&mut self, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<(), IoFault> {
+                if lba >= self.cap {
+                    return Err(IoFault::OutOfRange);
+                }
+                if let Some(s) = self.sectors.get(&lba) {
+                    *out = *s;
+                } else {
+                    *out = [0u8; SECTOR_BYTES];
+                }
+                Ok(())
+            }
+            fn write_sector(&mut self, lba: u64, data: &[u8; SECTOR_BYTES]) -> Result<(), IoFault> {
+                if lba >= self.cap {
+                    return Err(IoFault::OutOfRange);
+                }
+                self.sectors.insert(lba, *data);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), IoFault> {
+                Ok(())
+            }
+        }
+
+        let k = key();
+        let mut disk = SparseDisk {
+            cap: PAGED_V3_64MIB_DISK_SECTORS,
+            sectors: alloc::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            PagedBlockStore::max_logical_pages_for_sectors(PAGED_V3_64MIB_DISK_SECTORS),
+            16_384
+        );
+        assert_eq!(
+            PagedBlockStore::max_logical_pages_for_sectors(PAGED_V3_128MIB_DISK_SECTORS),
+            32_767
+        );
+
+        let mut store = PagedBlockStore::new();
+        store.configure_for_sectors(disk.capacity_sectors());
+        store.set_cache_max_pages(3); // Force LRU eviction with a small test working set!
+
+        let test_ids: [u16; 8] = [0, 1, 255, 1024, 4096, 8192, 12_345, 16_383];
+        for &lid in &test_ids {
+            let dom = if lid == 16_383 {
+                PageDomain::RbacAuth
+            } else {
+                PageDomain::SqlLeaf
+            };
+            store
+                .put_page(lid, dom, 0, lid as u32, &body(7, lid))
+                .expect("put 64 MiB v3 page");
+        }
+        let anchor = store.commit_dirty(&mut disk, &k, 1).expect("commit 64 MiB v3");
+        assert_eq!(store.active_layout_version(), PAGED_SB_VERSION_V3);
+
+        let tel = store.telemetry(disk.capacity_sectors());
+        assert_eq!(tel.format_version, PAGED_SB_VERSION_V3);
+        assert_eq!(tel.logical_used, 8);
+        assert_eq!(tel.logical_max, 16_384);
+        assert!(tel.resident_cached_pages <= 3);
+        assert!(tel.cache_evictions >= 5);
+
+        // Depth-14 Merkle inclusion proof at the top 64 MiB page index (`16_383`).
+        let proof = store.merkle_proof(16_383).expect("depth-14 proof");
+        assert_eq!(proof.depth, 14);
+        assert!(verify_dir_merkle_proof(&proof, &anchor.merkle_root));
+
+        // Evicted clean pages transparently reload & verify from disk via `read_page_with_dev`!
+        let mut out_buf = alloc::vec![0u8; PAGED_PAGE_PAYLOAD_BYTES];
+        for &lid in &test_ids {
+            let (dom, _, owner, len) = store
+                .read_page_with_dev(&mut disk, &k, lid, &mut out_buf)
+                .expect("read_page_with_dev")
+                .expect("page exists");
+            assert_eq!(owner, lid as u32);
+            assert_eq!(&out_buf[..len], body(7, lid).as_slice());
+            if lid == 16_383 {
+                assert_eq!(dom, PageDomain::RbacAuth);
+            }
+        }
+        let tel_after = store.telemetry(disk.capacity_sectors());
+        assert!(tel_after.cache_misses > 0);
+        assert!(tel_after.resident_cached_pages <= 3);
+
+        // Fresh recovery on the 64 MiB v3 volume preserves all pages and respects cache cap.
+        let mut store2 = PagedBlockStore::new();
+        store2.set_cache_max_pages(2);
+        let a2 = store2
+            .recover_at_anchor(&mut disk, &k, &anchor)
+            .expect("recover 64 MiB v3");
+        assert_eq!(a2, anchor);
+        assert_eq!(store2.telemetry(disk.capacity_sectors()).resident_cached_pages, 2);
+        let len = store2
+            .read_owned_page_with_dev(&mut disk, &k, PageDomain::RbacAuth, 16_383, &mut out_buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&out_buf[..len], body(7, 16_383).as_slice());
     }
 }

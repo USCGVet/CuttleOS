@@ -232,37 +232,47 @@ pub trait SectorIo {
     }
 }
 
-/// Where the two slots and the commit sector live on the device.
+/// Where the two slots and the dual commit sectors live on the device.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StoreLayout {
     /// First sector of the primary slot.
     pub primary_lba: u64,
     /// First sector of the shadow slot.
     pub shadow_lba: u64,
-    /// The commit sector.
+    /// Primary authenticated commit sector (`CTTLAB01`).
     pub commit_lba: u64,
+    /// Mirror authenticated commit sector (`CTTLAB01`, Claude Medium 4); equals `commit_lba`
+    /// only on pre-upgrade single-commit layouts (`AHCI_STATE_LAYOUT_V1`).
+    pub commit_mirror_lba: u64,
 }
 
-/// The v2 layout Cuttle OS uses on its AHCI state disk: primary `1040..=1092`
+/// The v2/v3 layout Cuttle OS uses on its AHCI state disk: primary `1040..=1092`
 /// (`53` sectors: `5` WAL + `32` FS + `16` SQL), shadow `1096..=1148`,
-/// commit record at `1149`.
+/// primary commit record at `1149`, mirror commit record at `1150`.
 pub const AHCI_STATE_LAYOUT: StoreLayout = StoreLayout {
     primary_lba: 1040,
     shadow_lba: 1096,
     commit_lba: 1149,
+    commit_mirror_lba: 1150,
 };
 
 /// Pre-upgrade v1 layout on the AHCI state disk: primary `1040..=1065`
 /// (`26` sectors: `2` WAL + `16` FS + `8` SQL), shadow `1072..=1097`,
-/// commit record at `1098`.
+/// single commit record at `1098`.
 pub const AHCI_STATE_LAYOUT_V1: StoreLayout = StoreLayout {
     primary_lba: 1040,
     shadow_lba: 1072,
     commit_lba: 1098,
+    commit_mirror_lba: 1098,
 };
 
 impl StoreLayout {
-    /// `true` iff both `slot_sectors`-sized slots and the commit sector are
+    /// `true` iff this layout maintains a distinct mirror commit sector.
+    pub const fn has_commit_mirror(&self) -> bool {
+        self.commit_mirror_lba != self.commit_lba
+    }
+
+    /// `true` iff both `slot_sectors`-sized slots and the commit sector(s) are
     /// pairwise disjoint and lie inside a device of `capacity_sectors` sectors.
     pub const fn is_valid_for_sectors(&self, capacity_sectors: u64, slot_sectors: usize) -> bool {
         let n = slot_sectors as u64;
@@ -272,17 +282,28 @@ impl StoreLayout {
         let Some(s_end) = self.shadow_lba.checked_add(n) else {
             return false;
         };
-        if p_end > capacity_sectors || s_end > capacity_sectors || self.commit_lba >= capacity_sectors
+        if p_end > capacity_sectors
+            || s_end > capacity_sectors
+            || self.commit_lba >= capacity_sectors
+            || self.commit_mirror_lba >= capacity_sectors
         {
             return false;
         }
         let slots_overlap = self.primary_lba < s_end && self.shadow_lba < p_end;
         let commit_in_primary = self.commit_lba >= self.primary_lba && self.commit_lba < p_end;
         let commit_in_shadow = self.commit_lba >= self.shadow_lba && self.commit_lba < s_end;
-        !slots_overlap && !commit_in_primary && !commit_in_shadow
+        let mirror_in_primary =
+            self.commit_mirror_lba >= self.primary_lba && self.commit_mirror_lba < p_end;
+        let mirror_in_shadow =
+            self.commit_mirror_lba >= self.shadow_lba && self.commit_mirror_lba < s_end;
+        !slots_overlap
+            && !commit_in_primary
+            && !commit_in_shadow
+            && !mirror_in_primary
+            && !mirror_in_shadow
     }
 
-    /// `true` iff both v2 slots (`STATE_IMAGE_SECTORS`) and the commit sector
+    /// `true` iff both v2/v3 slots (`STATE_IMAGE_SECTORS`) and the commit sector(s)
     /// are pairwise disjoint and lie inside `capacity_sectors`.
     pub const fn is_valid_for(&self, capacity_sectors: u64) -> bool {
         self.is_valid_for_sectors(capacity_sectors, STATE_IMAGE_SECTORS)
@@ -460,7 +481,7 @@ impl StateImage {
         let wal_flat = self.wal.as_flattened_mut();
         wal_flat.copy_within(0..116, 68);
         let (n_wal, aad_wal) = state_aead_nonce_and_aad(&canon, 0);
-        let Some(wal_tag) = crate::durable_seal::try_chacha20_poly1305_encrypt_in_place(
+        let Ok(wal_tag) = crate::durable_seal::chacha20_poly1305_encrypt_in_place(
             &aead_key,
             &n_wal,
             &aad_wal,
@@ -473,7 +494,7 @@ impl StateImage {
 
         let fs_flat = self.fs.as_flattened_mut();
         let (n_fs, aad_fs) = state_aead_nonce_and_aad(&canon, 1);
-        let Some(fs_tag) = crate::durable_seal::try_chacha20_poly1305_encrypt_in_place(
+        let Ok(fs_tag) = crate::durable_seal::chacha20_poly1305_encrypt_in_place(
             &aead_key,
             &n_fs,
             &aad_fs,
@@ -486,7 +507,7 @@ impl StateImage {
 
         let sql_flat = self.sql.as_flattened_mut();
         let (n_sql, aad_sql) = state_aead_nonce_and_aad(&canon, 2);
-        let Some(sql_tag) = crate::durable_seal::try_chacha20_poly1305_encrypt_in_place(
+        let Ok(sql_tag) = crate::durable_seal::chacha20_poly1305_encrypt_in_place(
             &aead_key,
             &n_sql,
             &aad_sql,
@@ -730,7 +751,21 @@ fn slot_digests<D: SectorIo>(dev: &mut D, base: u64) -> Result<ImageDigests, IoF
     Ok(out)
 }
 
-/// Write the commit sector, flush, and confirm the device returns it intact.
+/// Write one commit sector at `lba`, flush, and confirm the device returns it intact.
+fn write_single_commit_sector<D: SectorIo>(
+    dev: &mut D,
+    lba: u64,
+    sec: &[u8; SECTOR_BYTES],
+) -> Result<bool, IoFault> {
+    dev.write_sector(lba, sec)?;
+    dev.flush()?;
+    let mut back = [0u8; SECTOR_BYTES];
+    dev.read_sector(lba, &mut back)?;
+    Ok(back == *sec)
+}
+
+/// Write the primary commit sector (flush + verify) and, when configured, the mirror commit
+/// sector (separate flush + verify so a power cut cannot tear both copies simultaneously).
 fn write_commit_record<D: SectorIo>(
     dev: &mut D,
     key: &[u8; DURABLE_DIGEST_LEN],
@@ -741,11 +776,181 @@ fn write_commit_record<D: SectorIo>(
     if !pack_ab_commit_sector(key, hdr, &mut sec) {
         return Ok(false);
     }
-    dev.write_sector(layout.commit_lba, &sec)?;
-    dev.flush()?;
-    let mut back = [0u8; SECTOR_BYTES];
-    dev.read_sector(layout.commit_lba, &mut back)?;
-    Ok(back == sec)
+    if !write_single_commit_sector(dev, layout.commit_lba, &sec)? {
+        return Ok(false);
+    }
+    if layout.has_commit_mirror()
+        && !write_single_commit_sector(dev, layout.commit_mirror_lba, &sec)?
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CommitPairRead {
+    selected: Option<AbCommitHeader>,
+    any_nonzero: bool,
+    all_blank: bool,
+    read_fault: Option<IoFault>,
+    needs_primary_heal: bool,
+    needs_mirror_heal: bool,
+}
+
+fn select_newer_commit(a: AbCommitHeader, b: AbCommitHeader) -> AbCommitHeader {
+    if b.commit_seq > a.commit_seq {
+        b
+    } else if a.commit_seq > b.commit_seq {
+        a
+    } else if b.state == AB_STATE_QUIESCENT && a.state == AB_STATE_IN_FLIGHT {
+        b
+    } else {
+        a
+    }
+}
+
+/// Independently read and authenticate both primary (`commit_lba`) and mirror (`commit_mirror_lba`)
+/// commit sectors, returning the newest valid header and whether either copy needs self-healing.
+fn read_commit_pair<D: SectorIo>(
+    dev: &mut D,
+    key: &[u8; DURABLE_DIGEST_LEN],
+    layout: &StoreLayout,
+) -> CommitPairRead {
+    let mut sec_p = [0u8; SECTOR_BYTES];
+    let p_res = dev.read_sector(layout.commit_lba, &mut sec_p);
+    let p_blank = p_res.is_ok() && sec_p.iter().all(|&b| b == 0);
+    let mut any_nonzero = p_res.is_ok() && !p_blank;
+    let mut read_fault = p_res.err();
+    let p_hdr = if p_res.is_ok() && is_seal_key_set(key) {
+        verify_ab_commit_sector(key, &sec_p)
+            .filter(|h| h.format_version == AB_FORMAT_V2 || h.format_version == AB_FORMAT_V3)
+    } else {
+        None
+    };
+
+    if !layout.has_commit_mirror() {
+        return CommitPairRead {
+            selected: p_hdr,
+            any_nonzero,
+            all_blank: p_blank,
+            read_fault,
+            needs_primary_heal: false,
+            needs_mirror_heal: false,
+        };
+    }
+
+    let mut sec_m = [0u8; SECTOR_BYTES];
+    let m_res = dev.read_sector(layout.commit_mirror_lba, &mut sec_m);
+    let m_blank = m_res.is_ok() && sec_m.iter().all(|&b| b == 0);
+    any_nonzero |= m_res.is_ok() && !m_blank;
+    if read_fault.is_none() {
+        read_fault = m_res.err();
+    }
+    let m_hdr = if m_res.is_ok() && is_seal_key_set(key) {
+        verify_ab_commit_sector(key, &sec_m)
+            .filter(|h| h.format_version == AB_FORMAT_V2 || h.format_version == AB_FORMAT_V3)
+    } else {
+        None
+    };
+
+    match (p_hdr, m_hdr) {
+        (Some(p), Some(m)) => {
+            let best = select_newer_commit(p, m);
+            CommitPairRead {
+                selected: Some(best),
+                any_nonzero,
+                all_blank: false,
+                read_fault: None,
+                needs_primary_heal: p != best,
+                needs_mirror_heal: m != best,
+            }
+        }
+        (Some(p), None) => CommitPairRead {
+            selected: Some(p),
+            any_nonzero,
+            all_blank: false,
+            read_fault: None,
+            needs_primary_heal: false,
+            needs_mirror_heal: true,
+        },
+        (None, Some(m)) => CommitPairRead {
+            selected: Some(m),
+            any_nonzero,
+            all_blank: false,
+            read_fault: None,
+            needs_primary_heal: true,
+            needs_mirror_heal: false,
+        },
+        (None, None) => CommitPairRead {
+            selected: None,
+            any_nonzero,
+            all_blank: p_blank && m_blank,
+            read_fault,
+            needs_primary_heal: false,
+            needs_mirror_heal: false,
+        },
+    }
+}
+
+fn hash_packed_commit_sector(
+    key: &[u8; DURABLE_DIGEST_LEN],
+    hdr: &AbCommitHeader,
+) -> [u8; DURABLE_DIGEST_LEN] {
+    let mut sec = [0u8; SECTOR_BYTES];
+    if !pack_ab_commit_sector(key, hdr, &mut sec) {
+        return [0u8; DURABLE_DIGEST_LEN];
+    }
+    let mut dig = [0u8; DURABLE_DIGEST_LEN];
+    crate::durable_seal::seal_bytes(&sec, &mut dig);
+    dig
+}
+
+/// Build an `AB_STATE_IN_FLIGHT` [`AbCommitHeader`] for `image` and `digests` with optional TPM fields.
+#[allow(clippy::too_many_arguments)]
+fn build_in_flight_header(
+    boots: u64,
+    commit_seq: u64,
+    image: &StateImage,
+    digests: &ImageDigests,
+    tpm_anchor_ctr: Option<u64>,
+    unanchored_delta: u16,
+    anchor_flags: u16,
+    prev_commit_sha256: [u8; DURABLE_DIGEST_LEN],
+) -> AbCommitHeader {
+    if let Some((aead_nonce, wal_tag, fs_tag, sql_tag)) = image.aead_envelope() {
+        let base = AbCommitHeader {
+            state: AB_STATE_IN_FLIGHT,
+            format_version: AB_FORMAT_V3,
+            boots,
+            commit_seq,
+            wal_sha: digests.wal,
+            fs_sha: digests.fs,
+            sql_sha: digests.sql,
+            aead_nonce,
+            wal_tag,
+            fs_tag,
+            sql_tag,
+            tpm_anchored: false,
+            tpm_nv_counter: 0,
+            unanchored_delta: 0,
+            anchor_flags: 0,
+            prev_commit_sha256: [0u8; DURABLE_DIGEST_LEN],
+        };
+        match tpm_anchor_ctr {
+            Some(ctr) => base.with_tpm_chain(ctr, unanchored_delta, anchor_flags, prev_commit_sha256),
+            None => base,
+        }
+    } else {
+        AbCommitHeader::unencrypted(
+            AB_STATE_IN_FLIGHT,
+            AB_FORMAT_V2,
+            boots,
+            commit_seq,
+            digests.wal,
+            digests.fs,
+            digests.sql,
+        )
+    }
 }
 
 /// Durably replace the stored state with `image`.
@@ -775,7 +980,18 @@ pub fn commit<D: SectorIo>(
     }
     let digests = image.digests();
     stage_shadow_slot(dev, layout, image, &digests)?;
-    finalize_staged_commit(dev, key, layout, boots, commit_seq, image, &digests, None)
+    let in_flight = build_in_flight_header(
+        boots,
+        commit_seq,
+        image,
+        &digests,
+        None,
+        0,
+        0,
+        [0u8; DURABLE_DIGEST_LEN],
+    );
+    write_in_flight_commit_record(dev, key, layout, &in_flight)?;
+    install_primary_and_finalize(dev, key, layout, image, &digests, &in_flight)
 }
 
 fn stage_shadow_slot<D: SectorIo>(
@@ -795,58 +1011,30 @@ fn stage_shadow_slot<D: SectorIo>(
     Ok(())
 }
 
-fn finalize_staged_commit<D: SectorIo>(
+fn write_in_flight_commit_record<D: SectorIo>(
     dev: &mut D,
     key: &[u8; DURABLE_DIGEST_LEN],
     layout: &StoreLayout,
-    boots: u64,
-    commit_seq: u64,
+    in_flight: &AbCommitHeader,
+) -> Result<(), CommitError> {
+    let io = |stage: CommitStage| move |fault: IoFault| CommitError::Io { stage, fault };
+    match write_commit_record(dev, key, layout, in_flight).map_err(io(CommitStage::Journal))? {
+        true => Ok(()),
+        false => Err(CommitError::Verify {
+            stage: CommitStage::Journal,
+        }),
+    }
+}
+
+fn install_primary_and_finalize<D: SectorIo>(
+    dev: &mut D,
+    key: &[u8; DURABLE_DIGEST_LEN],
+    layout: &StoreLayout,
     image: &StateImage,
     digests: &ImageDigests,
-    tpm_anchor_ctr: Option<u64>,
+    in_flight: &AbCommitHeader,
 ) -> Result<AbCommitHeader, CommitError> {
     let io = |stage: CommitStage| move |fault: IoFault| CommitError::Io { stage, fault };
-
-    // 2. Point of no return: record that the shadow slot holds the new state.
-    let in_flight = if let Some((aead_nonce, wal_tag, fs_tag, sql_tag)) = image.aead_envelope() {
-        let base = AbCommitHeader {
-            state: AB_STATE_IN_FLIGHT,
-            format_version: AB_FORMAT_V3,
-            boots,
-            commit_seq,
-            wal_sha: digests.wal,
-            fs_sha: digests.fs,
-            sql_sha: digests.sql,
-            aead_nonce,
-            wal_tag,
-            fs_tag,
-            sql_tag,
-            tpm_anchored: false,
-            tpm_nv_counter: 0,
-        };
-        match tpm_anchor_ctr {
-            Some(ctr) => base.with_tpm_anchor(true, ctr),
-            None => base,
-        }
-    } else {
-        AbCommitHeader::unencrypted(
-            AB_STATE_IN_FLIGHT,
-            AB_FORMAT_V2,
-            boots,
-            commit_seq,
-            digests.wal,
-            digests.fs,
-            digests.sql,
-        )
-    };
-    match write_commit_record(dev, key, layout, &in_flight).map_err(io(CommitStage::Journal))? {
-        true => {}
-        false => {
-            return Err(CommitError::Verify {
-                stage: CommitStage::Journal,
-            })
-        }
-    }
 
     // 3. Install into the primary slot and prove it landed.
     write_slot(dev, layout.primary_lba, image).map_err(io(CommitStage::Install))?;
@@ -860,7 +1048,7 @@ fn finalize_staged_commit<D: SectorIo>(
     // 4. Both copies agree and are durable: close the transaction.
     let quiescent = AbCommitHeader {
         state: AB_STATE_QUIESCENT,
-        ..in_flight
+        ..*in_flight
     };
     match write_commit_record(dev, key, layout, &quiescent).map_err(io(CommitStage::Finalize))? {
         true => Ok(quiescent),
@@ -916,6 +1104,15 @@ pub fn recover<D: SectorIo>(
     layout: &StoreLayout,
     out: &mut StateImage,
 ) -> Result<Recovery, RecoverError> {
+    recover_inner(dev, key, layout, out).map(|(r, _)| r)
+}
+
+fn recover_inner<D: SectorIo>(
+    dev: &mut D,
+    key: &[u8; DURABLE_DIGEST_LEN],
+    layout: &StoreLayout,
+    out: &mut StateImage,
+) -> Result<(Recovery, bool), RecoverError> {
     if !is_seal_key_set(key) {
         return Err(RecoverError::KeyUnset);
     }
@@ -923,21 +1120,12 @@ pub fn recover<D: SectorIo>(
         return Err(RecoverError::BadLayout);
     }
 
-    // A sector the device cannot read is damage like any other: treat an
-    // unreadable commit sector as "no record" and an unreadable primary slot
-    // as "does not match", and let the other copy decide.
-    let mut commit_sec = [0u8; SECTOR_BYTES];
-    let commit_readable = dev.read_sector(layout.commit_lba, &mut commit_sec).is_ok();
-    let commit = if commit_readable {
-        verify_ab_commit_sector(key, &commit_sec)
-            .filter(|h| h.format_version == AB_FORMAT_V2 || h.format_version == AB_FORMAT_V3)
-    } else {
-        None
-    };
-
+    // Read both primary and mirror commit sectors independently (Claude Medium 4).
+    // One damaged or unreadable commit sector self-heals from the surviving copy.
+    let commit_pair = read_commit_pair(dev, key, layout);
     let primary_read = read_slot(dev, layout, Slot::Primary, out);
 
-    let Some(hdr) = commit else {
+    let Some(hdr) = commit_pair.selected else {
         // Without a record only the caller's seal checks can vouch for a
         // slot, so the primary must at least be readable to be offered.
         if let Err(fault) = primary_read {
@@ -945,19 +1133,21 @@ pub fn recover<D: SectorIo>(
                 return Err(RecoverError::Io(fault));
             }
         }
-        let commit_blank = commit_readable && commit_sec.iter().all(|&b| b == 0);
-        let source = if commit_blank && primary_read.is_ok() && out.is_all_zero() {
+        let source = if commit_pair.all_blank && primary_read.is_ok() && out.is_all_zero() {
             RecoverySource::Empty
         } else {
             RecoverySource::Unjournaled
         };
-        return Ok(Recovery {
-            source,
-            commit: None,
-            repaired_primary: false,
-            repaired_shadow: false,
-            repair_fault: None,
-        });
+        return Ok((
+            Recovery {
+                source,
+                commit: None,
+                repaired_primary: false,
+                repaired_shadow: false,
+                repair_fault: None,
+            },
+            false,
+        ));
     };
 
     let mut result = Recovery {
@@ -967,6 +1157,7 @@ pub fn recover<D: SectorIo>(
         repaired_shadow: false,
         repair_fault: None,
     };
+    let mut repaired_commit_mirror = false;
     let want = ImageDigests {
         wal: hdr.wal_sha,
         fs: hdr.fs_sha,
@@ -986,7 +1177,8 @@ pub fn recover<D: SectorIo>(
     if primary_read.is_ok() && slot_matches(out) {
         // The primary slot is the committed state. Restore redundancy if the
         // shadow copy no longer matches (an interrupted later commit, or
-        // damage at rest), then close the record if it was left IN_FLIGHT.
+        // damage at rest), then close the record if it was left IN_FLIGHT or
+        // self-heal a damaged primary/mirror commit sector.
         match slot_digests(dev, layout.shadow_lba) {
             Ok(d) if d == want => {}
             Ok(_) => match repair_slot(dev, layout.shadow_lba, out, &want) {
@@ -996,14 +1188,20 @@ pub fn recover<D: SectorIo>(
             },
             Err(f) => result.repair_fault = Some(f),
         }
-        if hdr.state == AB_STATE_IN_FLIGHT && result.repair_fault.is_none() {
+        let needed_commit_heal = commit_pair.needs_primary_heal || commit_pair.needs_mirror_heal;
+        if result.repair_fault.is_none()
+            && (hdr.state == AB_STATE_IN_FLIGHT || needed_commit_heal)
+        {
             match write_commit_record(dev, key, layout, &quiescent) {
-                Ok(true) => result.commit = Some(quiescent),
+                Ok(true) => {
+                    result.commit = Some(quiescent);
+                    repaired_commit_mirror = needed_commit_heal;
+                }
                 Ok(false) => result.repair_fault = Some(IoFault::DeviceError),
                 Err(f) => result.repair_fault = Some(f),
             }
         }
-        return Ok(result);
+        return Ok((result, repaired_commit_mirror));
     }
 
     // The primary slot is not the committed state. Only the shadow slot can
@@ -1017,11 +1215,15 @@ pub fn recover<D: SectorIo>(
     } else {
         RecoverySource::ShadowHeal
     };
+    let needed_commit_heal = commit_pair.needs_primary_heal || commit_pair.needs_mirror_heal;
     match repair_slot(dev, layout.primary_lba, out, &want) {
         Ok(true) => {
             result.repaired_primary = true;
             match write_commit_record(dev, key, layout, &quiescent) {
-                Ok(true) => result.commit = Some(quiescent),
+                Ok(true) => {
+                    result.commit = Some(quiescent);
+                    repaired_commit_mirror = needed_commit_heal;
+                }
                 Ok(false) => result.repair_fault = Some(IoFault::DeviceError),
                 Err(f) => result.repair_fault = Some(f),
             }
@@ -1031,28 +1233,29 @@ pub fn recover<D: SectorIo>(
         Ok(false) => result.repair_fault = Some(IoFault::DeviceError),
         Err(f) => result.repair_fault = Some(f),
     }
-    Ok(result)
+    Ok((result, repaired_commit_mirror))
 }
 
-/// Sectors a quarantine area occupies: a copy of both slots, a copy of the
-/// commit sector, and one marker sector.
-pub const QUARANTINE_SECTORS: u64 = 2 * STATE_IMAGE_SECTORS as u64 + 2;
+/// Sectors a quarantine area occupies: a copy of both slots, copies of the primary
+/// and mirror commit sectors, and one marker sector (`109` sectors).
+pub const QUARANTINE_SECTORS: u64 = 2 * STATE_IMAGE_SECTORS as u64 + 3;
 
 /// First sector of the quarantine area on the Cuttle OS AHCI state disk
-/// (`1216..=1323`, `108` sectors), clear of the v2 store (`1040..=1149`),
+/// (`1216..=1324`, `109` sectors), clear of the v2/v3 store (`1040..=1150`),
 /// pre-upgrade v1 store (`1040..=1098`) and the panic dump (`1536..=1567`).
 pub const AHCI_QUARANTINE_LBA: u64 = 1216;
 
 /// Magic of a quarantine marker sector.
 const QUARANTINE_MAGIC: [u8; 8] = *b"CTTLQUA1";
 
-/// The layout of the slot and commit copies inside a quarantine area that
-/// starts at `base`. The marker sector follows at `base + 107`.
+/// The layout of the slot and dual commit copies inside a quarantine area that
+/// starts at `base`. The marker sector follows at `base + 108`.
 pub const fn quarantine_layout(base: u64) -> StoreLayout {
     StoreLayout {
         primary_lba: base,
         shadow_lba: base.saturating_add(STATE_IMAGE_SECTORS as u64),
         commit_lba: base.saturating_add(2 * STATE_IMAGE_SECTORS as u64),
+        commit_mirror_lba: base.saturating_add(2 * STATE_IMAGE_SECTORS as u64 + 1),
     }
 }
 
@@ -1063,12 +1266,12 @@ fn checked_quarantine_marker_lba(base: u64, capacity_sectors: u64) -> Result<u64
     if end > capacity_sectors {
         return Err(IoFault::OutOfRange);
     }
-    base.checked_add(2 * STATE_IMAGE_SECTORS as u64 + 1)
+    base.checked_add(2 * STATE_IMAGE_SECTORS as u64 + 2)
         .ok_or(IoFault::OutOfRange)
 }
 
 /// `true` iff the quarantine area at `base` fits the device and overlaps
-/// neither slot nor the commit sector of `layout`.
+/// neither slot nor the commit sector(s) of `layout`.
 fn quarantine_fits(layout: &StoreLayout, base: u64, capacity_sectors: u64) -> bool {
     let Some(end) = base.checked_add(QUARANTINE_SECTORS) else {
         return false;
@@ -1078,7 +1281,10 @@ fn quarantine_fits(layout: &StoreLayout, base: u64, capacity_sectors: u64) -> bo
     }
     let n = STATE_IMAGE_SECTORS as u64;
     let clear_of = |start: u64, len: u64| end <= start || base >= start.saturating_add(len);
-    clear_of(layout.primary_lba, n) && clear_of(layout.shadow_lba, n) && clear_of(layout.commit_lba, 1)
+    clear_of(layout.primary_lba, n)
+        && clear_of(layout.shadow_lba, n)
+        && clear_of(layout.commit_lba, 1)
+        && clear_of(layout.commit_mirror_lba, 1)
 }
 
 fn quarantine_marker(sec: &[u8; SECTOR_BYTES]) -> bool {
@@ -1147,6 +1353,7 @@ pub fn quarantine<D: SectorIo>(
     copy_range(dev, layout.primary_lba, dst.primary_lba, STATE_IMAGE_SECTORS)?;
     copy_range(dev, layout.shadow_lba, dst.shadow_lba, STATE_IMAGE_SECTORS)?;
     copy_range(dev, layout.commit_lba, dst.commit_lba, 1)?;
+    copy_range(dev, layout.commit_mirror_lba, dst.commit_mirror_lba, 1)?;
     dev.flush()?;
     // The marker goes last, behind a flush, so a marked area is always complete.
     let mut marker = [0u8; SECTOR_BYTES];
@@ -1383,6 +1590,87 @@ pub enum Committed {
     Unchanged,
 }
 
+/// Policy governing how frequently [`ShellStore`] advances hardware TPM 2.0 NV monotonic
+/// counter `0x0150_0010` vs hash-chaining intermediate commits (Claude High 2).
+///
+/// Between hardware NV increments, every commit remains AEAD-encrypted, HMAC-authenticated,
+/// and hash-chained via `prev_commit_sha256` to the last anchored `tpm_nv_counter`, bounding
+/// the rollback window (RPO) to at most `max_unanchored_commits - 1` commits or
+/// `max_unanchored_ticks` timer ticks (and `0` after boot, explicit `sync`, `halt`/`reboot`,
+/// or any security-critical mutation).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TpmAnchorPolicy {
+    /// Maximum commits between hardware TPM NV increments (`1` = anchor every commit strictly).
+    pub max_unanchored_commits: u16,
+    /// Maximum elapsed ticks between hardware TPM NV increments (`0` = tick bound disabled).
+    pub max_unanchored_ticks: u64,
+    /// Always anchor on the first commit of each boot to pin any pre-reboot unanchored tail.
+    pub anchor_on_boot: bool,
+}
+
+impl TpmAnchorPolicy {
+    /// Strict per-commit hardware TPM NV anchoring (every commit increments `0x0150_0010`).
+    pub const fn strict() -> Self {
+        Self {
+            max_unanchored_commits: 1,
+            max_unanchored_ticks: 0,
+            anchor_on_boot: true,
+        }
+    }
+
+    /// Wear-bounded enterprise preset: anchors on boot, security-critical writes, explicit `sync`,
+    /// or every `16` commits / `6,000` ticks (`60 s` at 100 Hz).
+    pub const fn enterprise_bounded() -> Self {
+        Self {
+            max_unanchored_commits: 16,
+            max_unanchored_ticks: 6_000,
+            anchor_on_boot: true,
+        }
+    }
+}
+
+/// Classification of a durable commit for [`TpmAnchorPolicy`] cadence decisions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CommitAnchorReason {
+    /// Standard data mutation (subject to [`TpmAnchorPolicy`] cadence).
+    Normal,
+    /// First / boot-stamp commit of a boot generation (always anchors when `anchor_on_boot` is set).
+    Boot,
+    /// Security-critical mutation (RBAC, keys, IMA, re-anchor) — always anchors immediately.
+    SecurityCritical,
+    /// Explicit operator `sync`, `halt`, or `reboot` — always anchors immediately (`RPO = 0`).
+    ExplicitSync,
+}
+
+/// Read-only operational telemetry snapshot for [`ShellStore`] (Track D `/metrics` seam).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageTelemetry {
+    /// Latest committed `AB_FORMAT_V3` sequence number.
+    pub commit_seq: u64,
+    /// Total durable commits completed since store construction.
+    pub total_commits: u64,
+    /// Total storage I/O or verification faults observed since store construction.
+    pub io_faults: u64,
+    /// Total damaged primary/mirror commit sectors self-healed on boot.
+    pub commit_mirror_heals: u64,
+    /// Whether the store is currently halted (`StoreFaulted`) awaiting reboot recovery.
+    pub faulted: bool,
+    /// Whether the store is cryptographically anchored to TPM 2.0 NV counter `0x0150_0010`.
+    pub tpm_anchored: bool,
+    /// Last hardware TPM 2.0 NV counter value anchored on disk.
+    pub tpm_nv_counter: u64,
+    /// Total hardware `TPM2_NV_Increment` operations completed by this store instance.
+    pub tpm_nv_increments: u64,
+    /// Current hash-chained commit delta since the last hardware TPM NV increment.
+    pub tpm_unanchored_delta: u16,
+    /// Cumulative transient TPM RC retries observed across TPM operations.
+    pub tpm_retries: u64,
+    /// Whether the active TPM rollback counter enforces `seal_key`-derived `TPMA_NV_AUTHWRITE`.
+    pub tpm_counter_auth_hardened: bool,
+    /// Nested [`crate::paged_store::PagedBlockStore`] capacity, cache, and migration metrics.
+    pub paged: crate::paged_store::PagedStoreTelemetry,
+}
+
 /// The durable state of one node: the store layout, the commit sequence,
 /// external anti-rollback floor, page-granular CoW + CWAL engine, and a scratch image.
 ///
@@ -1396,6 +1684,24 @@ pub struct ShellStore {
     tpm_anchored: bool,
     /// Last TPM 2.0 NV counter value verified on boot or written by [`ShellStore::commit_with_tpm`].
     tpm_nv_counter: u64,
+    /// Whether the hardware rollback counter uses hardened `TPMA_NV_AUTHWRITE` (`seal_key`-derived auth).
+    tpm_counter_auth_hardened: bool,
+    /// Bounded TPM NV anchor cadence policy (Claude High 2).
+    tpm_anchor_policy: TpmAnchorPolicy,
+    /// Number of hash-chained commits written since the last hardware TPM NV increment.
+    tpm_unanchored_delta: u16,
+    /// Tick timestamp of the most recent hardware TPM NV increment.
+    tpm_last_anchor_tick: u64,
+    /// Whether this boot has already performed a boot-stamp hardware TPM NV increment.
+    tpm_boot_anchored: bool,
+    /// SHA-256 of the most recent committed 512-byte `CTTLAB01` sector for hash-chaining.
+    last_commit_sector_sha256: [u8; DURABLE_DIGEST_LEN],
+    /// Telemetry counters exposed via [`Self::telemetry`].
+    total_commits: u64,
+    total_io_faults: u64,
+    commit_mirror_heals: u64,
+    tpm_nv_increments: u64,
+    tpm_retries: u64,
     /// Digests of the plaintext image known to be encrypted in both slots, if any.
     stored_plain: Option<ImageDigests>,
     /// Durable `PagedBlockStore` anchor committed inside `AB_FORMAT_V3`.
@@ -1418,11 +1724,53 @@ impl ShellStore {
             min_commit_seq: 0,
             tpm_anchored: false,
             tpm_nv_counter: 0,
+            tpm_counter_auth_hardened: false,
+            tpm_anchor_policy: TpmAnchorPolicy::strict(),
+            tpm_unanchored_delta: 0,
+            tpm_last_anchor_tick: 0,
+            tpm_boot_anchored: false,
+            last_commit_sector_sha256: [0u8; DURABLE_DIGEST_LEN],
+            total_commits: 0,
+            total_io_faults: 0,
+            commit_mirror_heals: 0,
+            tpm_nv_increments: 0,
+            tpm_retries: 0,
             stored_plain: None,
             durable_anchor: crate::paged_store::PagedAnchor::zero(),
             paged: crate::paged_store::PagedBlockStore::new(),
             faulted: false,
             image: StateImage::zeroed(),
+        }
+    }
+
+    /// Configure the bounded TPM NV anchor cadence policy (`TpmAnchorPolicy::strict()` by default).
+    pub fn set_tpm_anchor_policy(&mut self, policy: TpmAnchorPolicy) {
+        self.tpm_anchor_policy = TpmAnchorPolicy {
+            max_unanchored_commits: policy.max_unanchored_commits.max(1),
+            ..policy
+        };
+    }
+
+    /// Return the active [`TpmAnchorPolicy`].
+    pub const fn tpm_anchor_policy(&self) -> TpmAnchorPolicy {
+        self.tpm_anchor_policy
+    }
+
+    /// Return a read-only [`StorageTelemetry`] snapshot for `/metrics` and `storage info`.
+    pub fn telemetry(&self, capacity_sectors: u64) -> StorageTelemetry {
+        StorageTelemetry {
+            commit_seq: self.commit_seq,
+            total_commits: self.total_commits,
+            io_faults: self.total_io_faults,
+            commit_mirror_heals: self.commit_mirror_heals,
+            faulted: self.faulted,
+            tpm_anchored: self.tpm_anchored,
+            tpm_nv_counter: self.tpm_nv_counter,
+            tpm_nv_increments: self.tpm_nv_increments,
+            tpm_unanchored_delta: self.tpm_unanchored_delta,
+            tpm_retries: self.tpm_retries,
+            tpm_counter_auth_hardened: self.tpm_counter_auth_hardened,
+            paged: self.paged.telemetry(capacity_sectors),
         }
     }
 
@@ -1446,9 +1794,7 @@ impl ShellStore {
 
     fn max_logical_for<D: SectorIo>(&self, dev: &D) -> usize {
         if self.supports_paged_for(dev) {
-            crate::paged_store::PagedBlockStore::max_logical_pages_for_sectors(
-                dev.capacity_sectors(),
-            )
+            self.paged.active_max_logical(dev.capacity_sectors())
         } else {
             crate::paged_store::PAGED_MAX_LOGICAL_PAGES
         }
@@ -1678,6 +2024,8 @@ impl ShellStore {
                 if seq > self.min_commit_seq {
                     self.min_commit_seq = seq;
                 }
+                self.total_commits = self.total_commits.saturating_add(1);
+                self.last_commit_sector_sha256 = hash_packed_commit_sector(&key, &hdr);
                 sh.commit_seq = seq;
                 if paged_cap {
                     self.durable_anchor = sh.paged_anchor();
@@ -1694,6 +2042,7 @@ impl ShellStore {
                 // next recovery; forget what we believed was stored, and do
                 // not write over them again before that recovery has run.
                 self.stored_plain = None;
+                self.total_io_faults = self.total_io_faults.saturating_add(1);
                 self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
                 if paged_cap {
                     sh.set_paged_anchor(self.durable_anchor);
@@ -1702,6 +2051,83 @@ impl ShellStore {
                 Err(PersistError::Commit(e))
             }
         }
+    }
+
+    /// Perform a crash-atomic online migration / volume growth of the underlying
+    /// [`crate::paged_store::PagedBlockStore`] (`v1 -> v2`, `v1/v2 -> v3`, or `v3 -> v3(larger)`)
+    /// and anchor the new epoch in `AB_FORMAT_V3` (non-TPM path).
+    pub fn migrate_and_grow<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        sh: &mut OsShell,
+        boots: u64,
+    ) -> Result<Committed, PersistError> {
+        self.migrate_and_grow_with_tpm::<D, crate::tpm::MemTpmTisBus>(dev, sh, boots, None)
+    }
+
+    /// Perform a crash-atomic online migration / volume growth of the underlying
+    /// [`crate::paged_store::PagedBlockStore`] and anchor the new epoch in `AB_FORMAT_V3`,
+    /// advancing hardware TPM 2.0 NV counter `0x0150_0010` when present.
+    pub fn migrate_and_grow_with_tpm<D: SectorIo, B: crate::tpm::TpmTisBus>(
+        &mut self,
+        dev: &mut D,
+        sh: &mut OsShell,
+        boots: u64,
+        mut tpm: Option<&mut crate::tpm::TpmTisDriver<B>>,
+    ) -> Result<Committed, PersistError> {
+        if self.faulted {
+            return Err(PersistError::StoreFaulted);
+        }
+        let key = sh.seal_key;
+        if !is_seal_key_set(&key) {
+            return Err(PersistError::Commit(CommitError::KeyUnset));
+        }
+        if !self.supports_paged_for(dev) {
+            return Ok(Committed::Unchanged);
+        }
+        if !self.paged.can_grow_for_sectors(dev.capacity_sectors()) {
+            return Ok(Committed::Unchanged);
+        }
+        // Flush any dirty shell state on the current layout first so the source epoch is clean.
+        if sh.db.has_dirty_pages() || sh.fs.is_dir_dirty() {
+            let _ = self.commit_with_tpm(dev, sh, boots, tpm.as_deref_mut())?;
+        }
+        // For `v1 -> v2`, ensure the anchored `v1` superblock lives in Slot 0 (`SB_A = 2048`)
+        // before migrating into Slot 1 (`SB_B = 2049`), so `AB_FORMAT_V3` never loses its old anchor.
+        if self.paged.active_layout_version() == crate::paged_store::PAGED_SB_VERSION_V1
+            && self.paged.active_slot() != 0
+        {
+            let ckpt_anchor = self
+                .paged
+                .checkpoint_to_slot_zero(dev, &key, boots)
+                .map_err(|e| {
+                    self.faulted |= Self::paged_err_touched_device(&e);
+                    Self::map_paged_commit_err(e)
+                })?;
+            sh.set_paged_anchor(ckpt_anchor);
+            self.stored_plain = None;
+            let _ = self.commit_with_tpm_reason(
+                dev,
+                sh,
+                boots,
+                tpm.as_deref_mut(),
+                0,
+                CommitAnchorReason::ExplicitSync,
+            )?;
+        }
+
+        let new_anchor = self
+            .paged
+            .migrate_and_grow(dev, &key, boots)
+            .map_err(|e| {
+                self.faulted |= Self::paged_err_touched_device(&e);
+                Self::map_paged_commit_err(e)
+            })?;
+        sh.set_paged_anchor(new_anchor);
+        sh.set_paged_max_logical(self.max_logical_for(dev));
+        self.durable_anchor = new_anchor;
+        self.stored_plain = None;
+        self.commit_with_tpm_reason(dev, sh, boots, tpm, 0, CommitAnchorReason::ExplicitSync)
     }
 
     /// Decrypt `self.image` in place when it carries a `CTTLAE03` AEAD envelope,
@@ -1823,13 +2249,17 @@ impl ShellStore {
     ) -> Result<Option<(Recovery, StateRestore, u64)>, BootError> {
         let paged_cap = self.supports_paged_for(dev);
         let max_logical = self.max_logical_for(dev);
-        let recovery = match recover(dev, &keys.seal, layout, &mut self.image) {
-            Ok(r) => r,
-            Err(RecoverError::Unrecoverable(_)) => return Ok(None),
-            Err(RecoverError::KeyUnset) => return Err(BootError::KeyUnset),
-            Err(RecoverError::BadLayout) => return Err(BootError::BadLayout),
-            Err(RecoverError::Io(f)) => return Err(BootError::Io(f)),
-        };
+        let (recovery, repaired_commit_mirror) =
+            match recover_inner(dev, &keys.seal, layout, &mut self.image) {
+                Ok(pair) => pair,
+                Err(RecoverError::Unrecoverable(_)) => return Ok(None),
+                Err(RecoverError::KeyUnset) => return Err(BootError::KeyUnset),
+                Err(RecoverError::BadLayout) => return Err(BootError::BadLayout),
+                Err(RecoverError::Io(f)) => return Err(BootError::Io(f)),
+            };
+        if repaired_commit_mirror {
+            self.commit_mirror_heals = self.commit_mirror_heals.saturating_add(1);
+        }
         if recovery.source == RecoverySource::Empty {
             return Ok(None);
         }
@@ -2271,27 +2701,51 @@ impl ShellStore {
         &self,
         dev: &mut D,
         seal_key: &[u8; DURABLE_DIGEST_LEN],
-    ) -> Result<(Option<AbCommitHeader>, Option<AbCommitHeader>), BootError> {
-        let mut sec = [0u8; SECTOR_BYTES];
-        let primary = match dev.read_sector(self.layout.commit_lba, &mut sec) {
-            Ok(()) => verify_ab_commit_sector(seal_key, &sec)
-                .filter(|h| h.format_version == AB_FORMAT_V3 && h.tpm_anchored),
-            Err(_) => None,
-        };
+    ) -> Result<(Option<AbCommitHeader>, Option<AbCommitHeader>, bool), BootError> {
+        let pair = read_commit_pair(dev, seal_key, &self.layout);
+        let primary = pair
+            .selected
+            .filter(|h| h.format_version == AB_FORMAT_V3 && h.tpm_anchored);
+        let commit_healed = pair.needs_primary_heal || pair.needs_mirror_heal;
         if primary.is_some() {
-            return Ok((primary, primary));
+            return Ok((primary, primary, commit_healed));
         }
         let mut any = None;
         if quarantine_present(dev, self.quarantine_lba).map_err(BootError::Io)? {
             let q_layout = quarantine_layout(self.quarantine_lba);
-            if dev.read_sector(q_layout.commit_lba, &mut sec).is_ok() {
-                any = verify_ab_commit_sector(seal_key, &sec)
-                    .filter(|h| h.format_version == AB_FORMAT_V3 && h.tpm_anchored);
-            }
+            let q_pair = read_commit_pair(dev, seal_key, &q_layout);
+            any = q_pair
+                .selected
+                .filter(|h| h.format_version == AB_FORMAT_V3 && h.tpm_anchored);
         }
-        Ok((None, any))
+        Ok((None, any, commit_healed))
     }
 
+    fn verify_any_slot_matches_header<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        hdr: &AbCommitHeader,
+    ) -> Result<bool, IoFault> {
+        let slot_matches = |img: &StateImage| -> bool {
+            img.digests().matches(hdr)
+                && (hdr.format_version != AB_FORMAT_V3
+                    || img.aead_envelope()
+                        == Some((hdr.aead_nonce, hdr.wal_tag, hdr.fs_tag, hdr.sql_tag)))
+        };
+        if read_slot(dev, &self.layout, Slot::Shadow, &mut self.image).is_ok()
+            && slot_matches(&self.image)
+        {
+            return Ok(true);
+        }
+        if read_slot(dev, &self.layout, Slot::Primary, &mut self.image).is_ok()
+            && slot_matches(&self.image)
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn commit_anchored_with_present_tpm<D: SectorIo, B: crate::tpm::TpmTisBus>(
         &mut self,
         dev: &mut D,
@@ -2299,6 +2753,8 @@ impl ShellStore {
         boots: u64,
         drv: &mut crate::tpm::TpmTisDriver<B>,
         force_write: bool,
+        now_ticks: u64,
+        reason: CommitAnchorReason,
     ) -> Result<Committed, PersistError> {
         if self.faulted {
             return Err(PersistError::StoreFaulted);
@@ -2335,6 +2791,7 @@ impl ShellStore {
                 {
                     Ok(_) => sh.mark_all_paged_dirty(),
                     Err(e) => {
+                        self.total_io_faults = self.total_io_faults.saturating_add(1);
                         self.faulted |= Self::paged_err_touched_device(&e);
                         return Err(Self::map_paged_commit_err(e));
                     }
@@ -2372,6 +2829,7 @@ impl ShellStore {
                 match self.paged.commit_dirty(dev, &key, boots) {
                     Ok(anchor) => sh.set_paged_anchor(anchor),
                     Err(e) => {
+                        self.total_io_faults = self.total_io_faults.saturating_add(1);
                         self.faulted |= Self::paged_err_touched_device(&e);
                         sh.set_paged_anchor(self.durable_anchor);
                         sh.mark_all_paged_dirty();
@@ -2394,7 +2852,17 @@ impl ShellStore {
             }
         };
         let plain_digests = self.image.digests();
-        if !force_write && self.tpm_anchored && self.stored_plain == Some(plain_digests) {
+        let force_anchor_reason = matches!(
+            reason,
+            CommitAnchorReason::Boot
+                | CommitAnchorReason::SecurityCritical
+                | CommitAnchorReason::ExplicitSync
+        );
+        if !force_write
+            && !force_anchor_reason
+            && self.tpm_anchored
+            && self.stored_plain == Some(plain_digests)
+        {
             return Ok(Committed::Unchanged);
         }
         let seq = self
@@ -2413,11 +2881,10 @@ impl ShellStore {
         }
 
         let enc_digests = self.image.digests();
-        // Stage 1: write + verify shadow slot BEFORE incrementing the hardware TPM counter so
-        // only the single 512-byte `IN_FLIGHT` commit sector separates `TPM2_NV_Increment` from
-        // durable roll-forward.
+        // Stage 1: write + verify shadow slot BEFORE touching the commit record or hardware TPM.
         if let Err(e) = stage_shadow_slot(dev, &self.layout, &self.image, &enc_digests) {
             self.stored_plain = None;
+            self.total_io_faults = self.total_io_faults.saturating_add(1);
             self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
             if paged_cap {
                 sh.set_paged_anchor(self.durable_anchor);
@@ -2426,44 +2893,88 @@ impl ShellStore {
             return Err(PersistError::Commit(e));
         }
 
-        if let Err(e) = drv.ensure_started() {
-            self.stored_plain = None;
-            if paged_cap {
-                sh.set_paged_anchor(self.durable_anchor);
-                sh.mark_all_paged_dirty();
-            }
-            return Err(PersistError::TpmAnchor(e));
-        }
-        if !self.tpm_anchored {
-            match drv.probe_rollback_counter(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR) {
-                Ok(crate::tpm::TpmCounterProbe::Undefined) => {
-                    if let Err(e) = drv.nv_define_space(
-                        crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
-                        crate::tpm::TPM_NV_COUNTER_ATTRS,
-                        8,
-                    ) {
-                        self.stored_plain = None;
-                        if paged_cap {
-                            sh.set_paged_anchor(self.durable_anchor);
-                            sh.mark_all_paged_dirty();
-                        }
-                        return Err(PersistError::TpmAnchor(e));
+        let policy = self.tpm_anchor_policy;
+        let need_boot_anchor = policy.anchor_on_boot && !self.tpm_boot_anchored;
+        let next_delta = self.tpm_unanchored_delta.saturating_add(1);
+        let tick_due = policy.max_unanchored_ticks > 0
+            && now_ticks.saturating_sub(self.tpm_last_anchor_tick) >= policy.max_unanchored_ticks;
+        let should_advance_tpm = !self.tpm_anchored
+            || force_write
+            || force_anchor_reason
+            || need_boot_anchor
+            || next_delta >= policy.max_unanchored_commits
+            || tick_due;
+
+        let anchor_flags: u16 = if !should_advance_tpm {
+            0
+        } else {
+            match reason {
+                CommitAnchorReason::Boot => crate::durable_seal::ab_journal::AB_ANCHOR_FLAG_BOOT,
+                CommitAnchorReason::SecurityCritical => {
+                    crate::durable_seal::ab_journal::AB_ANCHOR_FLAG_SECURITY
+                }
+                CommitAnchorReason::ExplicitSync => {
+                    crate::durable_seal::ab_journal::AB_ANCHOR_FLAG_EXPLICIT_SYNC
+                }
+                CommitAnchorReason::Normal => {
+                    if need_boot_anchor && self.tpm_unanchored_delta > 0 {
+                        crate::durable_seal::ab_journal::AB_ANCHOR_FLAG_BOOT
+                    } else {
+                        0
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    self.stored_plain = None;
-                    if paged_cap {
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                    }
-                    return Err(PersistError::TpmAnchor(e));
-                }
             }
-        }
-        let new_tpm_ctr = match drv.nv_increment_counter(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR) {
-            Ok(c) => c,
-            Err(e) => {
+        };
+        let chain_prev_sha = if !should_advance_tpm || self.tpm_unanchored_delta > 0 {
+            self.last_commit_sector_sha256
+        } else {
+            [0u8; DURABLE_DIGEST_LEN]
+        };
+
+        let retries_before = drv.retry_count();
+        let mut ctr_auth = crate::tpm::derive_tpm_nv_counter_auth(&key);
+
+        let (in_flight, new_tpm_ctr, new_delta, did_increment) = if !should_advance_tpm {
+            // Bounded hash-chained commit (Claude High 2): pin to `self.tpm_nv_counter` without
+            // wearing the hardware NV counter, chained to `last_commit_sector_sha256`.
+            let hdr = build_in_flight_header(
+                boots,
+                seq,
+                &self.image,
+                &enc_digests,
+                Some(self.tpm_nv_counter),
+                next_delta,
+                0,
+                chain_prev_sha,
+            );
+            if let Err(e) = write_in_flight_commit_record(dev, &key, &self.layout, &hdr) {
+                zeroize_secret_bytes(&mut ctr_auth);
+                self.stored_plain = None;
+                self.total_io_faults = self.total_io_faults.saturating_add(1);
+                self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
+                if paged_cap {
+                    sh.set_paged_anchor(self.durable_anchor);
+                    sh.mark_all_paged_dirty();
+                }
+                return Err(PersistError::Commit(e));
+            }
+            (hdr, self.tpm_nv_counter, next_delta, false)
+        } else if self.tpm_anchored {
+            // Steady-state anchored commit (Claude High 1):
+            // Write `IN_FLIGHT(c + 1)` to primary+mirror BEFORE advancing hardware TPM via
+            // `nv_increment_only`! Eliminates the 1-commit rollback slack behind `c_tpm`.
+            let next_ctr = match self.tpm_nv_counter.checked_add(1) {
+                Some(c) => c,
+                None => {
+                    zeroize_secret_bytes(&mut ctr_auth);
+                    return Err(PersistError::Commit(CommitError::BadLayout));
+                }
+            };
+            if let Err(e) = drv.ensure_started() {
+                zeroize_secret_bytes(&mut ctr_auth);
+                self.tpm_retries = self
+                    .tpm_retries
+                    .saturating_add(drv.retry_count().saturating_sub(retries_before));
                 self.stored_plain = None;
                 if paged_cap {
                     sh.set_paged_anchor(self.durable_anchor);
@@ -2471,17 +2982,154 @@ impl ShellStore {
                 }
                 return Err(PersistError::TpmAnchor(e));
             }
+            let hdr = build_in_flight_header(
+                boots,
+                seq,
+                &self.image,
+                &enc_digests,
+                Some(next_ctr),
+                0,
+                anchor_flags,
+                chain_prev_sha,
+            );
+            if let Err(e) = write_in_flight_commit_record(dev, &key, &self.layout, &hdr) {
+                zeroize_secret_bytes(&mut ctr_auth);
+                self.stored_plain = None;
+                self.total_io_faults = self.total_io_faults.saturating_add(1);
+                self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
+                if paged_cap {
+                    sh.set_paged_anchor(self.durable_anchor);
+                    sh.mark_all_paged_dirty();
+                }
+                return Err(PersistError::Commit(e));
+            }
+            let auth_slice: &[u8] = if self.tpm_counter_auth_hardened {
+                &ctr_auth
+            } else {
+                &[]
+            };
+            if let Err(e) =
+                drv.nv_increment_only(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR, auth_slice)
+            {
+                zeroize_secret_bytes(&mut ctr_auth);
+                self.tpm_retries = self
+                    .tpm_retries
+                    .saturating_add(drv.retry_count().saturating_sub(retries_before));
+                // `IN_FLIGHT(next_ctr)` is already on disk, so halt further writes until next boot recovers.
+                self.stored_plain = None;
+                self.faulted = true;
+                if paged_cap {
+                    sh.set_paged_anchor(self.durable_anchor);
+                    sh.mark_all_paged_dirty();
+                }
+                return Err(PersistError::TpmAnchor(e));
+            }
+            (hdr, next_ctr, 0u16, true)
+        } else {
+            // Initial anchor or operator re-anchor: the TPM's post-increment value on a used TPM
+            // (`counter_high_water`) is unknown until the first increment, so define (with hardened
+            // `TPMA_NV_AUTHWRITE` when absent) and increment+read first, then write `IN_FLIGHT`.
+            if let Err(e) = drv.ensure_started() {
+                zeroize_secret_bytes(&mut ctr_auth);
+                self.tpm_retries = self
+                    .tpm_retries
+                    .saturating_add(drv.retry_count().saturating_sub(retries_before));
+                self.stored_plain = None;
+                if paged_cap {
+                    sh.set_paged_anchor(self.durable_anchor);
+                    sh.mark_all_paged_dirty();
+                }
+                return Err(PersistError::TpmAnchor(e));
+            }
+            let auth_hardened = match drv
+                .probe_rollback_counter_info(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR)
+            {
+                Ok(info) if info.probe == crate::tpm::TpmCounterProbe::Undefined => {
+                    if let Err(e) = drv.nv_define_counter_with_auth(
+                        crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
+                        &ctr_auth,
+                    ) {
+                        zeroize_secret_bytes(&mut ctr_auth);
+                        self.tpm_retries = self
+                            .tpm_retries
+                            .saturating_add(drv.retry_count().saturating_sub(retries_before));
+                        self.stored_plain = None;
+                        if paged_cap {
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                        }
+                        return Err(PersistError::TpmAnchor(e));
+                    }
+                    true
+                }
+                Ok(info) => info.auth_hardened,
+                Err(e) => {
+                    zeroize_secret_bytes(&mut ctr_auth);
+                    self.tpm_retries = self
+                        .tpm_retries
+                        .saturating_add(drv.retry_count().saturating_sub(retries_before));
+                    self.stored_plain = None;
+                    if paged_cap {
+                        sh.set_paged_anchor(self.durable_anchor);
+                        sh.mark_all_paged_dirty();
+                    }
+                    return Err(PersistError::TpmAnchor(e));
+                }
+            };
+            self.tpm_counter_auth_hardened = auth_hardened;
+            let auth_slice: &[u8] = if auth_hardened { &ctr_auth } else { &[] };
+            let learned_ctr = match drv
+                .nv_increment_and_read(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR, auth_slice)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    zeroize_secret_bytes(&mut ctr_auth);
+                    self.tpm_retries = self
+                        .tpm_retries
+                        .saturating_add(drv.retry_count().saturating_sub(retries_before));
+                    self.stored_plain = None;
+                    if paged_cap {
+                        sh.set_paged_anchor(self.durable_anchor);
+                        sh.mark_all_paged_dirty();
+                    }
+                    return Err(PersistError::TpmAnchor(e));
+                }
+            };
+            let hdr = build_in_flight_header(
+                boots,
+                seq,
+                &self.image,
+                &enc_digests,
+                Some(learned_ctr),
+                0,
+                anchor_flags,
+                chain_prev_sha,
+            );
+            if let Err(e) = write_in_flight_commit_record(dev, &key, &self.layout, &hdr) {
+                zeroize_secret_bytes(&mut ctr_auth);
+                self.stored_plain = None;
+                self.total_io_faults = self.total_io_faults.saturating_add(1);
+                self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
+                if paged_cap {
+                    sh.set_paged_anchor(self.durable_anchor);
+                    sh.mark_all_paged_dirty();
+                }
+                return Err(PersistError::Commit(e));
+            }
+            (hdr, learned_ctr, 0u16, true)
         };
+        zeroize_secret_bytes(&mut ctr_auth);
+        self.tpm_retries = self
+            .tpm_retries
+            .saturating_add(drv.retry_count().saturating_sub(retries_before));
 
-        match finalize_staged_commit(
+        match install_primary_and_finalize(
             dev,
             &key,
             &self.layout,
-            boots,
-            seq,
             &self.image,
             &enc_digests,
-            Some(new_tpm_ctr),
+            &in_flight,
         ) {
             Ok(hdr) => {
                 self.commit_seq = seq;
@@ -2490,6 +3138,14 @@ impl ShellStore {
                 }
                 self.tpm_anchored = true;
                 self.tpm_nv_counter = new_tpm_ctr;
+                self.tpm_unanchored_delta = new_delta;
+                if did_increment {
+                    self.tpm_nv_increments = self.tpm_nv_increments.saturating_add(1);
+                    self.tpm_last_anchor_tick = now_ticks;
+                    self.tpm_boot_anchored = true;
+                }
+                self.total_commits = self.total_commits.saturating_add(1);
+                self.last_commit_sector_sha256 = hash_packed_commit_sector(&key, &hdr);
                 sh.commit_seq = seq;
                 if paged_cap {
                     self.durable_anchor = sh.paged_anchor();
@@ -2503,6 +3159,7 @@ impl ShellStore {
             }
             Err(e) => {
                 self.stored_plain = None;
+                self.total_io_faults = self.total_io_faults.saturating_add(1);
                 self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
                 if paged_cap {
                     sh.set_paged_anchor(self.durable_anchor);
@@ -2524,34 +3181,53 @@ impl ShellStore {
         reanchor_token: Option<&[u8; TPM_REANCHOR_TOKEN_LEN]>,
         primary_anchored: Option<AbCommitHeader>,
         any_anchored: Option<AbCommitHeader>,
+        commit_healed: bool,
     ) -> Result<BootReport, BootError> {
+        let retries_before = drv.retry_count();
         drv.ensure_started()
             .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
-        let probe = drv
-            .probe_rollback_counter(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR)
+        let probe_info = drv
+            .probe_rollback_counter_info(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR)
             .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
+        self.tpm_retries = self
+            .tpm_retries
+            .saturating_add(drv.retry_count().saturating_sub(retries_before));
+        let probe = probe_info.probe;
+        let mut ctr_auth = crate::tpm::derive_tpm_nv_counter_auth(&keys.seal);
 
-        match (probe, reanchor_token) {
+        let result = match (probe, reanchor_token) {
             (
                 crate::tpm::TpmCounterProbe::Undefined | crate::tpm::TpmCounterProbe::Unwritten,
                 Some(tok),
             ) => {
                 if !verify_tpm_reanchor_token(&keys.seal, 0, tok) {
-                    return Err(BootError::TpmAnchor(TpmBootFault::InvalidReanchorToken));
-                }
-                if probe == crate::tpm::TpmCounterProbe::Undefined {
-                    drv.nv_define_space(
-                        crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
-                        crate::tpm::TPM_NV_COUNTER_ATTRS,
-                        8,
+                    Err(BootError::TpmAnchor(TpmBootFault::InvalidReanchorToken))
+                } else {
+                    if probe == crate::tpm::TpmCounterProbe::Undefined {
+                        drv.nv_define_counter_with_auth(
+                            crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
+                            &ctr_auth,
+                        )
+                        .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
+                        self.tpm_counter_auth_hardened = true;
+                    } else {
+                        self.tpm_counter_auth_hardened = probe_info.auth_hardened;
+                    }
+                    self.min_commit_seq = 0;
+                    self.tpm_anchored = false;
+                    let report = self.boot(dev, sh, keys, counter_boots)?;
+                    self.commit_anchored_with_present_tpm(
+                        dev,
+                        sh,
+                        report.boots,
+                        drv,
+                        true,
+                        0,
+                        CommitAnchorReason::SecurityCritical,
                     )
-                    .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
-                }
-                self.min_commit_seq = 0;
-                let report = self.boot(dev, sh, keys, counter_boots)?;
-                self.commit_anchored_with_present_tpm(dev, sh, report.boots, drv, true)
                     .map_err(BootError::Persist)?;
-                Ok(report)
+                    Ok(report)
+                }
             }
             (
                 crate::tpm::TpmCounterProbe::Undefined | crate::tpm::TpmCounterProbe::Unwritten,
@@ -2561,76 +3237,141 @@ impl ShellStore {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
-                    return Err(BootError::TpmAnchor(
+                    Err(BootError::TpmAnchor(
                         TpmBootFault::CounterMissingOrUnanchored { tpm_counter: 0 },
-                    ));
-                }
-                if probe == crate::tpm::TpmCounterProbe::Undefined {
-                    drv.nv_define_space(
-                        crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
-                        crate::tpm::TPM_NV_COUNTER_ATTRS,
-                        8,
-                    )
-                    .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
-                }
-                let report = self.boot(dev, sh, keys, counter_boots)?;
-                if matches!(report.outcome, BootOutcome::Restored { .. }) {
-                    // Existing unanchored deployment upgrading onto a TPM: anchor immediately
-                    // with a single NV increment (no 64-step catch-up loop).
-                    self.commit_anchored_with_present_tpm(dev, sh, report.boots, drv, true)
+                    ))
+                } else {
+                    if probe == crate::tpm::TpmCounterProbe::Undefined {
+                        drv.nv_define_counter_with_auth(
+                            crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
+                            &ctr_auth,
+                        )
+                        .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
+                        self.tpm_counter_auth_hardened = true;
+                    } else {
+                        self.tpm_counter_auth_hardened = probe_info.auth_hardened;
+                    }
+                    let report = self.boot(dev, sh, keys, counter_boots)?;
+                    if matches!(report.outcome, BootOutcome::Restored { .. }) {
+                        // Existing unanchored deployment upgrading onto a TPM: anchor immediately
+                        // with a single NV increment (no 64-step catch-up loop).
+                        self.commit_anchored_with_present_tpm(
+                            dev,
+                            sh,
+                            report.boots,
+                            drv,
+                            true,
+                            0,
+                            CommitAnchorReason::Boot,
+                        )
                         .map_err(BootError::Persist)?;
+                    }
+                    Ok(report)
                 }
-                Ok(report)
             }
             (crate::tpm::TpmCounterProbe::Active(c_tpm), Some(tok)) => {
                 if !verify_tpm_reanchor_token(&keys.seal, c_tpm, tok) {
-                    return Err(BootError::TpmAnchor(TpmBootFault::InvalidReanchorToken));
-                }
-                self.min_commit_seq = 0;
-                let report = self.boot(dev, sh, keys, counter_boots)?;
-                self.commit_anchored_with_present_tpm(dev, sh, report.boots, drv, true)
+                    Err(BootError::TpmAnchor(TpmBootFault::InvalidReanchorToken))
+                } else {
+                    self.min_commit_seq = 0;
+                    self.tpm_anchored = false;
+                    self.tpm_counter_auth_hardened = probe_info.auth_hardened;
+                    let report = self.boot(dev, sh, keys, counter_boots)?;
+                    self.commit_anchored_with_present_tpm(
+                        dev,
+                        sh,
+                        report.boots,
+                        drv,
+                        true,
+                        0,
+                        CommitAnchorReason::SecurityCritical,
+                    )
                     .map_err(BootError::Persist)?;
-                Ok(report)
+                    Ok(report)
+                }
             }
             (crate::tpm::TpmCounterProbe::Active(c_tpm), None) => {
                 let Some(hdr) = primary_anchored else {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
+                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::TpmAnchor(
                         TpmBootFault::CounterMissingOrUnanchored { tpm_counter: c_tpm },
                     ));
                 };
-                let min_expected = c_tpm.saturating_sub(1);
-                if hdr.tpm_nv_counter < min_expected {
+                // Claude High 1: ZERO rollback slack behind `c_tpm`!
+                // Any disk with `hdr.tpm_nv_counter < c_tpm` is immediately refused as Rollback.
+                if hdr.tpm_nv_counter < c_tpm {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
+                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::Rollback {
                         found: hdr.tpm_nv_counter,
-                        min_expected,
+                        min_expected: c_tpm,
                     });
                 }
-                if hdr.tpm_nv_counter > c_tpm {
+                // Accept `c_tpm + 1` ONLY for an interrupted `AB_STATE_IN_FLIGHT` commit whose
+                // `IN_FLIGHT` record landed before `TPM2_NV_Increment` ran. Reject `QUIESCENT` at
+                // `c_tpm + 1` or anything `> c_tpm + 1` as `DiskAheadOfTpm`!
+                let needs_tpm_catchup = if hdr.tpm_nv_counter == c_tpm {
+                    false
+                } else if hdr.state == AB_STATE_IN_FLIGHT
+                    && c_tpm.checked_add(1) == Some(hdr.tpm_nv_counter)
+                {
+                    true
+                } else {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
+                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::TpmAnchor(TpmBootFault::DiskAheadOfTpm {
                         disk_counter: hdr.tpm_nv_counter,
                         tpm_counter: c_tpm,
                     }));
-                }
+                };
 
                 self.commit_seq = 0;
                 self.tpm_anchored = false;
                 self.tpm_nv_counter = 0;
+                self.tpm_counter_auth_hardened = probe_info.auth_hardened;
                 self.stored_plain = None;
                 self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                 self.paged.reset();
                 self.faulted = false;
+
+                if needs_tpm_catchup {
+                    // Prove a slot on disk matches `IN_FLIGHT(c_tpm + 1)` BEFORE advancing hardware TPM,
+                    // then advance TPM to `c_tpm + 1` BEFORE `recover_and_load` closes `QUIESCENT`!
+                    let has_matching_slot = self
+                        .verify_any_slot_matches_header(dev, &hdr)
+                        .map_err(BootError::Io)?;
+                    if !has_matching_slot {
+                        self.paged.reset();
+                        self.durable_anchor = crate::paged_store::PagedAnchor::zero();
+                        reset_shell(sh, keys, counter_boots);
+                        zeroize_secret_bytes(&mut ctr_auth);
+                        return Err(BootError::Io(IoFault::DeviceError));
+                    }
+                    let auth_slice: &[u8] = if probe_info.auth_hardened {
+                        &ctr_auth
+                    } else {
+                        &[]
+                    };
+                    let retries_cu = drv.retry_count();
+                    let inc_res =
+                        drv.nv_increment_only(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR, auth_slice);
+                    self.tpm_retries = self
+                        .tpm_retries
+                        .saturating_add(drv.retry_count().saturating_sub(retries_cu));
+                    inc_res
+                        .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
+                    self.tpm_nv_increments = self.tpm_nv_increments.saturating_add(1);
+                }
+
                 let layout = self.layout;
                 let paged_cap = self.supports_paged_for(dev);
-                let max_logical = self.max_logical_for(dev);
 
                 // Recovery closes an interrupted commit by rewriting its record
                 // as QUIESCENT. The record it reports then differs from the one
@@ -2649,6 +3390,7 @@ impl ShellStore {
                             self.paged.reset();
                             self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                             reset_shell(sh, keys, counter_boots);
+                            zeroize_secret_bytes(&mut ctr_auth);
                             return Err(BootError::Io(IoFault::DeviceError));
                         }
                         Err(e) => {
@@ -2657,10 +3399,12 @@ impl ShellStore {
                                 self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                                 reset_shell(sh, keys, counter_boots);
                             }
+                            zeroize_secret_bytes(&mut ctr_auth);
                             return Err(e);
                         }
                     };
 
+                let max_logical = self.max_logical_for(dev);
                 if hdr.commit_seq < self.min_commit_seq {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
@@ -2670,6 +3414,7 @@ impl ShellStore {
                         sh.set_paged_max_logical(max_logical);
                         sh.mark_all_paged_dirty();
                     }
+                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::Rollback {
                         found: hdr.commit_seq,
                         min_expected: self.min_commit_seq,
@@ -2682,16 +3427,24 @@ impl ShellStore {
                     )
                 {
                     if let Some(fault) = recovery.repair_fault {
+                        zeroize_secret_bytes(&mut ctr_auth);
                         return Err(BootError::Io(fault));
                     }
                 }
 
+                if commit_healed && recovery.repair_fault.is_none() {
+                    self.commit_mirror_heals = self.commit_mirror_heals.saturating_add(1);
+                }
                 self.commit_seq = hdr.commit_seq;
                 if self.commit_seq > self.min_commit_seq {
                     self.min_commit_seq = self.commit_seq;
                 }
                 self.tpm_anchored = true;
                 self.tpm_nv_counter = hdr.tpm_nv_counter;
+                self.tpm_unanchored_delta = hdr.unanchored_delta;
+                self.tpm_boot_anchored = false;
+                let final_hdr = recovery.commit.unwrap_or(hdr);
+                self.last_commit_sector_sha256 = hash_packed_commit_sector(&keys.seal, &final_hdr);
                 sh.commit_seq = hdr.commit_seq;
                 self.stored_plain = Some(self.image.digests());
                 if quarantine_present(dev, self.quarantine_lba).map_err(BootError::Io)? {
@@ -2710,7 +3463,9 @@ impl ShellStore {
                     boots,
                 })
             }
-        }
+        };
+        zeroize_secret_bytes(&mut ctr_auth);
+        result
     }
 
     /// Boot the store while enforcing hardware TPM 2.0 NV monotonic anti-rollback anchoring (`0x0150_0010`).
@@ -2729,24 +3484,25 @@ impl ShellStore {
         if !quarantine_fits(&self.layout, self.quarantine_lba, dev.capacity_sectors()) {
             return Err(BootError::BadLayout);
         }
-        let (primary_anchored, any_anchored) =
+        let (primary_anchored, any_anchored, commit_healed) =
             self.peek_anchored_commit_headers(dev, &keys.seal)?;
 
-        if let Some(drv) = tpm {
-            if drv.probe_did_vid().is_some() {
-                let res = self.boot_with_present_tpm(
-                    dev,
-                    sh,
-                    keys,
-                    counter_boots,
-                    drv,
-                    reanchor_token,
-                    primary_anchored,
-                    any_anchored,
-                );
-                let _ = drv.relinquish_locality_0();
-                return res;
-            }
+        if let Some(drv) = tpm
+            && drv.probe_did_vid().is_some()
+        {
+            let res = self.boot_with_present_tpm(
+                dev,
+                sh,
+                keys,
+                counter_boots,
+                drv,
+                reanchor_token,
+                primary_anchored,
+                any_anchored,
+                commit_healed,
+            );
+            drv.relinquish_locality_0();
+            return res;
         }
         if any_anchored.is_some() || reanchor_token.is_some() {
             self.paged.reset();
@@ -2754,7 +3510,42 @@ impl ShellStore {
             reset_shell(sh, keys, counter_boots);
             return Err(BootError::TpmAnchor(TpmBootFault::AnchoredDiskMissingTpm));
         }
-        self.boot(dev, sh, keys, counter_boots)
+        let rep = self.boot(dev, sh, keys, counter_boots)?;
+        if commit_healed {
+            self.commit_mirror_heals = self.commit_mirror_heals.saturating_add(1);
+        }
+        Ok(rep)
+    }
+
+    /// Commit `sh` to `dev` honoring [`TpmAnchorPolicy`] and `reason` (Claude High 2).
+    pub fn commit_with_tpm_reason<D: SectorIo, B: crate::tpm::TpmTisBus>(
+        &mut self,
+        dev: &mut D,
+        sh: &mut OsShell,
+        boots: u64,
+        tpm: Option<&mut crate::tpm::TpmTisDriver<B>>,
+        now_ticks: u64,
+        reason: CommitAnchorReason,
+    ) -> Result<Committed, PersistError> {
+        if let Some(drv) = tpm
+            && drv.probe_did_vid().is_some()
+        {
+            let res = self.commit_anchored_with_present_tpm(
+                dev,
+                sh,
+                boots,
+                drv,
+                false,
+                now_ticks,
+                reason,
+            );
+            drv.relinquish_locality_0();
+            return res;
+        }
+        if self.tpm_anchored {
+            return Err(PersistError::TpmAnchor(cuttle_contracts::TpmError::BadTag));
+        }
+        self.commit(dev, sh, boots)
     }
 
     /// Commit `sh` to `dev` and advance the hardware TPM 2.0 NV anti-rollback anchor (`0x0150_0010`) when present.
@@ -2765,17 +3556,7 @@ impl ShellStore {
         boots: u64,
         tpm: Option<&mut crate::tpm::TpmTisDriver<B>>,
     ) -> Result<Committed, PersistError> {
-        if let Some(drv) = tpm {
-            if drv.probe_did_vid().is_some() {
-                let res = self.commit_anchored_with_present_tpm(dev, sh, boots, drv, false);
-                let _ = drv.relinquish_locality_0();
-                return res;
-            }
-        }
-        if self.tpm_anchored {
-            return Err(PersistError::TpmAnchor(cuttle_contracts::TpmError::BadTag));
-        }
-        self.commit(dev, sh, boots)
+        self.commit_with_tpm_reason(dev, sh, boots, tpm, 0, CommitAnchorReason::Normal)
     }
 }
 
@@ -3023,23 +3804,10 @@ fn inspect_layout_readonly<D: SectorIo>(
         any_nonzero: false,
         read_fault: None,
     };
-    let mut commit_sec = [0u8; SECTOR_BYTES];
-    let hdr = match dev.read_sector(layout.commit_lba, &mut commit_sec) {
-        Ok(()) => {
-            found.any_nonzero |= sector_has_nonzero(&commit_sec);
-            if is_seal_key_set(seal_key) {
-                verify_ab_commit_sector(seal_key, &commit_sec).filter(|h| {
-                    h.format_version == AB_FORMAT_V2 || h.format_version == AB_FORMAT_V3
-                })
-            } else {
-                None
-            }
-        }
-        Err(fault) => {
-            found.read_fault = Some(fault);
-            None
-        }
-    };
+    let pair = read_commit_pair(dev, seal_key, layout);
+    found.any_nonzero |= pair.any_nonzero;
+    found.read_fault = pair.read_fault;
+    let hdr = pair.selected;
 
     let mut authenticated = false;
     for base in [layout.primary_lba, layout.shadow_lba] {
@@ -3598,31 +4366,42 @@ mod tests {
     #[test]
     fn layout_rejects_overlap_and_out_of_range() {
         assert!(LAYOUT.is_valid_for(2048));
-        // Commit sector is the last sector the layout touches (`1149`).
-        assert!(LAYOUT.is_valid_for(1150));
-        assert!(!LAYOUT.is_valid_for(1149));
+        // Mirror commit sector is the last sector the layout touches (`1150`).
+        assert!(LAYOUT.is_valid_for(1151));
+        assert!(!LAYOUT.is_valid_for(1150));
         let overlapping_slots = StoreLayout {
             primary_lba: 100,
             shadow_lba: 110,
             commit_lba: 200,
+            commit_mirror_lba: 201,
         };
         assert!(!overlapping_slots.is_valid_for(2048));
         let commit_inside_primary = StoreLayout {
             primary_lba: 100,
             shadow_lba: 200,
             commit_lba: 110,
+            commit_mirror_lba: 300,
         };
         assert!(!commit_inside_primary.is_valid_for(2048));
         let commit_inside_shadow = StoreLayout {
             primary_lba: 100,
             shadow_lba: 200,
             commit_lba: 225,
+            commit_mirror_lba: 300,
         };
         assert!(!commit_inside_shadow.is_valid_for(2048));
+        let mirror_inside_shadow = StoreLayout {
+            primary_lba: 100,
+            shadow_lba: 200,
+            commit_lba: 300,
+            commit_mirror_lba: 225,
+        };
+        assert!(!mirror_inside_shadow.is_valid_for(2048));
         let wraps = StoreLayout {
             primary_lba: u64::MAX - 3,
             shadow_lba: 0,
             commit_lba: 500,
+            commit_mirror_lba: 501,
         };
         assert!(!wraps.is_valid_for(u64::MAX));
     }
@@ -3898,10 +4677,22 @@ mod tests {
 
     #[test]
     fn damaged_commit_record_falls_back_to_unjournaled_primary() {
+        // Damaging only the primary commit sector now self-heals from the mirror (Claude Medium 4).
         let mut disk = disk_with_gen1();
         disk.poke(LAYOUT.commit_lba, |s| s[40] ^= 0x10);
         let (r, out) = recover_image(&mut disk);
-        let r = r.expect("recover");
+        let r = r.expect("recover from mirror");
+        assert_eq!(r.source, RecoverySource::Primary);
+        assert!(r.commit.is_some());
+        assert!(same(&out, &image(1)));
+        assert_eq!(disk.peek(LAYOUT.commit_lba), disk.peek(LAYOUT.commit_mirror_lba));
+
+        // Damaging BOTH primary and mirror commit sectors falls back to unjournaled primary.
+        let mut disk = disk_with_gen1();
+        disk.poke(LAYOUT.commit_lba, |s| s[40] ^= 0x10);
+        disk.poke(LAYOUT.commit_mirror_lba, |s| s[40] ^= 0x10);
+        let (r, out) = recover_image(&mut disk);
+        let r = r.expect("recover unjournaled");
         assert_eq!(r.source, RecoverySource::Unjournaled);
         assert_eq!(r.commit, None);
         // The primary slot is handed back for the caller to authenticate.
@@ -3990,13 +4781,13 @@ mod tests {
                 "op {at}: recovered a mixture"
             );
         }
-        // Every sector of both slots plus both commit-record writes.
-        assert_eq!(caught, 2 * STATE_IMAGE_SECTORS + 2);
-        // And the commit uses exactly the four documented flush barriers.
+        // Every sector of both slots plus primary+mirror writes for both IN_FLIGHT and QUIESCENT commit records.
+        assert_eq!(caught, 2 * STATE_IMAGE_SECTORS + 4);
+        // And the commit uses exactly the six flush barriers (stage + primary/mirror IN_FLIGHT + install + primary/mirror QUIESCENT).
         let mut counting = disk_with_gen1();
         let before = counting.flushes;
         commit(&mut counting, &key(), &LAYOUT, 2, 2, &gen2).expect("commit");
-        assert_eq!(counting.flushes - before, 4);
+        assert_eq!(counting.flushes - before, 6);
     }
 
     #[test]
@@ -4024,9 +4815,9 @@ mod tests {
     fn refused_repair_is_reported_but_the_recovered_image_is_still_valid() {
         let mut disk = disk_with_gen1();
         disk.poke(LAYOUT.primary_lba + 1, |s| s[0] ^= 0x80);
-        // 1 commit read + 26 primary reads + 26 shadow reads, then the first
+        // 2 commit reads (primary + mirror) + 53 primary reads + 53 shadow reads, then the first
         // repair write.
-        disk.io_error_at = Some(1 + 2 * STATE_IMAGE_SECTORS);
+        disk.io_error_at = Some(2 + 2 * STATE_IMAGE_SECTORS);
         let (r, out) = recover_image(&mut disk);
         let r = r.expect("recover");
         assert_eq!(r.source, RecoverySource::ShadowHeal);
@@ -4056,11 +4847,20 @@ mod tests {
         let r = r.expect("shadow sector unreadable");
         assert_eq!(r.source, RecoverySource::Primary);
         assert!(same(&out, &gen1));
-        // Commit sector: falls back to the caller's seal checks.
+        // Single commit sector unreadable: recovers via mirror and heals the bad sector.
         let mut disk = disk_with_gen1();
         disk.unreadable.push(LAYOUT.commit_lba);
         let (r, out) = recover_image(&mut disk);
         let r = r.expect("commit sector unreadable");
+        assert_eq!(r.source, RecoverySource::Primary);
+        assert!(same(&out, &gen1));
+        assert!(disk.unreadable.is_empty(), "commit mirror must heal unreadable primary commit sector");
+        // Both commit sectors unreadable: falls back to the caller's seal checks.
+        let mut disk = disk_with_gen1();
+        disk.unreadable.push(LAYOUT.commit_lba);
+        disk.unreadable.push(LAYOUT.commit_mirror_lba);
+        let (r, out) = recover_image(&mut disk);
+        let r = r.expect("both commit sectors unreadable");
         assert_eq!(r.source, RecoverySource::Unjournaled);
         assert!(same(&out, &gen1));
         // Both slots unreadable with a valid record: nothing to return.
@@ -4230,24 +5030,25 @@ mod tests {
             primary_lba: high_base,
             shadow_lba: high_base + 64,
             commit_lba: high_base + 128,
+            commit_mirror_lba: high_base + 129,
         };
         let mut batch_disk = BatchSparseDisk::new(1u64 << 32, 64);
         let img1 = image(7);
         commit(&mut batch_disk, &key(), &high_layout, 3, 1, &img1).expect("LBA48 batched commit");
 
-        // Unbatched single-sector commit needed 220 device commands (4*53 + 8).
-        // With batched slot writes and chunked read-back, a full 4-barrier commit
-        // must take at most 24 device commands (2 slot writes + 14 read-back chunks
-        // + 2 commit writes + 2 commit reads + 4 flushes).
+        // Unbatched single-sector commit needed >220 device commands.
+        // With batched slot writes and chunked read-back, a full dual-commit 6-barrier commit
+        // must take at most 30 device commands (2 slot writes + 14 read-back chunks
+        // + 4 commit writes + 4 commit reads + 6 flushes).
         assert!(
-            batch_disk.total_cmds() <= 24,
-            "expected batched commit <= 24 device commands, got {} (reads={} writes={} flushes={})",
+            batch_disk.total_cmds() <= 30,
+            "expected batched commit <= 30 device commands, got {} (reads={} writes={} flushes={})",
             batch_disk.total_cmds(),
             batch_disk.read_cmds,
             batch_disk.write_cmds,
             batch_disk.flush_cmds,
         );
-        assert_eq!(batch_disk.flush_cmds, 4);
+        assert_eq!(batch_disk.flush_cmds, 6);
 
         // 2. Equivalence against single-sector MemDisk at standard layout.
         let mut mem_disk = MemDisk::new(DISK_SECTORS);
@@ -4661,6 +5462,7 @@ mod node_tests {
                 }
                 if wipe_commit {
                     d.poke(AHCI_STATE_LAYOUT.commit_lba, |s| *s = [0u8; SECTOR_BYTES]);
+                    d.poke(AHCI_STATE_LAYOUT.commit_mirror_lba, |s| *s = [0u8; SECTOR_BYTES]);
                 }
                 let (report, _, _) = boot(&mut d, &keys(), 2);
                 assert_eq!(
@@ -4674,8 +5476,29 @@ mod node_tests {
 
     #[test]
     fn lost_commit_record_restores_from_the_sealed_partitions_and_rejournals() {
+        // Wiping only the primary commit sector now self-heals from the mirror commit sector.
         let mut disk = disk_with_one();
         disk.poke(AHCI_STATE_LAYOUT.commit_lba, |s| *s = [0u8; SECTOR_BYTES]);
+        let (report, mut sh, _) = boot(&mut disk, &keys(), 2);
+        match report.outcome {
+            BootOutcome::Restored {
+                source, recommitted, ..
+            } => {
+                assert_eq!(source, RecoverySource::Primary);
+                assert!(!recommitted);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(generation(&mut sh), "one");
+        assert_eq!(
+            disk.peek(AHCI_STATE_LAYOUT.commit_lba),
+            disk.peek(AHCI_STATE_LAYOUT.commit_mirror_lba)
+        );
+
+        // Wiping BOTH primary and mirror commit sectors restores from the sealed partitions and re-journals.
+        let mut disk = disk_with_one();
+        disk.poke(AHCI_STATE_LAYOUT.commit_lba, |s| *s = [0u8; SECTOR_BYTES]);
+        disk.poke(AHCI_STATE_LAYOUT.commit_mirror_lba, |s| *s = [0u8; SECTOR_BYTES]);
         let (report, mut sh, _) = boot(&mut disk, &keys(), 2);
         match report.outcome {
             BootOutcome::Restored {
@@ -4702,6 +5525,7 @@ mod node_tests {
         // seals are enough.
         let mut disk = disk_with_one();
         disk.poke(AHCI_STATE_LAYOUT.commit_lba, |s| *s = [0u8; SECTOR_BYTES]);
+        disk.poke(AHCI_STATE_LAYOUT.commit_mirror_lba, |s| *s = [0u8; SECTOR_BYTES]);
         disk.poke(AHCI_STATE_LAYOUT.primary_lba + 5, |s| s[17] ^= 1);
         let (report, mut sh, _) = boot(&mut disk, &keys(), 2);
         assert!(matches!(report.outcome, BootOutcome::Restored { .. }), "{:?}", report.outcome);
@@ -5077,7 +5901,7 @@ mod node_tests {
         for (l, sec) in before.iter().enumerate() {
             wiped.poke(l as u64, |s| *s = *sec);
         }
-        for l in AHCI_STATE_LAYOUT.primary_lba..=AHCI_STATE_LAYOUT.commit_lba {
+        for l in AHCI_STATE_LAYOUT.primary_lba..=AHCI_STATE_LAYOUT.commit_mirror_lba {
             wiped.poke(l, |s| *s = [0u8; SECTOR_BYTES]);
         }
         let wiped_before = snapshot(&wiped);
@@ -6064,19 +6888,125 @@ mod node_tests {
         st2.commit_with_tpm(&mut disk, &mut sh2, 2, Some(&mut tpm))
             .unwrap();
         assert_eq!(tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(), 500_003);
+        let snap_3: Vec<[u8; SECTOR_BYTES]> =
+            (0..4096).map(|l| disk.peek(l as u64)).collect();
 
-        // Simulate power loss immediately after `TPM2_NV_Increment` (`500_004`) before disk write (`500_003`):
-        // boot MUST accept 1-behind (`500_003 == 500_004 - 1`).
-        assert_eq!(
-            tpm.nv_increment_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(),
-            500_004
+        // Hardened rollback counter refuses empty-auth NV_Increment (Claude Medium 2).
+        assert!(
+            tpm.nv_increment_counter(TPM_NV_INDEX_ROLLBACK_CTR).is_err(),
+            "hardened rollback counter must refuse empty-auth increment"
         );
+
+        // Claude High 1: steady-state commit writes `IN_FLIGHT(500_004)` BEFORE advancing TPM.
+        // Simulate power loss after `IN_FLIGHT(500_004)` lands on primary commit sector (`commit_lba`)
+        // before `nv_increment_only` executes (TPM stays at `500_003`): boot MUST roll forward `v4`
+        // AND advance TPM to `500_004`!
+        let _ = run(&mut sh2, "append /var/ver.txt v4");
+        let auth = crate::tpm::derive_tpm_nv_counter_auth(&keys().seal);
+        let mut inflight_cut_hit = false;
+        let ops_v4 = {
+            let mut probe_disk = MemDisk::new(4096);
+            for (i, s) in snap_3.iter().enumerate() {
+                probe_disk.poke(i as u64, |dst| *dst = *s);
+            }
+            let mut probe_bus = MemTpmTisBus::new();
+            probe_bus.set_counter_high_water(500_002);
+            let mut probe_tpm = TpmTisDriver::new(probe_bus);
+            probe_tpm.startup(TPM_SU_CLEAR).unwrap();
+            probe_tpm
+                .nv_define_counter_with_auth(TPM_NV_INDEX_ROLLBACK_CTR, &auth)
+                .unwrap();
+            assert_eq!(
+                probe_tpm
+                    .nv_increment_and_read(TPM_NV_INDEX_ROLLBACK_CTR, &auth)
+                    .unwrap(),
+                500_003
+            );
+            let mut p_st = store();
+            let mut p_sh = Box::new(OsShell::empty());
+            p_st.boot_with_tpm(&mut probe_disk, &mut p_sh, &keys(), 3, Some(&mut probe_tpm), None)
+                .unwrap();
+            let _ = run(&mut p_sh, "append /var/ver.txt v4");
+            probe_disk.ops = 0;
+            p_st.commit_with_tpm(&mut probe_disk, &mut p_sh, 3, Some(&mut probe_tpm))
+                .unwrap();
+            probe_disk.ops
+        };
+        for cut in 1..ops_v4 {
+            let mut c_disk = MemDisk::new(4096);
+            for (i, s) in snap_3.iter().enumerate() {
+                c_disk.poke(i as u64, |dst| *dst = *s);
+            }
+            let mut c_bus = MemTpmTisBus::new();
+            c_bus.set_counter_high_water(500_002);
+            let mut c_tpm = TpmTisDriver::new(c_bus);
+            c_tpm.startup(TPM_SU_CLEAR).unwrap();
+            c_tpm
+                .nv_define_counter_with_auth(TPM_NV_INDEX_ROLLBACK_CTR, &auth)
+                .unwrap();
+            assert_eq!(
+                c_tpm
+                    .nv_increment_and_read(TPM_NV_INDEX_ROLLBACK_CTR, &auth)
+                    .unwrap(),
+                500_003
+            );
+            let mut c_st = store();
+            let mut c_sh = Box::new(OsShell::empty());
+            c_st.boot_with_tpm(&mut c_disk, &mut c_sh, &keys(), 3, Some(&mut c_tpm), None)
+                .unwrap();
+            let _ = run(&mut c_sh, "append /var/ver.txt v4");
+            c_disk.ops = 0;
+            c_disk.power_cut_at = Some(cut);
+            let _ = c_st.commit_with_tpm(&mut c_disk, &mut c_sh, 3, Some(&mut c_tpm));
+            c_disk.reboot();
+            if c_tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap() == 500_003 {
+                if let Some(hdr) = verify_ab_commit_sector(
+                    &keys().seal,
+                    &c_disk.peek(AHCI_STATE_LAYOUT.commit_lba),
+                ) {
+                    if hdr.state == AB_STATE_IN_FLIGHT && hdr.tpm_nv_counter == 500_004 {
+                        inflight_cut_hit = true;
+                        c_tpm.startup(TPM_SU_CLEAR).unwrap();
+                        let mut r_st = store();
+                        let mut r_sh = Box::new(OsShell::empty());
+                        r_st.boot_with_tpm(&mut c_disk, &mut r_sh, &keys(), 4, Some(&mut c_tpm), None)
+                            .expect("IN_FLIGHT(c+1) before TPM increment must recover and catch up TPM");
+                        assert_eq!(
+                            c_tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(),
+                            500_004
+                        );
+                        assert_eq!(run(&mut r_sh, "cat /var/ver.txt"), "v1\nv2\nv3\nv4\n");
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            inflight_cut_hit,
+            "power-cut sweep must hit IN_FLIGHT(500_004) before TPM increment"
+        );
+
+        // Advance live `tpm` to `500_004` via normal commit of `v4`.
+        st2.commit_with_tpm(&mut disk, &mut sh2, 2, Some(&mut tpm))
+            .unwrap();
+        assert_eq!(tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(), 500_004);
         tpm.startup(TPM_SU_CLEAR).unwrap();
+
+        // Claude High 1: zero-slack rollback enforcement — replaying `snap_3` (`500_003`, just ONE
+        // commit old vs TPM `500_004`) MUST be immediately rejected!
+        let mut stale_one = MemDisk::new(4096);
+        for (i, s) in snap_3.iter().enumerate() {
+            stale_one.poke(i as u64, |dst| *dst = *s);
+        }
         let mut st3 = store();
         let mut sh3 = Box::new(OsShell::empty());
-        st3.boot_with_tpm(&mut disk, &mut sh3, &keys(), 3, Some(&mut tpm), None)
-            .expect("1-behind crash window must recover cleanly");
-        assert_eq!(run(&mut sh3, "cat /var/ver.txt"), "v1\nv2\nv3\n");
+        assert_eq!(
+            st3.boot_with_tpm(&mut stale_one, &mut sh3, &keys(), 3, Some(&mut tpm), None),
+            Err(BootError::Rollback {
+                found: 500_003,
+                min_expected: 500_004,
+            })
+        );
 
         // Replaying `snap_1` (`tpm_nv_counter = 500_001` vs TPM `500_004`) MUST fail with `Rollback`!
         let mut rolled_disk = MemDisk::new(4096);
@@ -6089,7 +7019,7 @@ mod node_tests {
             st_rb.boot_with_tpm(&mut rolled_disk, &mut sh_rb, &keys(), 4, Some(&mut tpm), None),
             Err(BootError::Rollback {
                 found: 500_001,
-                min_expected: 500_003,
+                min_expected: 500_004,
             })
         );
 
@@ -6666,13 +7596,12 @@ mod node_tests {
         }
     }
 
-    /// The page-store layout is chosen from the size of the disk, not from
-    /// what the disk holds. A store written on a disk under 8 MiB is therefore
-    /// not found once the same contents sit on a larger disk (a grown volume,
-    /// or an image restored onto a bigger device). There is no migration yet.
-    /// This pins what keeps that safe meanwhile: the node stops instead of
-    /// starting over, it writes nothing, and the same contents on a disk of
-    /// the original size still hold everything.
+    /// Claude Medium 3: `PagedBlockStore` now reads the on-disk superblock FIRST on boot instead of
+    /// inferring layout solely from device capacity. Moving a 4 MiB `v1` page store onto an 8 MiB+
+    /// disk now boots cleanly as `v1` without data loss, stays `v1` until an explicit
+    /// `migrate_and_grow`, and migrates cleanly into `v2` (`1024` logical pages) when requested.
+    /// Conversely, moving a `v2` store onto a shrunk disk that cannot fit its pool is STILL refused
+    /// untouched without writing a single byte.
     #[test]
     fn a_page_store_moved_to_a_disk_past_8_mib_is_refused_untouched_not_started_over() {
         const SMALL: usize = 8192;
@@ -6689,29 +7618,572 @@ mod node_tests {
             let sec = small.peek(lba);
             grown.poke(lba, |d| *d = sec);
         }
-        let before: Vec<[u8; SECTOR_BYTES]> = (0..GROWN as u64).map(|l| grown.peek(l)).collect();
 
-        let mut sh2 = Box::new(OsShell::empty());
-        let mut st2 = store();
-        let err = st2
-            .boot(&mut grown, &mut sh2, &keys(), 2)
-            .expect_err("a store in the small-disk layout is not readable on the larger disk");
-        assert!(matches!(err, BootError::PagedStore(_)), "{err:?}");
-        let after: Vec<[u8; SECTOR_BYTES]> = (0..GROWN as u64).map(|l| grown.peek(l)).collect();
-        assert!(before == after, "the refused boot wrote to the disk");
+        // 1. Booting the 4 MiB `v1` image on an 8 MiB grown disk succeeds seamlessly as `v1`!
+        let (rep_grown, mut sh2, mut st2) = boot(&mut grown, &keys(), 2);
+        assert!(
+            matches!(rep_grown.outcome, BootOutcome::Restored { .. }),
+            "{:?}",
+            rep_grown.outcome
+        );
+        assert_eq!(generation(&mut sh2), "before-grow");
+        assert_eq!(st2.paged_store().active_layout_version(), 1);
+        assert_eq!(st2.paged_store().active_max_logical(GROWN as u64), 256);
 
-        let mut back = MemDisk::new(SMALL);
+        // 2. Explicit online migration promotes `v1 -> v2` cleanly on the 8 MiB grown disk (`883` pages;
+        //    12 MiB reaches the full `1,024`-page v2 ceiling).
+        let migrated = st2
+            .migrate_and_grow(&mut grown, &mut sh2, 2)
+            .expect("migrate_and_grow v1->v2");
+        assert!(matches!(migrated, Committed::Written { .. }), "{migrated:?}");
+        assert_eq!(st2.paged_store().active_layout_version(), 2);
+        assert_eq!(
+            st2.paged_store().active_max_logical(GROWN as u64),
+            crate::paged_store::PagedBlockStore::max_logical_pages_for_sectors(GROWN as u64)
+        );
+        assert_eq!(st2.paged_store().active_max_logical(GROWN as u64), 883);
+        grown.reboot();
+        let (rep_v2, mut sh_v2, _) = boot(&mut grown, &keys(), 3);
+        assert!(matches!(rep_v2.outcome, BootOutcome::Restored { .. }));
+        assert_eq!(generation(&mut sh_v2), "before-grow");
+
+        // 3. Moving the migrated `v2` store onto a shrunk disk smaller than its pool STILL fails
+        //    closed untouched (zero disk writes).
+        let mut shrunk = MemDisk::new(SMALL);
         for lba in 0..SMALL as u64 {
             let sec = grown.peek(lba);
-            back.poke(lba, |d| *d = sec);
+            shrunk.poke(lba, |d| *d = sec);
         }
-        let (report, mut sh3, _) = boot(&mut back, &keys(), 3);
+        let before_shrunk: Vec<[u8; SECTOR_BYTES]> =
+            (0..SMALL as u64).map(|l| shrunk.peek(l)).collect();
+        let mut sh3 = Box::new(OsShell::empty());
+        let mut st3 = store();
+        let err = st3
+            .boot(&mut shrunk, &mut sh3, &keys(), 4)
+            .expect_err("a v2 store moved onto a smaller disk must be refused untouched");
+        assert!(matches!(err, BootError::PagedStore(_)), "{err:?}");
+        let after_shrunk: Vec<[u8; SECTOR_BYTES]> =
+            (0..SMALL as u64).map(|l| shrunk.peek(l)).collect();
+        assert!(before_shrunk == after_shrunk, "the refused boot wrote to the shrunk disk");
+    }
+
+    #[test]
+    fn high1_two_commit_tpm_power_cut_sweep_and_immediate_old_image_refusal() {
+        use crate::tpm::{MemTpmTisBus, TpmTisDriver, TPM_NV_INDEX_ROLLBACK_CTR};
+        use cuttle_contracts::TPM_SU_CLEAR;
+
+        // Establish gen1 on a TPM-anchored node.
+        let base_state = || {
+            let mut tpm = TpmTisDriver::new(MemTpmTisBus::new());
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut disk = MemDisk::new(4096);
+            let mut st = store();
+            let mut sh = Box::new(OsShell::empty());
+            st.boot_with_tpm(&mut disk, &mut sh, &keys(), 1, Some(&mut tpm), None)
+                .unwrap();
+            apply_generation(&mut sh, "gen1");
+            st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                .unwrap();
+            let snap_gen1: Vec<[u8; SECTOR_BYTES]> =
+                (0..4096).map(|l| disk.peek(l as u64)).collect();
+            (tpm, disk, st, sh, snap_gen1)
+        };
+
+        // Measure ops for two consecutive commits (`gen1 -> gen2 -> gen3`).
+        let (ops_c2, ops_c3) = {
+            let (mut tpm, mut disk, mut st, mut sh, _) = base_state();
+            apply_generation(&mut sh, "gen2");
+            disk.ops = 0;
+            st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                .unwrap();
+            let o2 = disk.ops;
+            apply_generation(&mut sh, "gen3");
+            disk.ops = 0;
+            st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                .unwrap();
+            let o3 = disk.ops;
+            (o2, o3)
+        };
+
+        // 1. Power-cut sweep across BOTH consecutive commits (gen1->gen2 AND gen2->gen3).
+        let (mut saw_g1, mut saw_g2_from_c2, mut saw_g2_from_c3, mut saw_g3) = (0, 0, 0, 0);
+        for cut in 0..ops_c2 {
+            let (mut tpm, mut disk, mut st, mut sh, _) = base_state();
+            apply_generation(&mut sh, "gen2");
+            disk.ops = 0;
+            disk.cache_loss = if cut % 2 == 0 {
+                CacheLoss::DropAll
+            } else {
+                CacheLoss::Random(0x1111_0000 ^ cut as u64)
+            };
+            disk.power_cut_at = Some(cut);
+            let _ = st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm));
+            disk.reboot();
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut st_r = store();
+            let mut sh_r = Box::new(OsShell::empty());
+            st_r.boot_with_tpm(&mut disk, &mut sh_r, &keys(), 2, Some(&mut tpm), None)
+                .unwrap_or_else(|e| panic!("commit #2 cut {cut}/{ops_c2} failed recovery: {e:?}"));
+            match generation(&mut sh_r).as_str() {
+                "gen1" => saw_g1 += 1,
+                "gen2" => saw_g2_from_c2 += 1,
+                other => panic!("commit #2 cut {cut}: unexpected gen {other}"),
+            }
+        }
+        for cut in 0..ops_c3 {
+            let (mut tpm, mut disk, mut st, mut sh, _) = base_state();
+            apply_generation(&mut sh, "gen2");
+            st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                .unwrap();
+            apply_generation(&mut sh, "gen3");
+            disk.ops = 0;
+            disk.cache_loss = if cut % 2 == 0 {
+                CacheLoss::DropAll
+            } else {
+                CacheLoss::Random(0x2222_0000 ^ cut as u64)
+            };
+            disk.power_cut_at = Some(cut);
+            let _ = st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm));
+            disk.reboot();
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut st_r = store();
+            let mut sh_r = Box::new(OsShell::empty());
+            st_r.boot_with_tpm(&mut disk, &mut sh_r, &keys(), 2, Some(&mut tpm), None)
+                .unwrap_or_else(|e| panic!("commit #3 cut {cut}/{ops_c3} failed recovery: {e:?}"));
+            match generation(&mut sh_r).as_str() {
+                "gen2" => saw_g2_from_c3 += 1,
+                "gen3" => saw_g3 += 1,
+                other => panic!("commit #3 cut {cut}: unexpected gen {other}"),
+            }
+        }
         assert!(
-            matches!(report.outcome, BootOutcome::Restored { .. }),
-            "{:?}",
-            report.outcome
+            saw_g1 > 0 && saw_g2_from_c2 > 0 && saw_g2_from_c3 > 0 && saw_g3 > 0,
+            "sweep coverage gap: g1={saw_g1} g2c2={saw_g2_from_c2} g2c3={saw_g2_from_c3} g3={saw_g3}"
         );
-        assert_eq!(generation(&mut sh3), "before-grow");
+
+        // 2. Immediate 1-commit-old snapshot refusal + rejection of forged QUIESCENT(c_tpm + 1).
+        let (mut tpm, mut disk, mut st, mut sh, snap_gen1) = base_state();
+        apply_generation(&mut sh, "gen2");
+        st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+            .unwrap();
+        let snap_gen2: Vec<[u8; SECTOR_BYTES]> =
+            (0..4096).map(|l| disk.peek(l as u64)).collect();
+        assert_eq!(tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(), 2);
+
+        // Immediately replay 1-commit-old `snap_gen1` (ctr=1 vs c_tpm=2) -> MUST fail closed!
+        let mut d_old = MemDisk::new(4096);
+        for (i, s) in snap_gen1.iter().enumerate() {
+            d_old.poke(i as u64, |dst| *dst = *s);
+        }
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st_rb = store();
+        let mut sh_rb = Box::new(OsShell::empty());
+        assert_eq!(
+            st_rb.boot_with_tpm(&mut d_old, &mut sh_rb, &keys(), 2, Some(&mut tpm), None),
+            Err(BootError::Rollback {
+                found: 1,
+                min_expected: 2,
+            })
+        );
+
+        // Advance to `gen3` (ctr=3) and replay 1-commit-old `snap_gen2` (ctr=2 vs c_tpm=3) -> MUST fail closed!
+        apply_generation(&mut sh, "gen3");
+        st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+            .unwrap();
+        assert_eq!(tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(), 3);
+        let mut d_old2 = MemDisk::new(4096);
+        for (i, s) in snap_gen2.iter().enumerate() {
+            d_old2.poke(i as u64, |dst| *dst = *s);
+        }
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        assert_eq!(
+            st_rb.boot_with_tpm(&mut d_old2, &mut sh_rb, &keys(), 2, Some(&mut tpm), None),
+            Err(BootError::Rollback {
+                found: 2,
+                min_expected: 3,
+            })
+        );
+
+        // Forged QUIESCENT header with `tpm_nv_counter == c_tpm + 1` (4 vs 3) MUST be rejected as DiskAheadOfTpm!
+        let mut forged_hdr =
+            verify_ab_commit_sector(&keys().seal, &disk.peek(AHCI_STATE_LAYOUT.commit_lba))
+                .expect("valid gen3 commit header");
+        forged_hdr.tpm_nv_counter = 4;
+        forged_hdr.state = AB_STATE_QUIESCENT;
+        let mut forged_sec = [0u8; SECTOR_BYTES];
+        assert!(pack_ab_commit_sector(&keys().seal, &forged_hdr, &mut forged_sec));
+        disk.poke(AHCI_STATE_LAYOUT.commit_lba, |s| *s = forged_sec);
+        disk.poke(AHCI_STATE_LAYOUT.commit_mirror_lba, |s| *s = forged_sec);
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        assert_eq!(
+            st_rb.boot_with_tpm(&mut disk, &mut sh_rb, &keys(), 3, Some(&mut tpm), None),
+            Err(BootError::TpmAnchor(TpmBootFault::DiskAheadOfTpm {
+                disk_counter: 4,
+                tpm_counter: 3,
+            }))
+        );
+    }
+
+    #[test]
+    fn high2_bounded_tpm_anchor_cadence_hash_chain_and_transient_retry() {
+        use crate::tpm::{
+            MemTpmTisBus, TpmTisDriver, TPM_NV_INDEX_ROLLBACK_CTR, TPM_RC_NV_RATE, TPM_RC_RETRY,
+        };
+        use cuttle_contracts::TPM_SU_CLEAR;
+
+        let mut tpm = TpmTisDriver::new(MemTpmTisBus::new());
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut disk = MemDisk::new(4096);
+        let mut st = store();
+        st.set_tpm_anchor_policy(TpmAnchorPolicy {
+            max_unanchored_commits: 4,
+            max_unanchored_ticks: 100,
+            anchor_on_boot: true,
+        });
+        let mut sh = Box::new(OsShell::empty());
+        st.boot_with_tpm(&mut disk, &mut sh, &keys(), 1, Some(&mut tpm), None)
+            .unwrap();
+
+        // Commit #1 (boot stamp): MUST immediately increment TPM NV counter to 1.
+        apply_generation(&mut sh, "c1");
+        let c1 = match st
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh,
+                1,
+                Some(&mut tpm),
+                10,
+                CommitAnchorReason::Normal,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c1.tpm_nv_counter, 1);
+        assert_eq!(c1.unanchored_delta, 0);
+        let c1_sector = disk.peek(AHCI_STATE_LAYOUT.commit_lba);
+        let mut c1_sha = [0u8; 32];
+        crate::durable_seal::seal_bytes(&c1_sector, &mut c1_sha);
+
+        // Commits #2, #3, #4 (within cap of 4 and ticks < 100): hash-chained with ZERO TPM NV increments!
+        let mut prev_sha = c1_sha;
+        for step in 1u16..=3 {
+            apply_generation(&mut sh, &std::format!("chain-{step}"));
+            let hdr = match st
+                .commit_with_tpm_reason(
+                    &mut disk,
+                    &mut sh,
+                    1,
+                    Some(&mut tpm),
+                    10 + (step as u64) * 5,
+                    CommitAnchorReason::Normal,
+                )
+                .unwrap()
+            {
+                Committed::Written { commit, .. } => commit,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(hdr.tpm_nv_counter, 1, "step {step} should remain hash-chained");
+            assert_eq!(hdr.unanchored_delta, step);
+            assert_eq!(hdr.prev_commit_sha256, prev_sha);
+            assert_eq!(tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(), 1);
+            let sec = disk.peek(AHCI_STATE_LAYOUT.commit_lba);
+            crate::durable_seal::seal_bytes(&sec, &mut prev_sha);
+        }
+
+        // Inject transient TPM RCs before Commit #5 (4th unanchored hits cap -> forces TPM NV increment to 2!).
+        tpm.bus_mut().inject_transient_rc(TPM_RC_RETRY);
+        tpm.bus_mut().inject_transient_rc(TPM_RC_NV_RATE);
+        apply_generation(&mut sh, "anchor-cap");
+        let c5 = match st
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh,
+                1,
+                Some(&mut tpm),
+                30,
+                CommitAnchorReason::Normal,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c5.tpm_nv_counter, 2);
+        assert_eq!(c5.unanchored_delta, 0);
+        assert_eq!(tpm.nv_read_counter(TPM_NV_INDEX_ROLLBACK_CTR).unwrap(), 2);
+        let tel = st.telemetry(4096);
+        assert_eq!(tel.tpm_nv_increments, 2);
+        assert!(tel.tpm_retries >= 2, "expected retries >= 2, got {}", tel.tpm_retries);
+        assert!(tel.tpm_counter_auth_hardened);
+
+        // SecurityCritical commit immediately anchors even at delta=0!
+        apply_generation(&mut sh, "sec-crit");
+        let c6 = match st
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh,
+                1,
+                Some(&mut tpm),
+                31,
+                CommitAnchorReason::SecurityCritical,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c6.tpm_nv_counter, 3);
+        assert_eq!(c6.unanchored_delta, 0);
+
+        // Tick timeout (`>= max_unanchored_ticks`) triggers anchor even with 1 unanchored commit.
+        apply_generation(&mut sh, "chain-tick-1");
+        let c7 = match st
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh,
+                1,
+                Some(&mut tpm),
+                40,
+                CommitAnchorReason::Normal,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c7.tpm_nv_counter, 3);
+        assert_eq!(c7.unanchored_delta, 1);
+
+        apply_generation(&mut sh, "tick-expired");
+        let c8 = match st
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh,
+                1,
+                Some(&mut tpm),
+                200,
+                CommitAnchorReason::Normal,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c8.tpm_nv_counter, 4);
+        assert_eq!(c8.unanchored_delta, 0);
+
+        // Reboot with a hash-chained state recovers cleanly and re-anchors on next commit!
+        apply_generation(&mut sh, "pre-reboot-chained");
+        let c9 = match st
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh,
+                1,
+                Some(&mut tpm),
+                205,
+                CommitAnchorReason::Normal,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c9.tpm_nv_counter, 4);
+        assert_eq!(c9.unanchored_delta, 1);
+
+        disk.reboot();
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st2 = store();
+        st2.set_tpm_anchor_policy(TpmAnchorPolicy::enterprise_bounded());
+        let mut sh2 = Box::new(OsShell::empty());
+        st2.boot_with_tpm(&mut disk, &mut sh2, &keys(), 2, Some(&mut tpm), None)
+            .expect("boot with hash-chained commit");
+        assert_eq!(generation(&mut sh2), "pre-reboot-chained");
+        apply_generation(&mut sh2, "post-reboot-first");
+        let c10 = match st2
+            .commit_with_tpm_reason(
+                &mut disk,
+                &mut sh2,
+                2,
+                Some(&mut tpm),
+                1,
+                CommitAnchorReason::Normal,
+            )
+            .unwrap()
+        {
+            Committed::Written { commit, .. } => commit,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(c10.tpm_nv_counter, 5, "first commit after reboot must always anchor");
+    }
+
+    #[test]
+    fn medium4_dual_commit_sector_fault_and_self_heal_with_and_without_tpm() {
+        use crate::tpm::{MemTpmTisBus, TpmTisDriver};
+        use cuttle_contracts::TPM_SU_CLEAR;
+
+        // 1. Non-TPM node: corrupt primary OR mirror commit sector -> recovers & heals.
+        for bad_lba in [
+            AHCI_STATE_LAYOUT.commit_lba,
+            AHCI_STATE_LAYOUT.commit_mirror_lba,
+        ] {
+            let mut disk = disk_with_one();
+            disk.poke(bad_lba, |s| s[17] ^= 0xFF);
+            let mut st = store();
+            let mut sh = Box::new(OsShell::empty());
+            let rep = st.boot(&mut disk, &mut sh, &keys(), 2).expect("heal non-tpm");
+            assert!(matches!(
+                rep.outcome,
+                BootOutcome::Restored {
+                    source: RecoverySource::Primary,
+                    ..
+                }
+            ));
+            assert_eq!(generation(&mut sh), "one");
+            assert_eq!(
+                disk.peek(AHCI_STATE_LAYOUT.commit_lba),
+                disk.peek(AHCI_STATE_LAYOUT.commit_mirror_lba),
+                "bad commit sector {bad_lba} was not self-healed"
+            );
+            assert!(st.telemetry(DISK_SECTORS as u64).commit_mirror_heals >= 1);
+        }
+
+        // 2. TPM-anchored node: corrupt OR make unreadable primary OR mirror commit sector ->
+        //    boot STILL recovers from the surviving commit sector, keeps TPM anchor intact, and heals!
+        for (bad_lba, unreadable) in [
+            (AHCI_STATE_LAYOUT.commit_lba, false),
+            (AHCI_STATE_LAYOUT.commit_mirror_lba, false),
+            (AHCI_STATE_LAYOUT.commit_lba, true),
+            (AHCI_STATE_LAYOUT.commit_mirror_lba, true),
+        ] {
+            let mut tpm = TpmTisDriver::new(MemTpmTisBus::new());
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut disk = MemDisk::new(4096);
+            let mut st = store();
+            let mut sh = Box::new(OsShell::empty());
+            st.boot_with_tpm(&mut disk, &mut sh, &keys(), 1, Some(&mut tpm), None)
+                .unwrap();
+            apply_generation(&mut sh, "tpm-mirror");
+            st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                .unwrap();
+            disk.reboot();
+
+            if unreadable {
+                disk.unreadable.push(bad_lba);
+            } else {
+                disk.poke(bad_lba, |s| s[99] ^= 0xAA);
+            }
+
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut st2 = store();
+            let mut sh2 = Box::new(OsShell::empty());
+            let rep = st2
+                .boot_with_tpm(&mut disk, &mut sh2, &keys(), 2, Some(&mut tpm), None)
+                .unwrap_or_else(|e| {
+                    panic!("TPM node failed to self-heal commit LBA {bad_lba} (unreadable={unreadable}): {e:?}")
+                });
+            assert!(matches!(
+                rep.outcome,
+                BootOutcome::Restored {
+                    source: RecoverySource::Primary,
+                    ..
+                }
+            ));
+            assert_eq!(generation(&mut sh2), "tpm-mirror");
+            assert!(disk.unreadable.is_empty());
+            assert_eq!(
+                disk.peek(AHCI_STATE_LAYOUT.commit_lba),
+                disk.peek(AHCI_STATE_LAYOUT.commit_mirror_lba)
+            );
+            assert!(st2.telemetry(4096).commit_mirror_heals >= 1);
+        }
+    }
+
+    #[test]
+    fn medium3_shell_store_online_migrate_and_grow_v1_to_v2_to_v3() {
+        use crate::tpm::{MemTpmTisBus, TpmTisDriver};
+        use cuttle_contracts::TPM_SU_CLEAR;
+
+        // Start on a 4 MiB `v1` disk (`8,192` sectors, `256` logical pages) with TPM anchoring!
+        let mut tpm = TpmTisDriver::new(MemTpmTisBus::new());
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut disk_4m = MemDisk::new(8_192);
+        let mut st = store();
+        let mut sh = Box::new(OsShell::empty());
+        st.boot_with_tpm(&mut disk_4m, &mut sh, &keys(), 1, Some(&mut tpm), None)
+            .unwrap();
+        apply_generation(&mut sh, "grow-gen1");
+        assert_eq!(
+            sql(&mut sh, "CREATE TABLE ledger (id INT, note TEXT)"),
+            "CREATE TABLE ledger OK\n"
+        );
+        for i in 0..64 {
+            assert_eq!(
+                sql(&mut sh, &std::format!("INSERT INTO ledger VALUES ({i}, 'row-{i}')")),
+                "INSERT 1\n"
+            );
+        }
+        st.commit_with_tpm(&mut disk_4m, &mut sh, 1, Some(&mut tpm))
+            .unwrap();
+        assert_eq!(st.paged_store().active_layout_version(), 1);
+        assert_eq!(st.paged_store().active_max_logical(8_192), 256);
+
+        // Grow disk to 12 MiB (`24,576` sectors) -> boots as `v1` cleanly, then migrates to `v2` (`1024` pages)!
+        let mut disk_12m = MemDisk::new(24_576);
+        for l in 0..8_192u64 {
+            let sec = disk_4m.peek(l);
+            disk_12m.poke(l, |d| *d = sec);
+        }
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st2 = store();
+        let mut sh2 = Box::new(OsShell::empty());
+        st2.boot_with_tpm(&mut disk_12m, &mut sh2, &keys(), 2, Some(&mut tpm), None)
+            .expect("boot v1 on 12 MiB TPM disk");
+        assert_eq!(st2.paged_store().active_layout_version(), 1);
+        assert_eq!(sh2.paged_max_logical(), 256);
+        let mig12 = st2
+            .migrate_and_grow_with_tpm(&mut disk_12m, &mut sh2, 2, Some(&mut tpm))
+            .expect("migrate v1->v2 with TPM");
+        assert!(matches!(mig12, Committed::Written { .. }), "{mig12:?}");
+        assert_eq!(st2.paged_store().active_layout_version(), 2);
+        assert_eq!(sh2.paged_max_logical(), 1024);
+
+        // Grow disk to 36 MiB (`73,728` sectors) -> boots as `v2`, then migrates to `v3` (`4,096` pages = 16 MiB logical)!
+        let mut disk_36m = MemDisk::new(73_728);
+        for l in 0..24_576u64 {
+            let sec = disk_12m.peek(l);
+            disk_36m.poke(l, |d| *d = sec);
+        }
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st3 = store();
+        let mut sh3 = Box::new(OsShell::empty());
+        st3.boot_with_tpm(&mut disk_36m, &mut sh3, &keys(), 3, Some(&mut tpm), None)
+            .expect("boot v2 on 36 MiB TPM disk");
+        assert_eq!(st3.paged_store().active_layout_version(), 2);
+        let mig36 = st3
+            .migrate_and_grow_with_tpm(&mut disk_36m, &mut sh3, 3, Some(&mut tpm))
+            .expect("migrate v2->v3 with TPM");
+        assert!(matches!(mig36, Committed::Written { .. }), "{mig36:?}");
+        assert_eq!(st3.paged_store().active_layout_version(), 3);
+        assert_eq!(st3.paged_store().active_max_logical(73_728), 4_096);
+        assert_eq!(sh3.paged_max_logical(), 4_096);
+        let tel = st3.telemetry(73_728);
+        assert_eq!(tel.paged.format_version, 3);
+        assert_eq!(tel.paged.logical_max, 4_096);
+        assert_eq!(tel.paged.migrations, 1);
+
+        // Final reboot on 36 MiB `v3` disk confirms full data & TPM continuity!
+        disk_36m.reboot();
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st4 = store();
+        let mut sh4 = Box::new(OsShell::empty());
+        st4.boot_with_tpm(&mut disk_36m, &mut sh4, &keys(), 4, Some(&mut tpm), None)
+            .expect("reboot migrated v3 TPM disk");
+        assert_eq!(generation(&mut sh4), "grow-gen1");
+        assert_eq!(sql(&mut sh4, "SELECT COUNT(*) FROM ledger"), "count\n64\n");
+        assert_eq!(st4.paged_store().active_layout_version(), 3);
     }
 
     #[test]

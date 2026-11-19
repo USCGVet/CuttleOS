@@ -343,9 +343,15 @@ fn generate_hw_entropy_master_key() -> [u8; 32] {
     out
 }
 
-/// Probe physical TPM 2.0 TIS Locality 0 (`0xFED4_0000`) for a PCR0+PCR7 policy-gated,
-/// AEAD-sealed (`CTK1`) 32-byte device master key stored in NV index `0x0150_0011`
-/// (`TPM_NV_INDEX_DEVICE_KEY`), read-locking the index for the remainder of the boot.
+/// Probe physical TPM 2.0 TIS Locality 0 (`0xFED4_0000`) for a PCR `{0, 4, 7, 11}`
+/// policy-gated, AEAD-sealed (`CTK2`, with legacy `CTK1` PCR 0+7 fallback) 32-byte
+/// device master key stored in NV index `0x0150_0011` (`TPM_NV_INDEX_DEVICE_KEY`).
+///
+/// [`probe_and_unseal_tpm_nv_device_key`] asserts `NV_ReadLock` for the remainder of
+/// the boot AND unconditionally extends PCR 11 with the post-unseal latch digest so
+/// any post-boot caller cannot satisfy the PCR 11 = 0 policy even without read-lock.
+/// Full confidentiality of the NV key against offline disk/bus attacks additionally
+/// requires platform UEFI Secure Boot measuring firmware + kernel into PCRs 0/4/7.
 fn probe_hw_tpm_nv_device_key() -> Option<[u8; 32]> {
     use target_enterprise::tls_provider::{classify_fw_cfg_device_key, FwCfgKeyStatus};
     use target_enterprise::tpm::{

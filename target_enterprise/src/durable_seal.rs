@@ -234,6 +234,38 @@ pub fn derive_crash_dump_aead_key(seal_key: &[u8; DURABLE_DIGEST_LEN]) -> [u8; A
     out
 }
 
+/// Error returned when RFC 8439 `ChaCha20-Poly1305` in-place encryption fails.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AeadEncryptError {
+    /// Input exceeded the RFC 8439 `ChaCha20` block-counter limit; plaintext buffer was zeroized.
+    PayloadTooLarge,
+}
+
+/// Encrypt `buf` in place under RFC 8439 `ChaCha20-Poly1305` (`key`, `nonce`, `aad`)
+/// and return the 128-bit detached `Poly1305` authentication tag.
+///
+/// On failure (input exceeding the 256 GiB RFC 8439 block limit), `buf` is zeroized
+/// and `Err(AeadEncryptError::PayloadTooLarge)` is returned rather than a silent zero tag.
+pub fn chacha20_poly1305_encrypt_in_place(
+    key: &[u8; AEAD_KEY_LEN],
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    buf: &mut [u8],
+) -> Result<[u8; AEAD_TAG_LEN], AeadEncryptError> {
+    let cipher = ChaCha20Poly1305::new(key.into());
+    match cipher.encrypt_in_place_detached(Nonce::from_slice(nonce), aad, buf) {
+        Ok(tag) => {
+            let mut out = [0u8; AEAD_TAG_LEN];
+            out.copy_from_slice(&tag);
+            Ok(out)
+        }
+        Err(_) => {
+            zeroize_secret_bytes(buf);
+            Err(AeadEncryptError::PayloadTooLarge)
+        }
+    }
+}
+
 /// Fallible detached RFC 8439 `ChaCha20-Poly1305` in-place encryption returning
 /// `None` (after zeroizing `buf`) if the input exceeds the 256 GiB RFC 8439 block limit.
 pub fn try_chacha20_poly1305_encrypt_in_place(
@@ -242,29 +274,7 @@ pub fn try_chacha20_poly1305_encrypt_in_place(
     aad: &[u8],
     buf: &mut [u8],
 ) -> Option<[u8; AEAD_TAG_LEN]> {
-    let cipher = ChaCha20Poly1305::new(key.into());
-    match cipher.encrypt_in_place_detached(Nonce::from_slice(nonce), aad, buf) {
-        Ok(tag) => {
-            let mut out = [0u8; AEAD_TAG_LEN];
-            out.copy_from_slice(&tag);
-            Some(out)
-        }
-        Err(_) => {
-            zeroize_secret_bytes(buf);
-            None
-        }
-    }
-}
-
-/// Encrypt `buf` in place under RFC 8439 `ChaCha20-Poly1305` (`key`, `nonce`, `aad`)
-/// and return the 128-bit detached `Poly1305` authentication tag.
-pub fn chacha20_poly1305_encrypt_in_place(
-    key: &[u8; AEAD_KEY_LEN],
-    nonce: &[u8; AEAD_NONCE_LEN],
-    aad: &[u8],
-    buf: &mut [u8],
-) -> [u8; AEAD_TAG_LEN] {
-    try_chacha20_poly1305_encrypt_in_place(key, nonce, aad, buf).unwrap_or([0u8; AEAD_TAG_LEN])
+    chacha20_poly1305_encrypt_in_place(key, nonce, aad, buf).ok()
 }
 
 /// Verify `tag` in constant time and decrypt `buf` in place under RFC 8439
@@ -311,6 +321,16 @@ pub mod ab_journal {
     /// Journal state `0x02`: `Slot A` installation completed and flushed;
     /// any subsequent seal mismatch in `Slot A` indicates at-rest tampering.
     pub const AB_STATE_QUIESCENT: u8 = 0x02;
+    /// Wire flag `sec[10] = 1`: directly TPM-anchored commit (legacy/strict cadence).
+    pub const AB_TPM_ANCHOR_DIRECT: u8 = 1;
+    /// Wire flag `sec[10] = 2`: TPM-anchored commit carrying hash-chain / cadence metadata (`[228..264]`).
+    pub const AB_TPM_ANCHOR_CHAINED: u8 = 2;
+    /// Anchor reason flag: commit forced a hardware TPM NV increment on boot.
+    pub const AB_ANCHOR_FLAG_BOOT: u16 = 0x0001;
+    /// Anchor reason flag: commit forced a hardware TPM NV increment for a security-critical mutation.
+    pub const AB_ANCHOR_FLAG_SECURITY: u16 = 0x0002;
+    /// Anchor reason flag: commit forced a hardware TPM NV increment for an explicit `sync`/`halt`/`reboot`.
+    pub const AB_ANCHOR_FLAG_EXPLICIT_SYNC: u16 = 0x0004;
 
     /// Authenticated metadata stored in the 512-byte journal commit sector.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -341,6 +361,12 @@ pub mod ab_journal {
         pub tpm_anchored: bool,
         /// Hardware TPM 2.0 NV monotonic counter value (`0x0150_0010`) bound into this commit (`0` when `!tpm_anchored`).
         pub tpm_nv_counter: u64,
+        /// Number of hash-chained commits since the last hardware TPM NV increment (`0` when this commit directly anchored).
+        pub unanchored_delta: u16,
+        /// Bitmask of anchor-cadence flags (`AB_ANCHOR_FLAG_*`; `0` for plain commits).
+        pub anchor_flags: u16,
+        /// SHA-256 of the immediately preceding committed sector (`[0; 32]` for legacy direct commits).
+        pub prev_commit_sha256: [u8; DURABLE_DIGEST_LEN],
     }
 
     impl AbCommitHeader {
@@ -368,6 +394,9 @@ pub mod ab_journal {
                 sql_tag: [0u8; AEAD_TAG_LEN],
                 tpm_anchored: false,
                 tpm_nv_counter: 0,
+                unanchored_delta: 0,
+                anchor_flags: 0,
+                prev_commit_sha256: [0u8; DURABLE_DIGEST_LEN],
             }
         }
 
@@ -375,7 +404,35 @@ pub mod ab_journal {
         pub const fn with_tpm_anchor(mut self, tpm_anchored: bool, tpm_nv_counter: u64) -> Self {
             self.tpm_anchored = tpm_anchored;
             self.tpm_nv_counter = if tpm_anchored { tpm_nv_counter } else { 0 };
+            if !tpm_anchored {
+                self.unanchored_delta = 0;
+                self.anchor_flags = 0;
+                self.prev_commit_sha256 = [0u8; DURABLE_DIGEST_LEN];
+            }
             self
+        }
+
+        /// Return a copy of `self` with bounded TPM anchor-cadence / hash-chain fields set.
+        pub const fn with_tpm_chain(
+            mut self,
+            tpm_nv_counter: u64,
+            unanchored_delta: u16,
+            anchor_flags: u16,
+            prev_commit_sha256: [u8; DURABLE_DIGEST_LEN],
+        ) -> Self {
+            self.tpm_anchored = true;
+            self.tpm_nv_counter = tpm_nv_counter;
+            self.unanchored_delta = unanchored_delta;
+            self.anchor_flags = anchor_flags;
+            self.prev_commit_sha256 = prev_commit_sha256;
+            self
+        }
+
+        /// Whether any extended hash-chain / anchor-cadence metadata is populated.
+        pub fn has_chain_metadata(&self) -> bool {
+            self.unanchored_delta != 0
+                || self.anchor_flags != 0
+                || self.prev_commit_sha256 != [0u8; DURABLE_DIGEST_LEN]
         }
     }
 
@@ -412,6 +469,7 @@ pub mod ab_journal {
                 && hdr.format_version != AB_FORMAT_V2
                 && hdr.format_version != AB_FORMAT_V3)
             || (hdr.tpm_anchored && hdr.format_version != AB_FORMAT_V3)
+            || (!hdr.tpm_anchored && hdr.has_chain_metadata())
         {
             return false;
         }
@@ -432,12 +490,25 @@ pub mod ab_journal {
         out[96..128].copy_from_slice(&hdr.sql_sha);
         let mut mac = [0u8; DURABLE_DIGEST_LEN];
         if hdr.format_version == AB_FORMAT_V3 {
-            out[10] = u8::from(hdr.tpm_anchored);
+            let has_chain = hdr.tpm_anchored && hdr.has_chain_metadata();
+            out[10] = if !hdr.tpm_anchored {
+                0
+            } else if has_chain {
+                AB_TPM_ANCHOR_CHAINED
+            } else {
+                AB_TPM_ANCHOR_DIRECT
+            };
             out[160..172].copy_from_slice(&hdr.aead_nonce);
             out[172..188].copy_from_slice(&hdr.wal_tag);
             out[188..204].copy_from_slice(&hdr.fs_tag);
             out[204..220].copy_from_slice(&hdr.sql_tag);
-            if hdr.tpm_anchored {
+            if has_chain {
+                out[220..228].copy_from_slice(&hdr.tpm_nv_counter.to_le_bytes());
+                out[228..230].copy_from_slice(&hdr.unanchored_delta.to_le_bytes());
+                out[230..232].copy_from_slice(&hdr.anchor_flags.to_le_bytes());
+                out[232..264].copy_from_slice(&hdr.prev_commit_sha256);
+                hmac_sha256_parts(key, &[&out[0..128], &out[160..264]], &mut mac);
+            } else if hdr.tpm_anchored {
                 out[220..228].copy_from_slice(&hdr.tpm_nv_counter.to_le_bytes());
                 hmac_sha256_parts(key, &[&out[0..128], &out[160..228]], &mut mac);
             } else {
@@ -471,17 +542,37 @@ pub mod ab_journal {
         let mut expected_mac = [0u8; DURABLE_DIGEST_LEN];
         expected_mac.copy_from_slice(&sec[128..160]);
         let mut tpm_anchored = false;
+        let mut has_chain = false;
         let mut tpm_nv_counter = 0u64;
+        let mut unanchored_delta = 0u16;
+        let mut anchor_flags = 0u16;
+        let mut prev_commit_sha256 = [0u8; DURABLE_DIGEST_LEN];
         if format_version == AB_FORMAT_V3 {
-            tpm_anchored = match sec[10] {
-                0 => false,
-                1 => true,
+            match sec[10] {
+                0 => {
+                    tpm_anchored = false;
+                    has_chain = false;
+                }
+                AB_TPM_ANCHOR_DIRECT => {
+                    tpm_anchored = true;
+                    has_chain = false;
+                }
+                AB_TPM_ANCHOR_CHAINED => {
+                    tpm_anchored = true;
+                    has_chain = true;
+                }
                 _ => return None,
-            };
+            }
             if !sec[11..16].iter().all(|&b| b == 0) {
                 return None;
             }
-            let tail_zero_start = if tpm_anchored { 228 } else { 220 };
+            let tail_zero_start = if has_chain {
+                264
+            } else if tpm_anchored {
+                228
+            } else {
+                220
+            };
             if !sec[tail_zero_start..512].iter().all(|&b| b == 0) {
                 return None;
             }
@@ -520,6 +611,17 @@ pub mod ab_journal {
                 let mut ctr_b = [0u8; 8];
                 ctr_b.copy_from_slice(&sec[220..228]);
                 tpm_nv_counter = u64::from_le_bytes(ctr_b);
+                if has_chain {
+                    unanchored_delta = u16::from_le_bytes([sec[228], sec[229]]);
+                    anchor_flags = u16::from_le_bytes([sec[230], sec[231]]);
+                    prev_commit_sha256.copy_from_slice(&sec[232..264]);
+                    if unanchored_delta == 0
+                        && anchor_flags == 0
+                        && prev_commit_sha256 == [0u8; DURABLE_DIGEST_LEN]
+                    {
+                        return None;
+                    }
+                }
             }
         }
         Some(AbCommitHeader {
@@ -536,6 +638,9 @@ pub mod ab_journal {
             sql_tag,
             tpm_anchored,
             tpm_nv_counter,
+            unanchored_delta,
+            anchor_flags,
+            prev_commit_sha256,
         })
     }
 
@@ -891,7 +996,8 @@ mod tests {
         ];
 
         let mut buf = *plaintext;
-        let tag = chacha20_poly1305_encrypt_in_place(&key, &nonce, &aad, &mut buf);
+        let tag = chacha20_poly1305_encrypt_in_place(&key, &nonce, &aad, &mut buf)
+            .expect("RFC 8439 KAT encryption must succeed");
         assert_eq!(buf, expected_ciphertext);
         assert_eq!(tag, expected_tag);
 
@@ -959,6 +1065,9 @@ mod tests {
             sql_tag: [0xB3; 16],
             tpm_anchored: false,
             tpm_nv_counter: 0,
+            unanchored_delta: 0,
+            anchor_flags: 0,
+            prev_commit_sha256: [0u8; 32],
         };
         let mut sec = [0u8; 512];
         assert!(pack_ab_commit_sector(&key, &hdr, &mut sec));
@@ -993,10 +1102,13 @@ mod tests {
             sql_tag: [0xB3; 16],
             tpm_anchored: true,
             tpm_nv_counter: 500_007,
+            unanchored_delta: 0,
+            anchor_flags: 0,
+            prev_commit_sha256: [0u8; 32],
         };
         let mut sec = [0u8; 512];
         assert!(pack_ab_commit_sector(&key, &hdr, &mut sec));
-        assert_eq!(sec[10], 1);
+        assert_eq!(sec[10], AB_TPM_ANCHOR_DIRECT);
         let decoded = verify_ab_commit_sector(&key, &sec).expect("anchored v3 sector must verify");
         assert_eq!(decoded, hdr);
         assert!(decoded.tpm_anchored);
@@ -1012,6 +1124,50 @@ mod tests {
                 "tampering byte {tamper_off} must invalidate anchored AB_FORMAT_V3 commit sector"
             );
         }
+    }
+
+    #[test]
+    fn ab_format_v3_chained_tpm_anchor_binds_delta_flags_and_prev_sha() {
+        use super::ab_journal::*;
+        let key = derive_seal_key(&DEFAULT_DURABLE_SEAL_KEY, b"v3-tpm-chained");
+        let prev_sha = [0x5Au8; 32];
+        let hdr = AbCommitHeader {
+            state: AB_STATE_QUIESCENT,
+            format_version: AB_FORMAT_V3,
+            boots: 12,
+            commit_seq: 42,
+            wal_sha: [0x11; 32],
+            fs_sha: [0x22; 32],
+            sql_sha: [0x33; 32],
+            aead_nonce: [0xA5; 12],
+            wal_tag: [0xB1; 16],
+            fs_tag: [0xB2; 16],
+            sql_tag: [0xB3; 16],
+            tpm_anchored: true,
+            tpm_nv_counter: 99,
+            unanchored_delta: 3,
+            anchor_flags: AB_ANCHOR_FLAG_EXPLICIT_SYNC,
+            prev_commit_sha256: prev_sha,
+        };
+        let mut sec = [0u8; 512];
+        assert!(pack_ab_commit_sector(&key, &hdr, &mut sec));
+        assert_eq!(sec[10], AB_TPM_ANCHOR_CHAINED);
+        let decoded = verify_ab_commit_sector(&key, &sec).expect("chained v3 sector must verify");
+        assert_eq!(decoded, hdr);
+
+        for tamper_off in [10usize, 220, 228, 229, 230, 231, 232, 263, 264] {
+            let mut bad = sec;
+            bad[tamper_off] ^= 0x01;
+            assert!(
+                verify_ab_commit_sector(&key, &bad).is_none(),
+                "tampering byte {tamper_off} must invalidate chained AB_FORMAT_V3 commit sector"
+            );
+        }
+
+        // Unanchored headers must reject non-zero chain metadata.
+        let mut unanchored_bad = hdr;
+        unanchored_bad.tpm_anchored = false;
+        assert!(!pack_ab_commit_sector(&key, &unanchored_bad, &mut sec));
     }
 
     #[test]

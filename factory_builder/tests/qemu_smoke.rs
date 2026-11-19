@@ -2323,6 +2323,12 @@ fn swtpm_tis_rollback_and_reanchor_under_qemu_when_supported() {
         panic!("qemu-system-x86_64 not found");
     };
     let Some(swtpm) = find_swtpm_and_check_qemu_tpmdev(&qemu) else {
+        if std::env::var("CUTTLE_REQUIRE_SWTPM").ok().as_deref() == Some("1") {
+            panic!(
+                "smoke[swtpm]: CUTTLE_REQUIRE_SWTPM=1 is set, but QEMU binary {} lacks `-tpmdev emulator` or `swtpm` is not installed",
+                qemu.display()
+            );
+        }
         eprintln!(
             "smoke[swtpm]: SKIPPED (unverified on this host: QEMU binary {} lacks `-tpmdev emulator` or `swtpm` is not installed)",
             qemu.display()
@@ -2425,16 +2431,40 @@ fn swtpm_tis_rollback_and_reanchor_under_qemu_when_supported() {
         std::fs::read_to_string(&log_path).unwrap_or_default()
     };
 
-    // Boot #1 (commits twice during boot: fixture commit + end-of-boot stamp -> ctr=2), snapshot!
+    let read_commit_tpm_ctr = |img: &[u8]| -> u64 {
+        let p_off = 1149 * 512;
+        let m_off = 1150 * 512;
+        assert_eq!(
+            &img[p_off..p_off + 512],
+            &img[m_off..m_off + 512],
+            "primary (LBA 1149) and mirror (LBA 1150) commit sectors must match"
+        );
+        assert!(
+            img[p_off + 10] >= 1,
+            "commit sector must carry hardware TPM anchor flag"
+        );
+        u64::from_le_bytes(img[p_off + 220..p_off + 228].try_into().unwrap())
+    };
+
+    // Boot #1 (commits during boot -> c1 >= 1), snapshot!
     let log1 = boot_with_swtpm(true, None);
     assert!(log1.contains("CUTTLE-TE HALT"), "swtpm boot #1 failed:\n{log1}");
     let snap1 = std::fs::read(&ahci_disk).unwrap();
+    let ctr1 = read_commit_tpm_ctr(&snap1);
 
-    // Boot #2 & Boot #3 advance TPM NV counter past snap1 + 1:
+    // Boot #2 advances TPM NV counter (`ctr2 > ctr1`); snapshot `snap2` to prove zero-slack 1-commit-old refusal!
     let log2 = boot_with_swtpm(true, None);
     assert!(log2.contains("CUTTLE-TE HALT") && log2.contains("SHELL resume OK"), "swtpm boot #2 failed:\n{log2}");
+    let snap2 = std::fs::read(&ahci_disk).unwrap();
+    let ctr2 = read_commit_tpm_ctr(&snap2);
+    assert!(ctr2 > ctr1, "expected ctr2 ({ctr2}) > ctr1 ({ctr1})");
+
+    // Boot #3 advances TPM NV counter (`ctr3 > ctr2`):
     let log3 = boot_with_swtpm(true, None);
     assert!(log3.contains("CUTTLE-TE HALT") && log3.contains("SHELL resume OK"), "swtpm boot #3 failed:\n{log3}");
+    let snap3 = std::fs::read(&ahci_disk).unwrap();
+    let ctr3 = read_commit_tpm_ctr(&snap3);
+    assert!(ctr3 > ctr2, "expected ctr3 ({ctr3}) > ctr2 ({ctr2})");
 
     // Missing TPM on anchored disk MUST fail closed:
     let log_no_tpm = boot_with_swtpm(false, None);
@@ -2443,12 +2473,64 @@ fn swtpm_tis_rollback_and_reanchor_under_qemu_when_supported() {
         "anchored disk booted without TPM!\n{log_no_tpm}"
     );
 
-    // Replaying snap1 against higher TPM counter MUST fail closed:
-    std::fs::write(&ahci_disk, &snap1).unwrap();
-    let log_rb = boot_with_swtpm(true, None);
+    // Claude High 1 zero-slack: replaying 1-commit-old `snap2` (as well as `snap1`) MUST fail closed immediately!
+    std::fs::write(&ahci_disk, &snap2).unwrap();
+    let log_rb2 = boot_with_swtpm(true, None);
     assert!(
-        log_rb.contains("STORAGE FAULT: whole-disk rollback detected"),
-        "swtpm snapshot rollback was not rejected!\n{log_rb}"
+        log_rb2.contains("STORAGE FAULT: whole-disk rollback detected"),
+        "swtpm 1-commit-old snapshot (snap2) rollback was not immediately rejected!\n{log_rb2}"
+    );
+    std::fs::write(&ahci_disk, &snap1).unwrap();
+    let log_rb1 = boot_with_swtpm(true, None);
+    assert!(
+        log_rb1.contains("STORAGE FAULT: whole-disk rollback detected"),
+        "swtpm snapshot (snap1) rollback was not rejected!\n{log_rb1}"
+    );
+
+    // Claude Medium 4: corrupting ONLY primary commit sector (LBA 1149) on TPM node MUST self-heal from LBA 1150!
+    let mut damaged_commit = snap3.clone();
+    damaged_commit[1149 * 512 + 40] ^= 0xFF;
+    std::fs::write(&ahci_disk, &damaged_commit).unwrap();
+    let log_heal = boot_with_swtpm(true, None);
+    assert!(
+        log_heal.contains("CUTTLE-TE HALT") && log_heal.contains("SHELL resume OK"),
+        "TPM node failed to self-heal corrupted primary commit sector from mirror:\n{log_heal}"
+    );
+    let snap_healed = std::fs::read(&ahci_disk).unwrap();
+    let ctr_healed = read_commit_tpm_ctr(&snap_healed);
+    assert!(ctr_healed > ctr3, "expected ctr_healed ({ctr_healed}) > ctr3 ({ctr3})");
+
+    // Re-anchor phase: replace disk with fresh blank image while swtpm counter stays at `ctr_healed`:
+    std::fs::write(&ahci_disk, vec![0u8; 4 * 1024 * 1024]).expect("wipe ahci_disk for re-anchor");
+    // 1. Blank replacement disk without re-anchor token MUST fail closed:
+    let log_wiped_no_tok = boot_with_swtpm(true, None);
+    assert!(
+        log_wiped_no_tok.contains("TPM 2.0 anti-rollback counter mismatch"),
+        "blank replacement disk booted without re-anchor token!\n{log_wiped_no_tok}"
+    );
+    // 2. Wrong-counter re-anchor token MUST be rejected:
+    let bad_tok_path = swtpm_dir.join("reanchor_bad.bin");
+    factory_builder::mint_tpm_reanchor_token_file(&key_path, ctr_healed.saturating_sub(1), &bad_tok_path)
+        .expect("mint wrong-counter re-anchor token");
+    let log_bad_tok = boot_with_swtpm(true, Some(&bad_tok_path));
+    assert!(
+        log_bad_tok.contains("TPM re-anchor token rejected"),
+        "wrong-counter re-anchor token was not rejected!\n{log_bad_tok}"
+    );
+    // 3. Valid operator re-anchor token for `ctr_healed` MUST re-anchor and boot cleanly:
+    let good_tok_path = swtpm_dir.join("reanchor_good.bin");
+    factory_builder::mint_tpm_reanchor_token_file(&key_path, ctr_healed, &good_tok_path)
+        .expect("mint valid re-anchor token");
+    let log_reanchor = boot_with_swtpm(true, Some(&good_tok_path));
+    assert!(
+        log_reanchor.contains("CUTTLE-TE HALT"),
+        "valid operator TPM re-anchor boot failed:\n{log_reanchor}"
+    );
+    // 4. Subsequent normal boot without token MUST resume cleanly from the re-anchored disk:
+    let log_post_reanchor = boot_with_swtpm(true, None);
+    assert!(
+        log_post_reanchor.contains("CUTTLE-TE HALT") && log_post_reanchor.contains("SHELL resume OK"),
+        "post-reanchor normal boot failed:\n{log_post_reanchor}"
     );
 }
 
@@ -3088,10 +3170,8 @@ fn enterprise_12mib_paged_v2_and_sustained_tls13_burnin_zero_alloc_failures() {
     let key_bytes = std::fs::read(&key_path).expect("read device_secret_key.bin");
     let key_hex: String = key_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-    let pin_path = images_dir.join("backend_pin.txt");
-    std::fs::write(&pin_path, b"ahci\n").expect("write backend_pin.txt");
-
     // 12 MiB (24,576 sectors) exercises the full `PAGED_MAX_LOGICAL_PAGES_V2 = 1024` (4 MiB) capacity.
+    // Single-disk auto-selection exercises default AHCI discovery without a redundant backend pin (Claude Low 3).
     let ahci_disk = images_dir.join("ahci_12mib.img");
     std::fs::write(&ahci_disk, vec![0u8; 12 * 1024 * 1024]).expect("init 12 MiB ahci_12mib.img");
 
@@ -3115,11 +3195,6 @@ fn enterprise_12mib_paged_v2_and_sustained_tls13_burnin_zero_alloc_failures() {
                 "name={},file={}",
                 factory_builder::FW_CFG_DEVICE_KEY_NAME,
                 key_path.display()
-            ))
-            .arg("-fw_cfg")
-            .arg(format!(
-                "name=opt/cuttle_storage_backend,file={}",
-                pin_path.display()
             ))
             .arg("-drive")
             .arg(format!("format=raw,file={},if=ide", bios.display()))

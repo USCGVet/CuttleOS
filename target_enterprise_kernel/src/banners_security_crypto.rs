@@ -641,8 +641,9 @@ pub(crate) fn banner_tpm_nv_rollback() {
         TpmBootFault, AHCI_STATE_LAYOUT, SECTOR_BYTES,
     };
     use target_enterprise::tpm::{
-        probe_and_unseal_tpm_nv_device_key, provision_sealed_tpm_nv_device_key,
-        tpm_pcr_extend_sha256_math, MemTpmTisBus, TpmTisDriver, TPM_NV_INDEX_ROLLBACK_CTR,
+        probe_and_unseal_tpm_nv_device_key, provision_sealed_tpm_nv_device_key_v2,
+        tpm_pcr_extend_sha256_math, MemTpmTisBus, TpmTisDriver, CUTTLE_POST_UNSEAL_PCR_INDEX,
+        TPM_NV_INDEX_ROLLBACK_CTR,
     };
 
     #[derive(Clone)]
@@ -685,30 +686,53 @@ pub(crate) fn banner_tpm_nv_rollback() {
     let master_in = [0x9Cu8; 32];
     let seal_nonce = [0x24u8; 12];
     let pcr0_m = [0xA0u8; 32];
+    let pcr4_m = [0xC4u8; 32];
     let pcr7_m = [0xB7u8; 32];
     let pcr0_boot = tpm_pcr_extend_sha256_math(&[0u8; 32], &pcr0_m);
+    let pcr4_boot = tpm_pcr_extend_sha256_math(&[0u8; 32], &pcr4_m);
     let pcr7_boot = tpm_pcr_extend_sha256_math(&[0u8; 32], &pcr7_m);
+    let pcr11_boot = [0u8; 32];
     if tpm.pcr_extend_sha256(0, &pcr0_m).is_err()
+        || tpm.pcr_extend_sha256(4, &pcr4_m).is_err()
         || tpm.pcr_extend_sha256(7, &pcr7_m).is_err()
-        || provision_sealed_tpm_nv_device_key(
+        || provision_sealed_tpm_nv_device_key_v2(
             &mut tpm,
             &master_in,
             &seal_nonce,
             &pcr0_boot,
+            &pcr4_boot,
             &pcr7_boot,
+            &pcr11_boot,
         )
         .is_err()
     {
-        panic!("TPM_NV_ROLLBACK: sealed NV device-key provision failed");
+        panic!("TPM_NV_ROLLBACK: sealed CTK2 NV device-key provision failed");
     }
+    // Wrong kernel/boot-manager PCR 4 must refuse unseal before unlocking.
     let _ = tpm.startup(TPM_SU_CLEAR);
     let _ = tpm.pcr_extend_sha256(0, &pcr0_m);
+    let _ = tpm.pcr_extend_sha256(4, &[0xEEu8; 32]);
+    let _ = tpm.pcr_extend_sha256(7, &pcr7_m);
+    if probe_and_unseal_tpm_nv_device_key(&mut tpm).is_some() {
+        panic!("TPM_NV_ROLLBACK: wrong PCR 4 must not unseal CTK2 device key");
+    }
+    // Matching PCR {0, 4, 7, 11=0} unseals once, read-locks NV, and latches PCR 11 non-zero.
+    let _ = tpm.startup(TPM_SU_CLEAR);
+    let _ = tpm.pcr_extend_sha256(0, &pcr0_m);
+    let _ = tpm.pcr_extend_sha256(4, &pcr4_m);
     let _ = tpm.pcr_extend_sha256(7, &pcr7_m);
     let Some(master_out) = probe_and_unseal_tpm_nv_device_key(&mut tpm) else {
-        panic!("TPM_NV_ROLLBACK: sealed NV device-key unseal failed");
+        panic!("TPM_NV_ROLLBACK: sealed CTK2 NV device-key unseal failed");
     };
-    if master_out != master_in || probe_and_unseal_tpm_nv_device_key(&mut tpm).is_some() {
-        panic!("TPM_NV_ROLLBACK: NV device-key mismatch or read-lock missing");
+    let mut latched_pcr11 = [0u8; 32];
+    if master_out != master_in
+        || tpm
+            .pcr_read_sha256(CUTTLE_POST_UNSEAL_PCR_INDEX, &mut latched_pcr11)
+            .is_err()
+        || latched_pcr11 == [0u8; 32]
+        || probe_and_unseal_tpm_nv_device_key(&mut tpm).is_some()
+    {
+        panic!("TPM_NV_ROLLBACK: NV device-key mismatch, read-lock, or PCR 11 latch missing");
     }
 
     let keys = ShellKeys {
@@ -744,6 +768,7 @@ pub(crate) fn banner_tpm_nv_rollback() {
     {
         panic!("TPM_NV_ROLLBACK: commit_with_tpm #2 failed");
     }
+    let snapshot_gen2 = disk.clone();
     sh.exec_line(b"write /var/nv.txt gen3", 1, 0, 0, &mut out);
     if store
         .commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
@@ -753,7 +778,8 @@ pub(crate) fn banner_tpm_nv_rollback() {
         panic!("TPM_NV_ROLLBACK: commit_with_tpm #3 failed");
     }
 
-    // Warm reboot: TPM NV counter stays at 3 (`min_expected = 2`); replacing disk with gen1 (`ctr = 1`) must fail!
+    // Warm reboot: TPM NV counter stays at 3 (zero-slack `min_expected = 3`, Claude High 1).
+    // Replacing disk with gen1 (`ctr = 1`) OR 1-commit-old gen2 (`ctr = 2`) MUST fail immediately!
     let _ = tpm.startup(TPM_SU_CLEAR);
     let mut stale_disk = snapshot_gen1;
     let mut store_rb = alloc::boxed::Box::new(ShellStore::new(AHCI_STATE_LAYOUT, 1216));
@@ -761,10 +787,24 @@ pub(crate) fn banner_tpm_nv_rollback() {
     if store_rb.boot_with_tpm(&mut stale_disk, &mut sh_rb, &keys, 2, Some(&mut tpm), None)
         != Err(BootError::Rollback {
             found: 1,
-            min_expected: 2,
+            min_expected: 3,
         })
     {
-        panic!("TPM_NV_ROLLBACK: whole-disk rollback was not rejected");
+        panic!("TPM_NV_ROLLBACK: whole-disk rollback (gen1) was not rejected");
+    }
+    let mut stale_disk_gen2 = snapshot_gen2;
+    if store_rb.boot_with_tpm(
+        &mut stale_disk_gen2,
+        &mut sh_rb,
+        &keys,
+        2,
+        Some(&mut tpm),
+        None,
+    ) != Err(BootError::Rollback {
+        found: 2,
+        min_expected: 3,
+    }) {
+        panic!("TPM_NV_ROLLBACK: 1-commit-old rollback (gen2) was not immediately rejected");
     }
 
     // Anchored disk without TPM (`None`) must fail closed, and blank disk without re-anchor token must fail closed!
