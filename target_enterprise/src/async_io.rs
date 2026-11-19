@@ -268,6 +268,246 @@ impl<const N: usize> IoCompletionRing<N> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wrap-safe hardware TSC / monotonic tick deadlines and bounded polling
+// ---------------------------------------------------------------------------
+
+/// Maximum tick delta representable by modular signed-half comparison (`2^63 - 1`).
+const MAX_DEADLINE_TICKS: u64 = (1u64 << 63) - 1;
+
+/// Wrap-safe monotonic 64-bit tick deadline (`RDTSC` or virtual test clock).
+///
+/// Expiry uses modular half-range comparison
+/// (`now.wrapping_sub(deadline) < (1u64 << 63)`), so deadlines crossing
+/// `u64::MAX -> 0` behave identically to non-wrapping intervals for any timeout
+/// strictly shorter than `2^63` ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TscDeadline {
+    deadline: u64,
+}
+
+impl TscDeadline {
+    /// Construct a deadline `delta_ticks` in the future from `now`.
+    ///
+    /// Durations exceeding `2^63 - 1` ticks are clamped to `2^63 - 1` so the
+    /// deadline never aliases into the "already expired" half of the 64-bit
+    /// modular ring. A `delta_ticks` of `0` expires immediately at `now`.
+    #[inline]
+    pub const fn from_ticks(now: u64, delta_ticks: u64) -> Self {
+        let clamped = if delta_ticks > MAX_DEADLINE_TICKS {
+            MAX_DEADLINE_TICKS
+        } else {
+            delta_ticks
+        };
+        Self {
+            deadline: now.wrapping_add(clamped),
+        }
+    }
+
+    /// Construct a deadline `timeout_ms` milliseconds in the future given
+    /// current counter `now` and calibrated frequency `hz` (ticks per second).
+    ///
+    /// A `timeout_ms` of `0` yields an immediately expired deadline (`now`).
+    /// For `timeout_ms > 0`, the computed tick delta is at least `1` (so coarse
+    /// synthetic clocks never truncate a positive timeout down to `0`) and at
+    /// most `2^63 - 1`.
+    #[inline]
+    pub const fn from_ms(now: u64, hz: u64, timeout_ms: u32) -> Self {
+        if timeout_ms == 0 {
+            return Self { deadline: now };
+        }
+        let raw = (hz as u128).saturating_mul(timeout_ms as u128) / 1_000;
+        let delta = if raw == 0 {
+            1
+        } else if raw > MAX_DEADLINE_TICKS as u128 {
+            MAX_DEADLINE_TICKS
+        } else {
+            raw as u64
+        };
+        Self::from_ticks(now, delta)
+    }
+
+    /// Raw 64-bit counter value at which this deadline expires.
+    #[inline]
+    pub const fn deadline_ticks(&self) -> u64 {
+        self.deadline
+    }
+
+    /// Return `true` once `now` has reached or passed this deadline (wrap-safe).
+    #[inline]
+    pub const fn is_expired(&self, now: u64) -> bool {
+        now.wrapping_sub(self.deadline) < (1u64 << 63)
+    }
+
+    /// Remaining ticks until expiry, or `0` if already expired.
+    #[inline]
+    pub const fn remaining_ticks(&self, now: u64) -> u64 {
+        if self.is_expired(now) {
+            0
+        } else {
+            self.deadline.wrapping_sub(now)
+        }
+    }
+}
+
+/// Monotonic tick clock backing hardware and host-emulated timeout deadlines.
+pub trait DeadlineClock {
+    /// Read the current 64-bit monotonic tick counter.
+    fn now_ticks(&mut self) -> u64;
+
+    /// Nominal frequency of [`Self::now_ticks`] in ticks per second (Hz).
+    fn ticks_per_sec(&self) -> u64;
+
+    /// Construct a [`TscDeadline`] `timeout_ms` milliseconds from now.
+    fn deadline_ms(&mut self, timeout_ms: u32) -> TscDeadline {
+        let now = self.now_ticks();
+        TscDeadline::from_ms(now, self.ticks_per_sec(), timeout_ms)
+    }
+}
+
+/// Deterministic virtual [`DeadlineClock`] that advances by a fixed tick step
+/// on every [`DeadlineClock::now_ticks`] read.
+///
+/// Useful for host-side driver tests and fault sweeps: supports starting near
+/// `u64::MAX` to verify 64-bit counter wrap-around and large tick steps so
+/// timeout sweeps execute instantaneously without burning spin iterations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepClock {
+    now: u64,
+    step_ticks: u64,
+    hz: u64,
+}
+
+impl StepClock {
+    /// Construct a clock starting at `start`, advancing by `step_ticks` on each
+    /// [`DeadlineClock::now_ticks`] read, with nominal frequency `hz` Hz.
+    #[inline]
+    pub const fn new(start: u64, step_ticks: u64, hz: u64) -> Self {
+        Self {
+            now: start,
+            step_ticks,
+            hz,
+        }
+    }
+
+    /// Construct a millisecond-resolution clock (`hz = 1_000`) starting at
+    /// `start_ms` and advancing by `step_ms` per read.
+    #[inline]
+    pub const fn millis(start_ms: u64, step_ms: u64) -> Self {
+        Self {
+            now: start_ms,
+            step_ticks: step_ms,
+            hz: 1_000,
+        }
+    }
+
+    /// Inspect the next tick value that [`DeadlineClock::now_ticks`] will return
+    /// without advancing the clock.
+    #[inline]
+    pub const fn peek(&self) -> u64 {
+        self.now
+    }
+
+    /// Manually advance the clock by `ticks` (wrapping at `u64::MAX`).
+    #[inline]
+    pub fn advance(&mut self, ticks: u64) {
+        self.now = self.now.wrapping_add(ticks);
+    }
+}
+
+impl DeadlineClock for StepClock {
+    #[inline]
+    fn now_ticks(&mut self) -> u64 {
+        let cur = self.now;
+        self.now = self.now.wrapping_add(self.step_ticks);
+        cur
+    }
+
+    #[inline]
+    fn ticks_per_sec(&self) -> u64 {
+        self.hz
+    }
+}
+
+/// Terminal failure returned by [`poll_until_deadline`] and
+/// [`poll_ring_until_deadline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollDeadlineError<E> {
+    /// The polled device reported a terminal error before the deadline expired.
+    Device(E),
+    /// The [`TscDeadline`] expired before the operation completed.
+    Timeout,
+}
+
+/// Poll `poll_done` until it yields `Ok(Some(value))`, returns `Err(err)`, or
+/// `clock` reaches `deadline`.
+///
+/// Performs one final `poll_done()` re-check immediately after observing
+/// expiry so a completion arriving concurrently with the deadline edge is not
+/// spuriously discarded. Invokes `on_wait` between incomplete polls.
+pub fn poll_until_deadline<C, T, E, F, W>(
+    clock: &mut C,
+    deadline: TscDeadline,
+    mut poll_done: F,
+    mut on_wait: W,
+) -> Result<T, PollDeadlineError<E>>
+where
+    C: DeadlineClock,
+    F: FnMut() -> Result<Option<T>, E>,
+    W: FnMut(),
+{
+    loop {
+        match poll_done() {
+            Ok(Some(value)) => return Ok(value),
+            Err(err) => return Err(PollDeadlineError::Device(err)),
+            Ok(None) => {}
+        }
+        if deadline.is_expired(clock.now_ticks()) {
+            return match poll_done() {
+                Ok(Some(value)) => Ok(value),
+                Err(err) => Err(PollDeadlineError::Device(err)),
+                Ok(None) => Err(PollDeadlineError::Timeout),
+            };
+        }
+        on_wait();
+    }
+}
+
+/// Submit an in-flight entry to `ring`, poll via [`poll_until_deadline`], and
+/// guarantee the slot is either completed+reaped on success or cancelled via
+/// [`IoCompletionRing::cancel_timed_out`] on device error or timeout.
+pub fn poll_ring_until_deadline<const N: usize, C, T, E, F, W>(
+    ring: &mut IoCompletionRing<N>,
+    kind: AsyncIoKind,
+    hw_slot: u16,
+    clock: &mut C,
+    deadline: TscDeadline,
+    poll_done: F,
+    on_wait: W,
+) -> Result<T, PollDeadlineError<E>>
+where
+    C: DeadlineClock,
+    F: FnMut() -> Result<Option<T>, E>,
+    W: FnMut(),
+{
+    let tag = ring.submit(kind, hw_slot).ok();
+    match poll_until_deadline(clock, deadline, poll_done, on_wait) {
+        Ok(value) => {
+            if let Some(t) = tag {
+                let _ = ring.complete(t, 0, false);
+                let _ = ring.reap(t);
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            if let Some(t) = tag {
+                let _ = ring.cancel_timed_out(t);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Encode the x86-64 Local APIC physical MSI address (`0xFEE0_0000 | (apic_id << 12)`),
 /// physical destination mode (`DM = 0`), redirection hint off (`RH = 0`).
 #[inline]
@@ -645,5 +885,207 @@ mod tests {
             bus.regs, before,
             "enable_pci_msi must not wrap or mutate PCI config space on truncated MSI capability"
         );
+    }
+
+    #[test]
+    fn tsc_deadline_handles_u64_max_to_zero_wraparound() {
+        let start = u64::MAX - 25;
+        let dl = TscDeadline::from_ticks(start, 60);
+        // `u64::MAX - 25 + 60 = 34` (mod 2^64).
+        assert_eq!(dl.deadline_ticks(), 34);
+
+        // Before wrap: must not be expired.
+        assert!(!dl.is_expired(start));
+        assert_eq!(dl.remaining_ticks(start), 60);
+        assert!(!dl.is_expired(u64::MAX));
+        assert_eq!(dl.remaining_ticks(u64::MAX), 35);
+
+        // Immediately after wrap (0..33): still not expired.
+        assert!(!dl.is_expired(0));
+        assert_eq!(dl.remaining_ticks(0), 34);
+        assert!(!dl.is_expired(33));
+        assert_eq!(dl.remaining_ticks(33), 1);
+
+        // Exact deadline tick (34) and after (35, 10_000): expired.
+        assert!(dl.is_expired(34));
+        assert_eq!(dl.remaining_ticks(34), 0);
+        assert!(dl.is_expired(35));
+        assert!(dl.is_expired(10_000));
+    }
+
+    #[test]
+    fn tsc_deadline_from_ms_scales_real_and_synthetic_clocks_and_clamps() {
+        // 2.4 GHz real hardware TSC, 2_000 ms timeout = 4_800_000_000 cycles.
+        let dl = TscDeadline::from_ms(1_000, 2_400_000_000, 2_000);
+        assert_eq!(dl.deadline_ticks(), 1_000 + 4_800_000_000);
+        assert!(!dl.is_expired(1_000 + 4_799_999_999));
+        assert!(dl.is_expired(1_000 + 4_800_000_000));
+
+        // 0 ms expires immediately.
+        let immediate = TscDeadline::from_ms(500, 2_400_000_000, 0);
+        assert!(immediate.is_expired(500));
+
+        // Coarse clock (100 Hz) with 1 ms rounds up to at least 1 tick (never 0).
+        let coarse = TscDeadline::from_ms(10, 100, 1);
+        assert_eq!(coarse.deadline_ticks(), 11);
+        assert!(!coarse.is_expired(10));
+        assert!(coarse.is_expired(11));
+
+        // Overflowing huge duration clamps to `2^63 - 1` so `is_expired(now)` stays false.
+        let huge = TscDeadline::from_ticks(42, u64::MAX);
+        assert!(!huge.is_expired(42));
+        assert_eq!(huge.remaining_ticks(42), (1u64 << 63) - 1);
+    }
+
+    #[test]
+    fn poll_until_deadline_covers_early_completion_error_timeout_and_wrap() {
+        // 1. Early completion before deadline.
+        let mut clk = StepClock::millis(100, 10);
+        let dl = clk.deadline_ms(200);
+        let mut polls = 0u32;
+        let mut waits = 0u32;
+        let res: Result<u32, PollDeadlineError<u8>> = poll_until_deadline(
+            &mut clk,
+            dl,
+            || {
+                polls += 1;
+                if polls == 4 {
+                    Ok(Some(0xCAFE))
+                } else {
+                    Ok(None)
+                }
+            },
+            || waits += 1,
+        );
+        assert_eq!(res, Ok(0xCAFE));
+        assert_eq!(polls, 4);
+        assert_eq!(waits, 3);
+
+        // 2. Device error aborts immediately without waiting until deadline.
+        let mut clk_err = StepClock::millis(0, 1);
+        let dl_err = clk_err.deadline_ms(5_000);
+        let mut err_polls = 0u32;
+        let res_err: Result<u32, PollDeadlineError<u16>> = poll_until_deadline(
+            &mut clk_err,
+            dl_err,
+            || {
+                err_polls += 1;
+                if err_polls == 2 {
+                    Err(0x0080)
+                } else {
+                    Ok(None)
+                }
+            },
+            || {},
+        );
+        assert_eq!(res_err, Err(PollDeadlineError::Device(0x0080)));
+        assert_eq!(err_polls, 2);
+
+        // 3. Timeout expiry crossing `u64::MAX -> 0` wrap boundary.
+        let mut wrap_clk = StepClock::new(u64::MAX - 30, 10, 1_000);
+        let wrap_dl = wrap_clk.deadline_ms(100); // start=u64::MAX-30 -> deadline=69
+        let mut wrap_waits = 0u32;
+        let res_to: Result<u32, PollDeadlineError<u8>> = poll_until_deadline(
+            &mut wrap_clk,
+            wrap_dl,
+            || Ok(None),
+            || wrap_waits += 1,
+        );
+        assert_eq!(res_to, Err(PollDeadlineError::Timeout));
+        assert!(wrap_waits >= 9, "expected ~10 waits across u64::MAX wrap, got {wrap_waits}");
+        assert!(wrap_dl.is_expired(wrap_clk.peek()));
+
+        // 4. Completion arriving right on the final post-expiry TOCTOU check succeeds.
+        let mut edge_clk = StepClock::millis(0, 100);
+        let edge_dl = edge_clk.deadline_ms(100); // deadline = 100; next read returns 100 (expired)
+        let mut edge_polls = 0u32;
+        let res_edge: Result<u32, PollDeadlineError<u8>> = poll_until_deadline(
+            &mut edge_clk,
+            edge_dl,
+            || {
+                edge_polls += 1;
+                if edge_polls == 2 {
+                    Ok(Some(77))
+                } else {
+                    Ok(None)
+                }
+            },
+            || panic!("on_wait must not run once deadline expires"),
+        );
+        assert_eq!(res_edge, Ok(77));
+        assert_eq!(edge_polls, 2);
+    }
+
+    #[test]
+    fn poll_ring_until_deadline_reaps_success_and_cancels_error_or_timeout_without_leaking_slots() {
+        let mut ring = IoCompletionRing::<16>::new();
+
+        // Early completion -> reaped cleanly.
+        let mut clk = StepClock::millis(0, 10);
+        let dl = clk.deadline_ms(100);
+        let ok: Result<&str, PollDeadlineError<&str>> = poll_ring_until_deadline(
+            &mut ring,
+            AsyncIoKind::BlockRead,
+            0,
+            &mut clk,
+            dl,
+            || Ok(Some("ok")),
+            || {},
+        );
+        assert_eq!(ok, Ok("ok"));
+        assert_eq!(ring.inflight_count(), 0);
+        assert_eq!(ring.total_completed, 1);
+        assert_eq!(ring.timeouts, 0);
+
+        // Device error -> slot cancelled (zero leak).
+        let dl_err = clk.deadline_ms(100);
+        let err: Result<&str, PollDeadlineError<&str>> = poll_ring_until_deadline(
+            &mut ring,
+            AsyncIoKind::BlockWrite,
+            1,
+            &mut clk,
+            dl_err,
+            || Err("ioerr"),
+            || {},
+        );
+        assert_eq!(err, Err(PollDeadlineError::Device("ioerr")));
+        assert_eq!(ring.inflight_count(), 0);
+        assert_eq!(ring.total_completed, 1);
+        assert_eq!(ring.timeouts, 1);
+
+        // 32 consecutive timeouts on a 16-slot ring (matching GLOBAL_IO_RING depth)
+        // must cancel every slot so the ring never fills up or leaks.
+        let mut i = 0u16;
+        while i < 32 {
+            let dl_to = clk.deadline_ms(30);
+            let to: Result<u8, PollDeadlineError<u8>> = poll_ring_until_deadline(
+                &mut ring,
+                AsyncIoKind::BlockFlush,
+                i,
+                &mut clk,
+                dl_to,
+                || Ok(None),
+                || {},
+            );
+            assert_eq!(to, Err(PollDeadlineError::Timeout));
+            assert_eq!(ring.inflight_count(), 0);
+            i += 1;
+        }
+        assert_eq!(ring.timeouts, 33);
+
+        // Ring remains completely usable after 33 cancellations.
+        let dl_post = clk.deadline_ms(50);
+        let post: Result<u8, PollDeadlineError<u8>> = poll_ring_until_deadline(
+            &mut ring,
+            AsyncIoKind::BlockRead,
+            0,
+            &mut clk,
+            dl_post,
+            || Ok(Some(99)),
+            || {},
+        );
+        assert_eq!(post, Ok(99));
+        assert_eq!(ring.inflight_count(), 0);
+        assert_eq!(ring.total_completed, 2);
     }
 }

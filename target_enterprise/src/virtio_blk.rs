@@ -48,12 +48,17 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use alloc::vec;
+use alloc::vec::Vec;
 use cuttle_contracts::{
     virtio_blk_device_cfg as dcfg, virtio_blk_feature as feat, virtio_blk_req_type as req_type,
     virtio_blk_status_byte as st, virtio_common_cfg as ccfg, virtio_status, virtq_desc_flags,
     BlockDeviceVirtio, MmioBus, VirtBlkError, VirtBlkRequest, VirtqDesc, VIRTIO_BLK_HDR_LEN,
     VIRTIO_BLK_QUEUE_REQUESTQ, VIRTIO_BLK_SECTOR_SIZE, VIRTIO_BLK_STATUS_LEN,
 };
+
+use crate::async_io::{poll_until_deadline, DeadlineClock, PollDeadlineError};
+use crate::state_store::{IoFault, SectorIo, SECTOR_BYTES};
 
 // ---------------------------------------------------------------------------
 // Geometry constants
@@ -727,9 +732,12 @@ pub struct MemVirtioBlkBus {
     // Device-cfg.
     capacity_sectors: u64,
     blk_size: u32,
-    // Backing disk: fixed 32 sectors (16 KiB) at 512 B each. Sized
-    // small so the bus structure fits on test + kernel stacks.
+    // Backing disk: fixed 32 sectors (16 KiB) inline at 512 B each when
+    // `disk_ext` is `None`. Sized small so `MemVirtioBlkBus::new()` fits
+    // on test + kernel stacks and in `static` mutexes.
     disk: [u8; Self::DISK_BYTES],
+    // Optional heap-backed disk for full-size `ShellStore` tests.
+    disk_ext: Option<Vec<u8>>,
     // Logs / fixtures.
     status_log: [StatusWrite; STATUS_LOG_CAP],
     status_log_len: usize,
@@ -741,6 +749,24 @@ pub struct MemVirtioBlkBus {
     /// Force the next request to fail with the given status byte.
     /// 0 means "let it succeed". Test-only knob.
     force_status: u8,
+    /// One-shot fault: clear `DRIVER_OK` in `device_status` reads once
+    /// `io_op_count` reaches this index.
+    pub drop_driver_ok_on_op: Option<usize>,
+    /// One-shot fault: corrupt the read-back `QUEUE_DESC` (PFN) address once
+    /// `io_op_count` reaches this index.
+    pub corrupt_pfn_on_op: Option<usize>,
+    /// One-shot fault: drop request processing / completion (`used.idx` never
+    /// advances) when `io_op_count` reaches this index.
+    pub stall_completion_on_op: Option<usize>,
+    /// Sticky fault: once the device has reached `DRIVER_OK` at least once,
+    /// reject subsequent re-initialisations by clearing `DRIVER_OK` and
+    /// setting `virtio_status::FAILED`.
+    pub fail_reinit: bool,
+    io_op_count: usize,
+    io_read_count: usize,
+    io_write_count: usize,
+    io_flush_count: usize,
+    has_driver_ok_once: bool,
 }
 
 impl Default for MemVirtioBlkBus {
@@ -775,6 +801,7 @@ impl MemVirtioBlkBus {
             capacity_sectors: Self::DISK_SECTORS,
             blk_size: VIRTIO_BLK_SECTOR_SIZE as u32,
             disk: [0u8; Self::DISK_BYTES],
+            disk_ext: None,
             status_log: [StatusWrite { value: 0 }; STATUS_LOG_CAP],
             status_log_len: 0,
             observations: [ReqObservation {
@@ -787,7 +814,70 @@ impl MemVirtioBlkBus {
             observations_len: 0,
             notify_count: 0,
             force_status: 0,
+            drop_driver_ok_on_op: None,
+            corrupt_pfn_on_op: None,
+            stall_completion_on_op: None,
+            fail_reinit: false,
+            io_op_count: 0,
+            io_read_count: 0,
+            io_write_count: 0,
+            io_flush_count: 0,
+            has_driver_ok_once: false,
         }
+    }
+
+    /// Construct a heap-backed emulator sized to `sectors` 512-byte sectors
+    /// (for full `ShellStore` persistence and mid-commit fault sweeps).
+    pub fn with_capacity_sectors(sectors: usize) -> Self {
+        let mut bus = Self::new();
+        bus.capacity_sectors = sectors as u64;
+        bus.disk_ext = Some(vec![0u8; sectors.saturating_mul(VIRTIO_BLK_SECTOR_SIZE)]);
+        bus
+    }
+
+    /// Borrow the active backing disk byte slice (`disk_ext` if allocated,
+    /// otherwise the inline 32-sector `disk`).
+    pub fn disk_bytes(&self) -> &[u8] {
+        match self.disk_ext.as_deref() {
+            Some(ext) => ext,
+            None => &self.disk,
+        }
+    }
+
+    /// Mutably borrow the active backing disk byte slice.
+    pub fn disk_bytes_mut(&mut self) -> &mut [u8] {
+        match self.disk_ext.as_deref_mut() {
+            Some(ext) => ext,
+            None => &mut self.disk,
+        }
+    }
+
+    /// Total I/O requests observed since construction or [`Self::reset_io_counters`].
+    pub fn io_op_count(&self) -> usize {
+        self.io_op_count
+    }
+
+    /// Total Read (`IN`) requests observed since construction or reset.
+    pub fn io_read_count(&self) -> usize {
+        self.io_read_count
+    }
+
+    /// Total Write (`OUT`) requests observed since construction or reset.
+    pub fn io_write_count(&self) -> usize {
+        self.io_write_count
+    }
+
+    /// Total Flush (`FLUSH`) requests observed since construction or reset.
+    pub fn io_flush_count(&self) -> usize {
+        self.io_flush_count
+    }
+
+    /// Reset all I/O telemetry counters to zero.
+    pub fn reset_io_counters(&mut self) {
+        self.io_op_count = 0;
+        self.io_read_count = 0;
+        self.io_write_count = 0;
+        self.io_flush_count = 0;
     }
 
     /// Override the device-cfg `capacity` field. Useful for testing
@@ -842,11 +932,11 @@ impl MemVirtioBlkBus {
         &self.observations[..self.observations_len]
     }
 
-    fn checked_sector_range(sector: u64) -> Option<(usize, usize)> {
+    fn checked_sector_range_len(sector: u64, disk_bytes: usize) -> Option<(usize, usize)> {
         let sec = usize::try_from(sector).ok()?;
         let off = sec.checked_mul(VIRTIO_BLK_SECTOR_SIZE)?;
         let end = off.checked_add(VIRTIO_BLK_SECTOR_SIZE)?;
-        if end > Self::DISK_BYTES {
+        if end > disk_bytes {
             return None;
         }
         Some((off, end))
@@ -854,10 +944,11 @@ impl MemVirtioBlkBus {
 
     /// Borrow the backing-disk bytes for sector `sector`.
     pub fn disk_sector(&self, sector: u64) -> &[u8] {
-        let Some((off, end)) = Self::checked_sector_range(sector) else {
-            return &self.disk[0..0];
+        let disk = self.disk_bytes();
+        let Some((off, end)) = Self::checked_sector_range_len(sector, disk.len()) else {
+            return &disk[0..0];
         };
-        &self.disk[off..end]
+        &disk[off..end]
     }
 
     /// Plant `data` (must be 512 bytes) at sector `sector` of the
@@ -866,24 +957,34 @@ impl MemVirtioBlkBus {
         if data.len() != VIRTIO_BLK_SECTOR_SIZE {
             return false;
         }
-        let Some((off, end)) = Self::checked_sector_range(sector) else {
+        let disk = self.disk_bytes_mut();
+        let Some((off, end)) = Self::checked_sector_range_len(sector, disk.len()) else {
             return false;
         };
-        self.disk[off..end].copy_from_slice(data);
+        disk[off..end].copy_from_slice(data);
         true
     }
 
     /// Process a single submitted request. Walks the descriptor
-    /// chain at slots 0/1/2, decodes the header, executes the
-    /// request against the backing disk, writes the device-written
-    /// data (for reads) and the status byte. Mirrors what a real
-    /// VirtIO-blk device does on doorbell.
+    /// chain (2-descriptor for FLUSH or 3-descriptor for IN/OUT), decodes
+    /// the header, executes the request against the backing disk, writes
+    /// the device-written data (for reads) and the status byte. Mirrors what
+    /// a real VirtIO-blk device does on doorbell.
     fn process_request(&mut self) {
         let driver_avail_idx = self.read_avail_idx(self.queue_driver);
         let device_used_idx = self.read_used_idx_internal(self.queue_device);
         if driver_avail_idx == device_used_idx {
             return;
         }
+
+        if self.stall_completion_on_op == Some(self.io_op_count) {
+            self.stall_completion_on_op = None;
+            self.io_op_count = self.io_op_count.saturating_add(1);
+            // Drop completion without touching disk or advancing `used.idx`
+            // so the driver hits its calibrated deadline timeout and reinits.
+            return;
+        }
+        self.io_op_count = self.io_op_count.saturating_add(1);
 
         // Read the head index from the avail ring slot.
         let avail_slot = (device_used_idx as usize) & (QUEUE_SIZE_USIZE - 1);
@@ -892,16 +993,23 @@ impl MemVirtioBlkBus {
         self.read_shadow(head_off, &mut head_le);
         let head_idx = u16::from_le_bytes(head_le);
 
-        // Decode the three descriptors.
+        // Decode the descriptor chain: 2-descriptor (`head -> status`, used by
+        // `FLUSH`) or 3-descriptor (`head -> data -> status`, used by `IN`/`OUT`).
         let mut bytes = [0u8; 16];
         self.read_shadow(self.queue_desc + (head_idx as u64) * 16, &mut bytes);
         let head_desc = decode_desc(&bytes);
         let next1 = head_desc.next;
         self.read_shadow(self.queue_desc + (next1 as u64) * 16, &mut bytes);
-        let data_desc = decode_desc(&bytes);
-        let next2 = data_desc.next;
-        self.read_shadow(self.queue_desc + (next2 as u64) * 16, &mut bytes);
-        let status_desc = decode_desc(&bytes);
+        let second_desc = decode_desc(&bytes);
+        let (has_data_desc, data_desc, status_desc) =
+            if (second_desc.flags & virtq_desc_flags::NEXT) != 0 {
+                let next2 = second_desc.next;
+                self.read_shadow(self.queue_desc + (next2 as u64) * 16, &mut bytes);
+                let third_desc = decode_desc(&bytes);
+                (true, second_desc, third_desc)
+            } else {
+                (false, second_desc, second_desc)
+            };
 
         // Read the header bytes from shadow at head_desc.addr.
         let mut hdr_bytes = [0u8; VIRTIO_BLK_HDR_LEN];
@@ -913,7 +1021,8 @@ impl MemVirtioBlkBus {
         // first (immutable borrows of self.shadow) then write into
         // the observation slot.
         if self.observations_len < REQ_OBSERVATION_CAP {
-            let (payload, payload_len) = if header.req_type == req_type::OUT
+            let (payload, payload_len) = if has_data_desc
+                && header.req_type == req_type::OUT
                 && (data_desc.flags & virtq_desc_flags::WRITE) == 0
             {
                 let mut payload = [0u8; VIRTIO_BLK_SECTOR_SIZE];
@@ -933,6 +1042,7 @@ impl MemVirtioBlkBus {
         }
 
         // Determine the status byte. force_status takes priority.
+        let disk_len = self.disk_bytes().len();
         let status_byte = if self.force_status != 0 {
             let s = self.force_status;
             self.force_status = 0;
@@ -940,11 +1050,12 @@ impl MemVirtioBlkBus {
         } else {
             match header.req_type {
                 req_type::IN => {
-                    // Bounds-check the sector against the disk.
-                    if let Some((off, end)) = Self::checked_sector_range(header.sector) {
+                    self.io_read_count = self.io_read_count.saturating_add(1);
+                    if let Some((off, end)) =
+                        Self::checked_sector_range_len(header.sector, disk_len)
+                    {
                         let mut buf = [0u8; VIRTIO_BLK_SECTOR_SIZE];
-                        buf.copy_from_slice(&self.disk[off..end]);
-                        // Honour data descriptor's len cap (clamped at 512).
+                        buf.copy_from_slice(&self.disk_bytes()[off..end]);
                         let take = core::cmp::min(data_desc.len as usize, VIRTIO_BLK_SECTOR_SIZE);
                         self.write_shadow(data_desc.addr, &buf[..take]);
                         st::OK
@@ -953,17 +1064,23 @@ impl MemVirtioBlkBus {
                     }
                 }
                 req_type::OUT => {
-                    if let Some((off, end)) = Self::checked_sector_range(header.sector) {
+                    self.io_write_count = self.io_write_count.saturating_add(1);
+                    if let Some((off, end)) =
+                        Self::checked_sector_range_len(header.sector, disk_len)
+                    {
                         let mut buf = [0u8; VIRTIO_BLK_SECTOR_SIZE];
                         let take = core::cmp::min(data_desc.len as usize, VIRTIO_BLK_SECTOR_SIZE);
                         self.read_shadow(data_desc.addr, &mut buf[..take]);
-                        self.disk[off..end].copy_from_slice(&buf);
+                        self.disk_bytes_mut()[off..end].copy_from_slice(&buf);
                         st::OK
                     } else {
                         st::IOERR
                     }
                 }
-                req_type::FLUSH => st::OK,
+                req_type::FLUSH => {
+                    self.io_flush_count = self.io_flush_count.saturating_add(1);
+                    st::OK
+                }
                 _ => st::UNSUPP,
             }
         };
@@ -972,9 +1089,7 @@ impl MemVirtioBlkBus {
         self.write_shadow(status_desc.addr, &[status_byte]);
 
         // Publish to the used ring: id (u32) = head_idx, len = total
-        // bytes the device wrote (for reads: 512; for writes: 0; the
-        // status byte is universal but spec implementations vary —
-        // we use sector-size + 1 to match QEMU's behaviour).
+        // bytes the device wrote (for reads: 512; for writes/flush: 1).
         let used_slot = (device_used_idx as usize) & (QUEUE_SIZE_USIZE - 1);
         let entry_off = self.queue_device + 4 + (used_slot as u64) * 8;
         let id_le = (head_idx as u32).to_le_bytes();
@@ -1036,14 +1151,42 @@ impl MemVirtioBlkBus {
 impl MmioBus for MemVirtioBlkBus {
     fn read_common_u8(&self, off: usize) -> u8 {
         match off {
-            ccfg::DEVICE_STATUS => self.device_status,
+            ccfg::DEVICE_STATUS => {
+                let mut v = self.device_status;
+                if self.drop_driver_ok_on_op == Some(self.io_op_count) {
+                    v &= !virtio_status::DRIVER_OK;
+                }
+                v
+            }
             _ => 0,
         }
     }
 
     fn write_common_u8(&mut self, off: usize, val: u8) {
         if off == ccfg::DEVICE_STATUS {
-            self.device_status = val;
+            if val == 0 {
+                self.device_status = 0;
+                self.queue_enable = 0;
+                self.queue_desc = 0;
+                self.queue_driver = 0;
+                self.queue_device = 0;
+                if self.drop_driver_ok_on_op == Some(self.io_op_count) {
+                    self.drop_driver_ok_on_op = None;
+                }
+                if self.corrupt_pfn_on_op == Some(self.io_op_count) {
+                    self.corrupt_pfn_on_op = None;
+                }
+            } else if (val & virtio_status::DRIVER_OK) != 0 {
+                if self.fail_reinit && self.has_driver_ok_once {
+                    self.device_status =
+                        (val & !virtio_status::DRIVER_OK) | virtio_status::FAILED;
+                } else {
+                    self.device_status = val;
+                    self.has_driver_ok_once = true;
+                }
+            } else {
+                self.device_status = val;
+            }
             if self.status_log_len < STATUS_LOG_CAP {
                 self.status_log[self.status_log_len] = StatusWrite { value: val };
                 self.status_log_len += 1;
@@ -1055,6 +1198,7 @@ impl MmioBus for MemVirtioBlkBus {
         match off {
             ccfg::QUEUE_SIZE => self.queue_size,
             ccfg::QUEUE_NOTIFY_OFF => self.queue_select,
+            ccfg::QUEUE_ENABLE => self.queue_enable,
             _ => 0,
         }
     }
@@ -1075,6 +1219,24 @@ impl MmioBus for MemVirtioBlkBus {
                 1 => (self.device_features >> 32) as u32,
                 _ => 0,
             },
+            ccfg::QUEUE_DESC => {
+                if self.corrupt_pfn_on_op == Some(self.io_op_count) {
+                    0
+                } else {
+                    self.queue_desc as u32
+                }
+            }
+            x if x == ccfg::QUEUE_DESC + 4 => {
+                if self.corrupt_pfn_on_op == Some(self.io_op_count) {
+                    0
+                } else {
+                    (self.queue_desc >> 32) as u32
+                }
+            }
+            ccfg::QUEUE_DRIVER => self.queue_driver as u32,
+            x if x == ccfg::QUEUE_DRIVER + 4 => (self.queue_driver >> 32) as u32,
+            ccfg::QUEUE_DEVICE => self.queue_device as u32,
+            x if x == ccfg::QUEUE_DEVICE + 4 => (self.queue_device >> 32) as u32,
             _ => 0,
         }
     }
@@ -1135,6 +1297,377 @@ impl MmioBus for MemVirtioBlkBus {
 
     fn dma_read(&self, phys: u64, out: &mut [u8]) {
         self.read_shadow(phys, out);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SectorIo-implementing VirtIO-blk device (mirrors kernel hw_storage_drivers)
+// ---------------------------------------------------------------------------
+
+/// Pure `no_std` [`SectorIo`] VirtIO-blk driver generic over [`MmioBus`] and
+/// [`DeadlineClock`], mirroring `target_enterprise_kernel`'s
+/// `VirtioBlkHwState` + `VirtioBlkDisk` readiness, re-initialisation, and
+/// calibrated deadline timeout paths.
+///
+/// Key fail-closed invariant: if [`Self::is_ready`] detects a dropped
+/// `DRIVER_OK` bit, a `FAILED` status, or a corrupted queue descriptor/PFN
+/// address after write data has already been staged in `PHYS_REQ_DATA`,
+/// [`Self::reinit`] resets the device and zeroes the staged request buffers,
+/// and the in-flight operation immediately returns `Err(IoFault::DeviceError)`
+/// without notifying the queue — guaranteeing zeroed re-init buffers can
+/// never be silently written to disk.
+pub struct VirtioSectorDevice<B: MmioBus, C: DeadlineClock> {
+    bus: B,
+    clock: C,
+    initialised: bool,
+    capacity_sectors: u64,
+    read_only: bool,
+    has_flush: bool,
+    avail_idx: u16,
+    used_seen: u16,
+    reinit_count: u64,
+}
+
+impl<B: MmioBus, C: DeadlineClock> VirtioSectorDevice<B, C> {
+    /// Initialise the VirtIO-blk device, negotiate features (`VERSION_1`
+    /// required, `FLUSH`/`BLK_SIZE` optional), configure queue 0, and verify
+    /// `DRIVER_OK`.
+    pub fn new(bus: B, clock: C) -> Result<Self, IoFault> {
+        let mut dev = Self {
+            bus,
+            clock,
+            initialised: false,
+            capacity_sectors: 0,
+            read_only: false,
+            has_flush: false,
+            avail_idx: 0,
+            used_seen: 0,
+            reinit_count: 0,
+        };
+        dev.reinit()?;
+        Ok(dev)
+    }
+
+    /// Borrow the underlying [`MmioBus`].
+    pub fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// Mutably borrow the underlying [`MmioBus`].
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Borrow the deadline clock.
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    /// Mutably borrow the deadline clock.
+    pub fn clock_mut(&mut self) -> &mut C {
+        &mut self.clock
+    }
+
+    /// Consume the device and return the underlying `(bus, clock)` pair.
+    pub fn into_inner(self) -> (B, C) {
+        (self.bus, self.clock)
+    }
+
+    /// Number of successful [`Self::reinit`] handshakes completed.
+    pub fn reinit_count(&self) -> u64 {
+        self.reinit_count
+    }
+
+    /// Whether `VIRTIO_BLK_F_FLUSH` was negotiated.
+    pub fn has_flush(&self) -> bool {
+        self.has_flush
+    }
+
+    /// Return `true` iff the device reports `DRIVER_OK` (without `FAILED`),
+    /// queue 0 is enabled, and its queue descriptor base (`QUEUE_DESC`/PFN)
+    /// matches [`PHYS_REQ_DESC`].
+    pub fn is_ready(&self) -> bool {
+        if !self.initialised {
+            return false;
+        }
+        let status = self.bus.read_common_u8(ccfg::DEVICE_STATUS);
+        if (status & virtio_status::DRIVER_OK) == 0 || (status & virtio_status::FAILED) != 0 {
+            return false;
+        }
+        if self.bus.read_common_u16(ccfg::QUEUE_ENABLE) != 1 {
+            return false;
+        }
+        let desc_lo = self.bus.read_common_u32(ccfg::QUEUE_DESC) as u64;
+        let desc_hi = self.bus.read_common_u32(ccfg::QUEUE_DESC + 4) as u64;
+        (desc_lo | (desc_hi << 32)) == PHYS_REQ_DESC
+    }
+
+    /// Re-initialise the device if it is not currently ready.
+    ///
+    /// Only for use between operations (e.g., opening a handle on next boot):
+    /// re-initialisation clears the staged DMA buffers.
+    pub fn ensure_ready(&mut self) -> Result<(), IoFault> {
+        if !self.is_ready() {
+            self.reinit()?;
+        }
+        Ok(())
+    }
+
+    /// Reset and re-initialise the VirtIO-blk device, clearing all virtqueue
+    /// rings and staged request buffers (`PHYS_REQ_HEADER`/`DATA`/`STATUS`).
+    pub fn reinit(&mut self) -> Result<(), IoFault> {
+        self.initialised = false;
+
+        // 1. RESET (`device_status = 0`) and wait for `0` up to 2 s deadline.
+        self.bus.write_common_u8(ccfg::DEVICE_STATUS, 0);
+        {
+            let deadline = self.clock.deadline_ms(2_000);
+            let bus = &self.bus;
+            let clock = &mut self.clock;
+            match poll_until_deadline(
+                clock,
+                deadline,
+                || {
+                    if bus.read_common_u8(ccfg::DEVICE_STATUS) == 0 {
+                        Ok(Some(()))
+                    } else {
+                        Ok(None)
+                    }
+                },
+                core::hint::spin_loop,
+            ) {
+                Ok(()) => {}
+                Err(PollDeadlineError::Device(())) => return Err(IoFault::DeviceError),
+                Err(PollDeadlineError::Timeout) => return Err(IoFault::Timeout),
+            }
+        }
+
+        // 2. Zero virtqueue rings and staged request payload/header/status pages
+        //    (mirrors `hw_storage_drivers.rs` `VirtioBlkHwState::reinit_hw`).
+        let zero_desc = [0u8; QUEUE_SIZE_USIZE * 16];
+        let zero_avail = [0u8; 4 + QUEUE_SIZE_USIZE * 2];
+        let zero_used = [0u8; 4 + QUEUE_SIZE_USIZE * 8];
+        let zero_hdr = [0u8; VIRTIO_BLK_HDR_LEN];
+        let zero_data = [0u8; VIRTIO_BLK_SECTOR_SIZE];
+        self.bus.dma_write(PHYS_REQ_DESC, &zero_desc);
+        self.bus.dma_write(PHYS_REQ_AVAIL, &zero_avail);
+        self.bus.dma_write(PHYS_REQ_USED, &zero_used);
+        self.bus.dma_write(PHYS_REQ_HEADER, &zero_hdr);
+        self.bus.dma_write(PHYS_REQ_DATA, &zero_data);
+        self.bus.dma_write(PHYS_REQ_STATUS, &[0u8]);
+
+        // 3. ACK -> ACK | DRIVER -> feature negotiation.
+        self.bus
+            .write_common_u8(ccfg::DEVICE_STATUS, virtio_status::ACK);
+        self.bus.write_common_u8(
+            ccfg::DEVICE_STATUS,
+            virtio_status::ACK | virtio_status::DRIVER,
+        );
+        let offered = VirtioBlk::read_device_features(&mut self.bus);
+        if (offered & feat::VERSION_1) == 0 {
+            return Err(IoFault::DeviceError);
+        }
+        let read_only = (offered & feat::RO) != 0;
+        let accepted = (offered & feat::SEED_FEATURE_MASK) | feat::SEED_REQUIRED_MASK;
+        VirtioBlk::write_driver_features(&mut self.bus, accepted);
+
+        let with_features_ok =
+            virtio_status::ACK | virtio_status::DRIVER | virtio_status::FEATURES_OK;
+        self.bus
+            .write_common_u8(ccfg::DEVICE_STATUS, with_features_ok);
+        let after = self.bus.read_common_u8(ccfg::DEVICE_STATUS);
+        if (after & virtio_status::FAILED) != 0 || (after & virtio_status::FEATURES_OK) == 0 {
+            return Err(IoFault::DeviceError);
+        }
+
+        // 4. Capacity + queue 0 setup.
+        let cap = VirtioBlk::read_device_capacity(&self.bus);
+        if cap == 0 {
+            return Err(IoFault::DeviceError);
+        }
+        VirtioBlk::configure_queue(
+            &mut self.bus,
+            VIRTIO_BLK_QUEUE_REQUESTQ,
+            PHYS_REQ_DESC,
+            PHYS_REQ_AVAIL,
+            PHYS_REQ_USED,
+        )
+        .map_err(|_| IoFault::DeviceError)?;
+
+        // 5. DRIVER_OK + readback verification.
+        self.bus.write_common_u8(
+            ccfg::DEVICE_STATUS,
+            with_features_ok | virtio_status::DRIVER_OK,
+        );
+        let final_status = self.bus.read_common_u8(ccfg::DEVICE_STATUS);
+        if (final_status & virtio_status::FAILED) != 0
+            || (final_status & virtio_status::DRIVER_OK) == 0
+        {
+            return Err(IoFault::DeviceError);
+        }
+
+        self.capacity_sectors = cap;
+        self.read_only = read_only;
+        self.has_flush = (accepted & feat::FLUSH) != 0;
+        self.avail_idx = 0;
+        self.used_seen = 0;
+        self.initialised = true;
+        self.reinit_count = self.reinit_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn flush_descriptor_chain() -> (VirtqDesc, VirtqDesc) {
+        let head = VirtqDesc {
+            addr: PHYS_REQ_HEADER,
+            len: VIRTIO_BLK_HDR_LEN as u32,
+            flags: virtq_desc_flags::NEXT,
+            next: 1,
+        };
+        let status = VirtqDesc {
+            addr: PHYS_REQ_STATUS,
+            len: VIRTIO_BLK_STATUS_LEN as u32,
+            flags: virtq_desc_flags::WRITE,
+            next: 0,
+        };
+        (head, status)
+    }
+
+    fn submit_req(
+        &mut self,
+        req_kind: u32,
+        sector: u64,
+        has_data: bool,
+        device_writes_data: bool,
+    ) -> Result<(), IoFault> {
+        // Mirror kernel `VirtioBlkHwState::submit_req`: if the device is not
+        // ready after write data has been staged in `PHYS_REQ_DATA`, reinit
+        // (clearing staged buffers) and fail this op immediately.
+        if !self.is_ready() {
+            let _ = self.reinit();
+            return Err(IoFault::DeviceError);
+        }
+
+        let hdr = VirtBlkRequest {
+            req_type: req_kind,
+            reserved: 0,
+            sector,
+        };
+        let mut hdr_bytes = [0u8; VIRTIO_BLK_HDR_LEN];
+        encode_req_header(&hdr, &mut hdr_bytes);
+        self.bus.dma_write(PHYS_REQ_HEADER, &hdr_bytes);
+        self.bus.dma_write(PHYS_REQ_STATUS, &[st::SENTINEL]);
+
+        let mut desc_bytes = [0u8; 16];
+        if has_data {
+            let chain = if device_writes_data {
+                VirtioBlk::read_descriptor_chain()
+            } else {
+                VirtioBlk::write_descriptor_chain()
+            };
+            encode_desc(&chain.0, &mut desc_bytes);
+            self.bus.dma_write(PHYS_REQ_DESC, &desc_bytes);
+            encode_desc(&chain.1, &mut desc_bytes);
+            self.bus.dma_write(PHYS_REQ_DESC + 16, &desc_bytes);
+            encode_desc(&chain.2, &mut desc_bytes);
+            self.bus.dma_write(PHYS_REQ_DESC + 32, &desc_bytes);
+        } else {
+            let (head, status) = Self::flush_descriptor_chain();
+            encode_desc(&head, &mut desc_bytes);
+            self.bus.dma_write(PHYS_REQ_DESC, &desc_bytes);
+            encode_desc(&status, &mut desc_bytes);
+            self.bus.dma_write(PHYS_REQ_DESC + 16, &desc_bytes);
+        }
+
+        let slot = (self.avail_idx as usize) & (QUEUE_SIZE_USIZE - 1);
+        self.bus
+            .dma_write(PHYS_REQ_AVAIL + 4 + (slot as u64) * 2, &0u16.to_le_bytes());
+        let new_idx = self.avail_idx.wrapping_add(1);
+        self.bus.dma_write(PHYS_REQ_AVAIL + 2, &new_idx.to_le_bytes());
+        self.avail_idx = new_idx;
+        self.bus.notify_queue(VIRTIO_BLK_QUEUE_REQUESTQ);
+
+        let target = self.used_seen.wrapping_add(1);
+        let timeout_ms = if !has_data { 5_000 } else { 2_000 };
+        let deadline = self.clock.deadline_ms(timeout_ms);
+        let wait_res: Result<(), PollDeadlineError<()>> = {
+            let bus = &self.bus;
+            let clock = &mut self.clock;
+            poll_until_deadline(
+                clock,
+                deadline,
+                || {
+                    let cur = VirtioBlk::read_used_idx(bus, PHYS_REQ_USED);
+                    if cur == target {
+                        Ok(Some(()))
+                    } else {
+                        Ok(None)
+                    }
+                },
+                core::hint::spin_loop,
+            )
+        };
+        if wait_res.is_err() {
+            let _ = self.reinit();
+            return Err(IoFault::Timeout);
+        }
+
+        let used_slot = (target.wrapping_sub(1) as usize) & (QUEUE_SIZE_USIZE - 1);
+        let (used_head_idx, _used_len) =
+            VirtioBlk::read_used_ring_entry(&self.bus, PHYS_REQ_USED, used_slot as u16);
+        self.used_seen = target;
+        if used_head_idx != 0 {
+            return Err(IoFault::DeviceError);
+        }
+
+        let mut status_buf = [0u8; 1];
+        self.bus.dma_read(PHYS_REQ_STATUS, &mut status_buf);
+        if status_buf[0] != st::OK {
+            return Err(IoFault::DeviceError);
+        }
+        Ok(())
+    }
+
+    fn check_range(&self, lba: u64, count: usize) -> Result<(), IoFault> {
+        let end = lba.checked_add(count as u64).ok_or(IoFault::OutOfRange)?;
+        if end > self.capacity_sectors {
+            return Err(IoFault::OutOfRange);
+        }
+        Ok(())
+    }
+}
+
+impl<B: MmioBus, C: DeadlineClock> SectorIo for VirtioSectorDevice<B, C> {
+    fn capacity_sectors(&self) -> u64 {
+        self.capacity_sectors
+    }
+
+    fn read_sector(&mut self, lba: u64, out: &mut [u8; SECTOR_BYTES]) -> Result<(), IoFault> {
+        self.check_range(lba, 1)?;
+        self.submit_req(req_type::IN, lba, true, true)?;
+        self.bus.dma_read(PHYS_REQ_DATA, out);
+        Ok(())
+    }
+
+    fn write_sector(&mut self, lba: u64, data: &[u8; SECTOR_BYTES]) -> Result<(), IoFault> {
+        self.check_range(lba, 1)?;
+        if self.read_only {
+            return Err(IoFault::DeviceError);
+        }
+        // Stage write payload into `PHYS_REQ_DATA` before `submit_req`,
+        // mirroring `VirtioBlkDisk::write_sector` in `hw_storage_drivers.rs`.
+        self.bus.dma_write(PHYS_REQ_DATA, data);
+        self.submit_req(req_type::OUT, lba, true, false)
+    }
+
+    fn flush(&mut self) -> Result<(), IoFault> {
+        if self.has_flush {
+            self.submit_req(req_type::FLUSH, 0, false, false)
+        } else if !self.is_ready() {
+            let _ = self.reinit();
+            Err(IoFault::DeviceError)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1792,8 +2325,374 @@ mod tests {
     }
 }
 
-// Pull `alloc::vec` into scope ONLY for the unit tests above. The
-// production module is strictly no_std + no alloc; the `cfg(test)`
-// gate keeps that property intact.
 #[cfg(test)]
-extern crate alloc;
+mod sector_fault_sweep_tests {
+    use super::*;
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use crate::async_io::StepClock;
+    use crate::durable_seal::{
+        DEFAULT_ATTEST_KEY, DEFAULT_DURABLE_SEAL_KEY, DEFAULT_LEGACY_DURABLE_SEAL_KEY,
+    };
+    use crate::shell::OsShell;
+    use crate::state_store::{
+        BootOutcome, CommitError, Committed, PersistError, RecoverySource, ShellKeys, ShellStore,
+        AHCI_QUARANTINE_LBA, AHCI_STATE_LAYOUT,
+    };
+
+    const SWEEP_DISK_SECTORS: usize = 2048;
+
+    fn test_keys() -> ShellKeys {
+        ShellKeys {
+            seal: DEFAULT_DURABLE_SEAL_KEY,
+            legacy_seal: DEFAULT_LEGACY_DURABLE_SEAL_KEY,
+            attest: DEFAULT_ATTEST_KEY,
+        }
+    }
+
+    fn new_store() -> Box<ShellStore> {
+        Box::new(ShellStore::new(AHCI_STATE_LAYOUT, AHCI_QUARANTINE_LBA))
+    }
+
+    fn run_shell(sh: &mut OsShell, line: &str) -> String {
+        let mut out = [0u8; 1024];
+        let act = sh.exec_line(line.as_bytes(), 1, 0, 0, &mut out);
+        String::from_utf8_lossy(&out[..act.bytes_written()]).into_owned()
+    }
+
+    fn run_sql(sh: &mut OsShell, q: &str) -> String {
+        let mut out = [0u8; 1024];
+        let n = sh.db.exec(q.as_bytes(), &mut out);
+        String::from_utf8_lossy(&out[..n]).into_owned()
+    }
+
+    fn apply_generation(sh: &mut OsShell, tag: &str) {
+        assert!(run_shell(sh, &format!("write /var/gen {tag}")).starts_with("wrote "));
+        let _ = run_sql(sh, "DELETE FROM kv WHERE k = 'gen'");
+        assert_eq!(
+            run_sql(sh, &format!("INSERT INTO kv VALUES ('gen', '{tag}', 1)")),
+            "INSERT 1\n"
+        );
+    }
+
+    fn read_generation(sh: &mut OsShell) -> String {
+        let file = run_shell(sh, "cat /var/gen");
+        let row = run_sql(sh, "SELECT v FROM kv WHERE k = 'gen'");
+        let file = String::from(file.trim_end());
+        let row = String::from(row.lines().nth(1).unwrap_or("<no row>"));
+        if file == row {
+            file
+        } else {
+            format!("MIXED file={file:?} row={row:?}")
+        }
+    }
+
+    #[test]
+    fn virtio_mid_write_fault_reinits_without_writing_zeroed_buffers_and_fail_reinit_stays_closed()
+    {
+        let bus = MemVirtioBlkBus::with_capacity_sectors(128);
+        let mut dev =
+            VirtioSectorDevice::new(bus, StepClock::millis(0, 500)).expect("init virtio dev");
+        assert!(dev.is_ready());
+        assert!(dev.has_flush());
+
+        let orig = [0xA5u8; 512];
+        let next = [0x5Au8; 512];
+        dev.write_sector(16, &orig).expect("seed sector 16");
+        assert_eq!(dev.bus().disk_sector(16), &orig[..]);
+
+        // (a) Drop DRIVER_OK mid-write: reinit clears PHYS_REQ_DATA, write fails,
+        //     original disk sector stays 0xA5 (never zeroed!).
+        let prev_reinits = dev.reinit_count();
+        dev.bus_mut().reset_io_counters();
+        dev.bus_mut().drop_driver_ok_on_op = Some(0);
+        assert_eq!(dev.write_sector(16, &next), Err(IoFault::DeviceError));
+        assert_eq!(dev.reinit_count(), prev_reinits + 1);
+        assert_eq!(
+            dev.bus().disk_sector(16),
+            &orig[..],
+            "reinit zeroed staged buffer must NEVER be written to VirtIO disk"
+        );
+
+        // (b) Corrupt QUEUE_DESC/PFN mid-write.
+        let prev_reinits = dev.reinit_count();
+        dev.bus_mut().reset_io_counters();
+        dev.bus_mut().corrupt_pfn_on_op = Some(0);
+        assert_eq!(dev.write_sector(16, &next), Err(IoFault::DeviceError));
+        assert_eq!(dev.reinit_count(), prev_reinits + 1);
+        assert_eq!(dev.bus().disk_sector(16), &orig[..]);
+
+        // (c) Stall completion until calibrated deadline expires.
+        let prev_reinits = dev.reinit_count();
+        dev.bus_mut().reset_io_counters();
+        dev.bus_mut().stall_completion_on_op = Some(0);
+        assert_eq!(dev.write_sector(16, &next), Err(IoFault::Timeout));
+        assert_eq!(dev.reinit_count(), prev_reinits + 1);
+        assert_eq!(dev.bus().disk_sector(16), &orig[..]);
+
+        // Post-recovery write + flush succeed cleanly.
+        dev.write_sector(16, &next).expect("post-reinit write");
+        dev.flush().expect("post-reinit flush");
+        assert_eq!(dev.bus().disk_sector(16), &next[..]);
+
+        // (d) Failed reinit remains strictly fail-closed until device recovers.
+        dev.bus_mut().reset_io_counters();
+        dev.bus_mut().fail_reinit = true;
+        dev.bus_mut().drop_driver_ok_on_op = Some(0);
+        assert_eq!(
+            dev.write_sector(16, &[0x33u8; 512]),
+            Err(IoFault::DeviceError)
+        );
+        assert!(!dev.is_ready(), "failed reinit must leave VirtIO device not ready");
+        assert_eq!(dev.bus().disk_sector(16), &next[..]);
+
+        let mut rb = [0u8; 512];
+        assert_eq!(dev.read_sector(16, &mut rb), Err(IoFault::DeviceError));
+        assert_eq!(dev.write_sector(16, &[0x44u8; 512]), Err(IoFault::DeviceError));
+        assert_eq!(dev.flush(), Err(IoFault::DeviceError));
+        assert_eq!(dev.ensure_ready(), Err(IoFault::DeviceError));
+        assert_eq!(dev.bus().disk_sector(16), &next[..]);
+
+        // Once fail_reinit clears, ensure_ready restores normal operation with intact data.
+        dev.bus_mut().fail_reinit = false;
+        dev.ensure_ready().expect("recover after fail_reinit cleared");
+        dev.read_sector(16, &mut rb).expect("read after recovery");
+        assert_eq!(rb, next);
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum VirtioFaultKind {
+        DropDriverOk,
+        CorruptPfn,
+        StallCompletion,
+    }
+
+    #[test]
+    fn shell_store_mid_commit_fault_sweep_virtio_blk() {
+        let keys = test_keys();
+
+        // 1. Seed generation "one" on a 2048-sector VirtIO-blk disk and snapshot raw bytes.
+        let base_disk_bytes: Vec<u8> = {
+            let bus = MemVirtioBlkBus::with_capacity_sectors(SWEEP_DISK_SECTORS);
+            let mut dev =
+                VirtioSectorDevice::new(bus, StepClock::millis(0, 500)).expect("init seed");
+            let mut st = new_store();
+            let mut sh = Box::new(OsShell::empty());
+            let rep = st.boot(&mut dev, &mut sh, &keys, 1).expect("fresh boot");
+            assert_eq!(rep.outcome, BootOutcome::Fresh);
+            apply_generation(&mut sh, "one");
+            assert!(matches!(
+                st.commit(&mut dev, &mut sh, 1).expect("commit one"),
+                Committed::Written { .. }
+            ));
+            dev.bus().disk_bytes().to_vec()
+        };
+
+        let make_dev_from = |bytes: &[u8]| -> VirtioSectorDevice<MemVirtioBlkBus, StepClock> {
+            let mut bus = MemVirtioBlkBus::with_capacity_sectors(SWEEP_DISK_SECTORS);
+            bus.disk_bytes_mut().copy_from_slice(bytes);
+            VirtioSectorDevice::new(bus, StepClock::millis(0, 500)).expect("boot virtio dev")
+        };
+
+        // 2. Measure total VirtIO-blk ops performed during `ShellStore::commit("two")`.
+        let (total_ops, write_count, flush_count) = {
+            let mut dev = make_dev_from(&base_disk_bytes);
+            let mut st = new_store();
+            let mut sh = Box::new(OsShell::empty());
+            st.boot(&mut dev, &mut sh, &keys, 2).expect("boot dry");
+            apply_generation(&mut sh, "two");
+            dev.bus_mut().reset_io_counters();
+            assert!(matches!(
+                st.commit(&mut dev, &mut sh, 2).expect("dry commit two"),
+                Committed::Written { .. }
+            ));
+            let ops = dev.bus().io_op_count();
+            let wr = dev.bus().io_write_count();
+            let fl = dev.bus().io_flush_count();
+            assert!(wr >= 108, "expected >= 108 sector writes, got {wr}");
+            assert!(fl >= 4, "expected >= 4 flushes, got {fl}");
+            (ops, wr, fl)
+        };
+        let write_flush_ops = write_count + flush_count;
+
+        let verify_single_fault =
+            |op: usize, mode: VirtioFaultKind, saw_old: &mut usize, saw_new: &mut usize, saw_replayed: &mut usize| {
+                let mut dev = make_dev_from(&base_disk_bytes);
+                let mut st = new_store();
+                let mut sh = Box::new(OsShell::empty());
+                st.boot(&mut dev, &mut sh, &keys, 2).expect("boot gen one");
+                assert_eq!(read_generation(&mut sh), "one");
+
+                apply_generation(&mut sh, "two");
+                let reinits_before = dev.reinit_count();
+                dev.bus_mut().reset_io_counters();
+                match mode {
+                    VirtioFaultKind::DropDriverOk => dev.bus_mut().drop_driver_ok_on_op = Some(op),
+                    VirtioFaultKind::CorruptPfn => dev.bus_mut().corrupt_pfn_on_op = Some(op),
+                    VirtioFaultKind::StallCompletion => {
+                        dev.bus_mut().stall_completion_on_op = Some(op)
+                    }
+                }
+
+                let res = st.commit(&mut dev, &mut sh, 2);
+                match mode {
+                    VirtioFaultKind::DropDriverOk | VirtioFaultKind::CorruptPfn => {
+                        assert!(
+                            matches!(
+                                res,
+                                Err(PersistError::Commit(CommitError::Io {
+                                    fault: IoFault::DeviceError,
+                                    ..
+                                }))
+                            ),
+                            "virtio op={op} mode={mode:?}: expected DeviceError, got {res:?}"
+                        );
+                    }
+                    VirtioFaultKind::StallCompletion => {
+                        assert!(
+                            matches!(
+                                res,
+                                Err(PersistError::Commit(CommitError::Io {
+                                    fault: IoFault::Timeout,
+                                    ..
+                                }))
+                            ),
+                            "virtio op={op} mode={mode:?}: expected Timeout, got {res:?}"
+                        );
+                    }
+                }
+                assert!(
+                    dev.reinit_count() > reinits_before,
+                    "virtio op={op} mode={mode:?}: fault must trigger device reinit"
+                );
+
+                // Next boot against surviving disk bytes must recover cleanly.
+                let after_fault = dev.bus().disk_bytes().to_vec();
+                let mut dev2 = make_dev_from(&after_fault);
+                let mut st2 = new_store();
+                let mut sh2 = Box::new(OsShell::empty());
+                let rep2 = st2.boot(&mut dev2, &mut sh2, &keys, 3).unwrap_or_else(|e| {
+                    panic!(
+                        "virtio op={op} mode={mode:?}: next boot refused after mid-commit fault: {e:?}"
+                    )
+                });
+                match rep2.outcome {
+                    BootOutcome::Restored { source, .. } => {
+                        if source == RecoverySource::JournalReplay {
+                            *saw_replayed += 1;
+                        }
+                    }
+                    other => panic!("virtio op={op} mode={mode:?}: unexpected {other:?}"),
+                }
+                match read_generation(&mut sh2).as_str() {
+                    "one" => *saw_old += 1,
+                    "two" => *saw_new += 1,
+                    other => panic!(
+                        "virtio op={op} mode={mode:?}: corrupted/mixed generation {other:?}"
+                    ),
+                }
+
+                // Post-recovery commit MUST succeed and survive another reboot.
+                apply_generation(&mut sh2, "three");
+                assert!(
+                    matches!(
+                        st2.commit(&mut dev2, &mut sh2, 3),
+                        Ok(Committed::Written { .. })
+                    ),
+                    "virtio op={op} mode={mode:?}: post-recovery commit failed"
+                );
+                let post_bytes = dev2.bus().disk_bytes().to_vec();
+                let mut dev3 = make_dev_from(&post_bytes);
+                let mut st3 = new_store();
+                let mut sh3 = Box::new(OsShell::empty());
+                st3.boot(&mut dev3, &mut sh3, &keys, 4)
+                    .expect("boot after post-recovery commit");
+                assert_eq!(read_generation(&mut sh3), "three");
+            };
+
+        // 3. Sweep EVERY op `0..total_ops` (rotating all 3 fault modes across every single
+        //    write, flush, and read-back op) PLUS run all 3 modes on every critical commit
+        //    transition boundary (slot starts/ends, all flushes, IN_FLIGHT & CLOSED records).
+        let (mut saw_old, mut saw_new, mut saw_replayed) = (0usize, 0usize, 0usize);
+        for op in 0..total_ops {
+            let primary_mode = match op % 3 {
+                0 => VirtioFaultKind::DropDriverOk,
+                1 => VirtioFaultKind::CorruptPfn,
+                _ => VirtioFaultKind::StallCompletion,
+            };
+            verify_single_fault(
+                op,
+                primary_mode,
+                &mut saw_old,
+                &mut saw_new,
+                &mut saw_replayed,
+            );
+        }
+
+        // Also hammer all 3 fault modes explicitly on the key transition ops
+        // (start of shadow, shadow flush, IN_FLIGHT commit write/flush, primary start/flush,
+        // CLOSED commit write/flush).
+        let critical_ops = [
+            0usize,
+            52,
+            53,
+            54,
+            55,
+            56,
+            write_flush_ops.saturating_sub(3),
+            write_flush_ops.saturating_sub(2),
+            write_flush_ops.saturating_sub(1),
+        ];
+        for op in critical_ops {
+            if op < total_ops {
+                for mode in [
+                    VirtioFaultKind::DropDriverOk,
+                    VirtioFaultKind::CorruptPfn,
+                    VirtioFaultKind::StallCompletion,
+                ] {
+                    verify_single_fault(op, mode, &mut saw_old, &mut saw_new, &mut saw_replayed);
+                }
+            }
+        }
+        assert!(
+            saw_old > 0 && saw_new > 0 && saw_replayed > 0,
+            "virtio sweep must hit pre-commit, post-commit, and journal-replay windows (old={saw_old}, new={saw_new}, replayed={saw_replayed})"
+        );
+
+        // 4. Failed reinit mid-commit remains strictly fail-closed on subsequent commits and I/O.
+        for fail_op in [0usize, 54, write_flush_ops.saturating_sub(2)] {
+            if fail_op >= total_ops {
+                continue;
+            }
+            let mut dev = make_dev_from(&base_disk_bytes);
+            let mut st = new_store();
+            let mut sh = Box::new(OsShell::empty());
+            st.boot(&mut dev, &mut sh, &keys, 2)
+                .expect("boot for fail_reinit");
+            apply_generation(&mut sh, "two");
+            dev.bus_mut().reset_io_counters();
+            dev.bus_mut().fail_reinit = true;
+            dev.bus_mut().corrupt_pfn_on_op = Some(fail_op);
+
+            assert!(st.commit(&mut dev, &mut sh, 2).is_err());
+            assert!(!dev.is_ready());
+            assert!(st.commit(&mut dev, &mut sh, 2).is_err());
+            assert!(dev.ensure_ready().is_err());
+
+            let surviving = dev.bus().disk_bytes().to_vec();
+            let mut dev_rec = make_dev_from(&surviving);
+            let mut st_rec = new_store();
+            let mut sh_rec = Box::new(OsShell::empty());
+            st_rec
+                .boot(&mut dev_rec, &mut sh_rec, &keys, 3)
+                .expect("boot after failed reinit recovers intact disk");
+            let recovered = read_generation(&mut sh_rec);
+            assert!(
+                recovered == "one" || recovered == "two",
+                "unexpected recovered generation {recovered:?}"
+            );
+        }
+    }
+}

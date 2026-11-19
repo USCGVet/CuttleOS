@@ -251,6 +251,15 @@ unsafe fn port_mmio_write32(pbase_va: u64, reg_off: u64, val: u32) {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+#[inline]
+fn storage_tsc_deadline_ms(timeout_ms: u32) -> target_enterprise::async_io::TscDeadline {
+    target_enterprise::async_io::TscDeadline::from_ms(
+        crate::smp_hw::read_tsc(),
+        crate::smp_hw::ensure_tsc_calibrated(),
+        timeout_ms,
+    )
+}
+
 /// Non-panicking best-effort emergency 512-byte sector write for `#[panic_handler]`.
 ///
 /// Uses a dedicated command slot (`slot 1` when `CAP.NCS >= 2`), dedicated DMA command table
@@ -326,12 +335,11 @@ pub(crate) fn try_write_ahci_sector_emergency(lba: u64, data: &[u8; 512]) -> boo
         if (port_mmio_read32(pbase_va, PORT_CMD) & PX_CMD_ST_CR) != PX_CMD_ST_CR {
             return false;
         }
-        let mut spins = 0u32;
+        let idle_deadline = storage_tsc_deadline_ms(1_000);
         while port_mmio_read32(pbase_va, PORT_CI) != 0
             || (port_mmio_read32(pbase_va, PORT_TFD) & 0x88) != 0
         {
-            spins = spins.wrapping_add(1);
-            if spins > 2_000_000 {
+            if idle_deadline.is_expired(crate::smp_hw::read_tsc()) {
                 return false;
             }
             core::hint::spin_loop();
@@ -367,10 +375,9 @@ pub(crate) fn try_write_ahci_sector_emergency(lba: u64, data: &[u8; 512]) -> boo
         port_mmio_write32(pbase_va, PORT_SERR, 0xFFFF_FFFF);
         port_mmio_write32(pbase_va, PORT_IS, 0xFFFF_FFFF);
         port_mmio_write32(pbase_va, PORT_CI, slot_bit);
-        spins = 0;
+        let io_deadline = storage_tsc_deadline_ms(2_000);
         while (port_mmio_read32(pbase_va, PORT_CI) & slot_bit) != 0 {
-            spins = spins.wrapping_add(1);
-            if spins > 4_000_000 {
+            if io_deadline.is_expired(crate::smp_hw::read_tsc()) {
                 return false;
             }
             core::hint::spin_loop();
@@ -1486,43 +1493,37 @@ static NVME_EMERG_SQ_TAIL: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 static NVME_EMERG_CQ_HEAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NVME_EMERG_PHASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static NVME_EMERG_CID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x8000);
+static NVME_EMERG_LBA_SHIFT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// Lock-free emergency 512-byte sector write over dedicated NVMe I/O Queue 2 (`PC=1, IEN=0`)
-/// and dedicated `NVME_EMERG_DATA_PA` buffer for `#[panic_handler]`, using pre-mapped MMIO
-/// virtual addresses so it never acquires `PT_MOD_LOCK` or touches mainline Queue 1's payload.
-pub(crate) fn try_write_nvme_sector_emergency(lba: u64, data: &[u8; 512]) -> bool {
+struct NvmeEmergRegs {
+    bar0_va: u64,
+    dbl_va: u64,
+    iosq_pa: u64,
+    iocq_pa: u64,
+    data_pa: u64,
+    stride: u64,
+}
+
+/// Submit one single-block (`NLB = 1`) emergency NVMe I/O command on dedicated Queue 2
+/// and wait for completion up to a calibrated 2-second TSC deadline.
+///
+/// # Safety
+/// Caller must guarantee `regs` contains pre-mapped uncached MMIO addresses and dedicated
+/// 4 KiB physical DMA pages for Queue 2 initialized by `NvmeHwState::reinit_controller`.
+unsafe fn submit_nvme_q2_emergency(regs: &NvmeEmergRegs, opcode: u8, nvme_lba: u64) -> bool {
     use core::sync::atomic::{fence, Ordering};
     use target_enterprise::nvme::{
         SubmissionQueueEntry, CSTS_CFS, CSTS_RDY, IO_QUEUE_ENTRIES, REG_CSTS,
     };
 
-    let bar0_va = NVME_EMERG_BAR0_VA.load(Ordering::Acquire);
-    let dbl_va = NVME_EMERG_DBL_VA.load(Ordering::Acquire);
-    let iosq_pa = NVME_EMERG_IOSQ_PA.load(Ordering::Acquire);
-    let iocq_pa = NVME_EMERG_IOCQ_PA.load(Ordering::Acquire);
-    let data_pa = NVME_EMERG_DATA_PA.load(Ordering::Acquire);
-    let stride = NVME_EMERG_STRIDE.load(Ordering::Acquire);
-    if bar0_va == 0
-        || dbl_va == 0
-        || iosq_pa == 0
-        || iocq_pa == 0
-        || data_pa == 0
-        || stride == 0
-        || phys_map_offset() == 0
-    {
-        return false;
-    }
-
-    // SAFETY: `bar0_va` and `dbl_va` were pre-mapped uncached during `NvmeHwState` initialization,
-    // and `iosq_pa`, `iocq_pa`, and `data_pa` are dedicated 4 KiB physical DMA pages for Queue 2.
+    // SAFETY: Caller guarantees `bar0_va`, `dbl_va`, `iosq_pa`, `iocq_pa`, and `data_pa` are valid Queue 2 mappings.
     unsafe {
         fence(Ordering::SeqCst);
-        let csts = core::ptr::read_volatile((bar0_va + REG_CSTS as u64) as *const u32);
+        let csts = core::ptr::read_volatile((regs.bar0_va + REG_CSTS as u64) as *const u32);
         fence(Ordering::SeqCst);
         if (csts & CSTS_CFS) != 0 || (csts & CSTS_RDY) == 0 {
             return false;
         }
-        core::ptr::copy_nonoverlapping(data.as_ptr(), pa_to_va(data_pa), 512);
 
         let mut sq_tail = NVME_EMERG_SQ_TAIL.load(Ordering::Acquire) as u16;
         let mut cq_head = NVME_EMERG_CQ_HEAD.load(Ordering::Acquire) as u16;
@@ -1530,16 +1531,18 @@ pub(crate) fn try_write_nvme_sector_emergency(lba: u64, data: &[u8; 512]) -> boo
         let cid = (NVME_EMERG_CID.fetch_add(1, Ordering::AcqRel) as u16) | 0x8000;
 
         let mut sqe = SubmissionQueueEntry::EMPTY;
-        sqe.cdw0 = SubmissionQueueEntry::cdw0(0x01, cid);
+        sqe.cdw0 = SubmissionQueueEntry::cdw0(opcode, cid);
         sqe.nsid = 1;
-        sqe.prp1 = data_pa;
-        sqe.cdw10 = lba as u32;
-        sqe.cdw11 = (lba >> 32) as u32;
+        sqe.prp1 = regs.data_pa;
+        sqe.cdw10 = nvme_lba as u32;
+        sqe.cdw11 = (nvme_lba >> 32) as u32;
         sqe.cdw12 = 0;
 
         let slot = (sq_tail as usize) % (IO_QUEUE_ENTRIES as usize);
         core::ptr::write_volatile(
-            pa_to_va(iosq_pa).add(slot * 64).cast::<SubmissionQueueEntry>(),
+            pa_to_va(regs.iosq_pa)
+                .add(slot * 64)
+                .cast::<SubmissionQueueEntry>(),
             sqe,
         );
         fence(Ordering::SeqCst);
@@ -1549,13 +1552,13 @@ pub(crate) fn try_write_nvme_sector_emergency(lba: u64, data: &[u8; 512]) -> boo
         }
         NVME_EMERG_SQ_TAIL.store(sq_tail as u64, Ordering::Release);
         // SQ2 Tail Doorbell = `BAR0 + 0x1000 + 4 * stride`.
-        core::ptr::write_volatile((dbl_va + 4 * stride) as *mut u32, sq_tail as u32);
+        core::ptr::write_volatile((regs.dbl_va + 4 * regs.stride) as *mut u32, sq_tail as u32);
         fence(Ordering::SeqCst);
 
-        let mut spins = 0u32;
-        while spins < 5_000_000 {
+        let deadline = storage_tsc_deadline_ms(2_000);
+        loop {
             let cq_slot = (cq_head as usize) % (IO_QUEUE_ENTRIES as usize);
-            let cqe_va = pa_to_va(iocq_pa).add(cq_slot * 16);
+            let cqe_va = pa_to_va(regs.iocq_pa).add(cq_slot * 16);
             let status_and_cid = core::ptr::read_volatile(cqe_va.add(12).cast::<u32>());
             let got_phase = ((status_and_cid >> 16) & 1) != 0;
             if got_phase == phase {
@@ -1569,17 +1572,76 @@ pub(crate) fn try_write_nvme_sector_emergency(lba: u64, data: &[u8; 512]) -> boo
                 NVME_EMERG_CQ_HEAD.store(cq_head as u64, Ordering::Release);
                 NVME_EMERG_PHASE.store(phase, Ordering::Release);
                 // CQ2 Head Doorbell = `BAR0 + 0x1000 + 5 * stride`.
-                core::ptr::write_volatile((dbl_va + 5 * stride) as *mut u32, cq_head as u32);
+                core::ptr::write_volatile(
+                    (regs.dbl_va + 5 * regs.stride) as *mut u32,
+                    cq_head as u32,
+                );
                 fence(Ordering::SeqCst);
                 if got_cid == cid {
                     return status == 0;
                 }
             }
-            spins = spins.wrapping_add(1);
+            if deadline.is_expired(crate::smp_hw::read_tsc()) {
+                return false;
+            }
             core::hint::spin_loop();
         }
     }
-    false
+}
+
+/// Lock-free emergency 512-byte sector write over dedicated NVMe I/O Queue 2 (`PC=1, IEN=0`)
+/// and dedicated `NVME_EMERG_DATA_PA` buffer for `#[panic_handler]`, using pre-mapped MMIO
+/// virtual addresses so it never acquires `PT_MOD_LOCK` or touches mainline Queue 1's payload.
+///
+/// Supports both 512B (`NVME_EMERG_LBA_SHIFT == 0`) and 4Kn (`NVME_EMERG_LBA_SHIFT == 3`,
+/// fail-closed RMW preserving sibling sectors in the 4 KiB block).
+pub(crate) fn try_write_nvme_sector_emergency(lba: u64, data: &[u8; 512]) -> bool {
+    use core::sync::atomic::Ordering;
+
+    let regs = NvmeEmergRegs {
+        bar0_va: NVME_EMERG_BAR0_VA.load(Ordering::Acquire),
+        dbl_va: NVME_EMERG_DBL_VA.load(Ordering::Acquire),
+        iosq_pa: NVME_EMERG_IOSQ_PA.load(Ordering::Acquire),
+        iocq_pa: NVME_EMERG_IOCQ_PA.load(Ordering::Acquire),
+        data_pa: NVME_EMERG_DATA_PA.load(Ordering::Acquire),
+        stride: NVME_EMERG_STRIDE.load(Ordering::Acquire),
+    };
+    let lba_shift = NVME_EMERG_LBA_SHIFT.load(Ordering::Acquire);
+    if regs.bar0_va == 0
+        || regs.dbl_va == 0
+        || regs.iosq_pa == 0
+        || regs.iocq_pa == 0
+        || regs.data_pa == 0
+        || regs.stride == 0
+        || phys_map_offset() == 0
+    {
+        return false;
+    }
+
+    // SAFETY: `regs` holds pre-mapped uncached MMIO addresses and dedicated 4 KiB Queue 2 DMA pages.
+    unsafe {
+        match lba_shift {
+            0 => {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), pa_to_va(regs.data_pa), 512);
+                submit_nvme_q2_emergency(&regs, 0x01, lba)
+            }
+            3 => {
+                let blk_lba = lba >> 3;
+                let sub_off = (lba & 7) as usize;
+                // Fail-closed RMW: abort immediately if reading the 4 KiB block fails.
+                if !submit_nvme_q2_emergency(&regs, 0x02, blk_lba) {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    pa_to_va(regs.data_pa).add(sub_off * 512),
+                    512,
+                );
+                submit_nvme_q2_emergency(&regs, 0x01, blk_lba)
+            }
+            _ => false,
+        }
+    }
 }
 
 struct NvmeHwState {
@@ -1604,6 +1666,8 @@ struct NvmeHwState {
     io_phase: bool,
     next_cid: u16,
     sectors: u64,
+    lba_shift: u8,
+    io_queues_ready: bool,
 }
 
 static NVME_STATE_DISK: spin::Mutex<Option<NvmeHwState>> = spin::Mutex::new(None);
@@ -1728,6 +1792,8 @@ impl NvmeHwState {
             io_phase: true,
             next_cid: 1,
             sectors: 0,
+            lba_shift: 0,
+            io_queues_ready: false,
         };
         match st.reinit_controller() {
             Ok(()) => BackendCandidateProbe::Ready(st),
@@ -1849,6 +1915,7 @@ impl NvmeHwState {
 
         // SAFETY: `self.bar0` is mapped uncached and queue pages are dedicated 4 KiB DMA frames.
         unsafe {
+            self.io_queues_ready = false;
             NVME_EMERG_BAR0_VA.store(0, core::sync::atomic::Ordering::Release);
             let cc = mmio_read32(self.bar0 + REG_CC as u64);
             mmio_write32(self.bar0 + REG_CC as u64, cc & !CC_EN);
@@ -1914,13 +1981,10 @@ impl NvmeHwState {
             sqe.prp1 = self.data_pa;
             sqe.cdw10 = 0x00; // CNS = 0x00 (Identify Namespace)
             self.submit_admin(&sqe)?;
-            // The I/O path moves 512 bytes per logical block through one PRP
-            // entry. On a namespace formatted any other way (4 KiB blocks, or
-            // blocks with metadata) the same commands would transfer past the
-            // DMA page and misplace every sector, so such a namespace is
-            // refused here, before anything is read from or written to it.
-            // Bytes 0..384 hold everything the check reads: the size, the format
-            // selector, and all 64 LBA format entries a namespace can select.
+            // Accept plain 512-byte (`lbads == 9`) and plain 4096-byte (`lbads == 12`, 4Kn)
+            // namespaces with zero per-block metadata. Any other block size, metadata format,
+            // zero capacity, or 512B sector-count overflow is refused before I/O begins.
+            // Bytes 0..384 hold NSZE, NLBAF, FLBAS, and all 64 LBA format entries.
             let mut id_ns = [0u8; 384];
             // SAFETY: `self.data_pa` holds the 4 KiB Identify Namespace structure.
             unsafe {
@@ -1930,17 +1994,21 @@ impl NvmeHwState {
                     id_ns.len(),
                 );
             }
-            match target_enterprise::nvme::identify_namespace_512_sectors(&id_ns) {
-                Ok(nsze) => self.sectors = nsze,
+            match target_enterprise::nvme::identify_namespace_geometry(&id_ns) {
+                Ok(geom) => {
+                    self.sectors = geom.sectors_512;
+                    self.lba_shift = geom.lba_shift();
+                }
                 Err(e) => {
                     use target_enterprise::nvme::IdentifyNsError;
                     if matches!(
                         e,
                         IdentifyNsError::UnsupportedBlockSize { .. }
                             | IdentifyNsError::UnsupportedMetadata
+                            | IdentifyNsError::CapacityOverflow
                     ) {
                         serial_write_str(
-                            "NVME_HW REFUSED: namespace is not formatted with plain 512-byte blocks\n",
+                            "NVME_HW REFUSED: namespace is not formatted with plain 512-byte or 4096-byte blocks\n",
                         );
                     }
                     return Err(IoFault::DeviceError);
@@ -1998,6 +2066,7 @@ impl NvmeHwState {
             NVME_EMERG_IOCQ_PA.store(self.emerg_iocq_pa, Ordering::Release);
             NVME_EMERG_DATA_PA.store(self.emerg_data_pa, Ordering::Release);
             NVME_EMERG_STRIDE.store(self.doorbell_stride, Ordering::Release);
+            NVME_EMERG_LBA_SHIFT.store(self.lba_shift, Ordering::Release);
             NVME_EMERG_SQ_TAIL.store(0, Ordering::Release);
             NVME_EMERG_CQ_HEAD.store(0, Ordering::Release);
             NVME_EMERG_PHASE.store(true, Ordering::Release);
@@ -2006,6 +2075,7 @@ impl NvmeHwState {
         } else {
             NVME_EMERG_BAR0_VA.store(0, core::sync::atomic::Ordering::Release);
         }
+        self.io_queues_ready = true;
         Ok(())
     }
 
@@ -2018,10 +2088,13 @@ impl NvmeHwState {
         if cid == 0 { 1 } else { cid }
     }
 
-    /// Whether the controller is enabled, not in fatal status, and still on
-    /// the queues this driver gave it.
+    /// Whether the controller is enabled, has active I/O queues, is not in fatal
+    /// status, and is still on the queues this driver gave it.
     fn is_ready(&self) -> bool {
         use target_enterprise::nvme::{CSTS_CFS, CSTS_RDY, REG_ASQ, REG_CSTS};
+        if !self.io_queues_ready {
+            return false;
+        }
         // SAFETY: `self.bar0` is mapped uncached.
         let (csts, cur_asq) = unsafe {
             (
@@ -2152,6 +2225,7 @@ impl NvmeHwState {
 /// Production NVMe block backend implementing [`target_enterprise::state_store::SectorIo`].
 pub(crate) struct NvmeDisk {
     sectors: u64,
+    lba_shift: u8,
 }
 
 impl NvmeDisk {
@@ -2160,7 +2234,10 @@ impl NvmeDisk {
         let mut guard = NVME_STATE_DISK.lock();
         if let Some(st) = guard.as_mut() {
             return match st.ensure_ready() {
-                Ok(()) => BackendCandidateProbe::Ready(NvmeDisk { sectors: st.sectors }),
+                Ok(()) => BackendCandidateProbe::Ready(NvmeDisk {
+                    sectors: st.sectors,
+                    lba_shift: st.lba_shift,
+                }),
                 Err(f) => BackendCandidateProbe::Failed(f),
             };
         }
@@ -2169,8 +2246,9 @@ impl NvmeDisk {
             BackendCandidateProbe::Failed(f) => BackendCandidateProbe::Failed(f),
             BackendCandidateProbe::Ready(st) => {
                 let sectors = st.sectors;
+                let lba_shift = st.lba_shift;
                 *guard = Some(st);
-                BackendCandidateProbe::Ready(NvmeDisk { sectors })
+                BackendCandidateProbe::Ready(NvmeDisk { sectors, lba_shift })
             }
         }
     }
@@ -2252,17 +2330,35 @@ impl target_enterprise::state_store::SectorIo for NvmeDisk {
             k += 1;
         }
         self.check_range(lba, total_rem)?;
+        if total_rem == 0 {
+            return Ok(());
+        }
 
         let mut guard = NVME_STATE_DISK.lock();
         let st = guard.as_mut().ok_or(IoFault::DeviceError)?;
+        let shift = st.lba_shift;
+        if shift != self.lba_shift || (shift != 0 && shift != 3) {
+            return Err(IoFault::DeviceError);
+        }
+
         let mut cur_lba = lba;
         let mut s_idx = 0usize;
         let mut s_off = 0usize;
         while total_rem > 0 {
-            let batch_secs = total_rem.min(NVME_MAX_BATCH);
-            st.submit_io(0x02, cur_lba, (batch_secs - 1) as u16, st.data_pa)?;
+            let (batch_secs, sub_off) = if shift == 0 {
+                let batch = total_rem.min(NVME_MAX_BATCH);
+                st.submit_io(0x02, cur_lba, (batch - 1) as u16, st.data_pa)?;
+                (batch, 0usize)
+            } else {
+                let blk_lba = cur_lba >> 3;
+                let sub = (cur_lba & 7) as usize;
+                let batch = total_rem.min(8 - sub);
+                // Aligned 8-sector reads execute as 1 native 4 KiB NVMe Read op.
+                st.submit_io(0x02, blk_lba, 0, st.data_pa)?;
+                (batch, sub)
+            };
             let mut copied = 0usize;
-            // SAFETY: `st.data_pa` is a 4 KiB page (`batch_secs <= 8`) filled by the completed NVMe Read command.
+            // SAFETY: `st.data_pa` is a 4 KiB DMA page (`sub_off + batch_secs <= 8`) filled by the completed NVMe Read.
             unsafe {
                 let d = pa_to_va(st.data_pa);
                 while copied < batch_secs && s_idx < slices.len() {
@@ -2274,7 +2370,7 @@ impl target_enterprise::state_store::SectorIo for NvmeDisk {
                     }
                     let take = rem_in_slice.min(batch_secs - copied);
                     core::ptr::copy_nonoverlapping(
-                        d.add(copied * 512),
+                        d.add((sub_off + copied) * 512),
                         slices[s_idx][s_off].as_mut_ptr(),
                         take * 512,
                     );
@@ -2282,7 +2378,9 @@ impl target_enterprise::state_store::SectorIo for NvmeDisk {
                     s_off += take;
                 }
             }
-            cur_lba = cur_lba.checked_add(batch_secs as u64).ok_or(IoFault::OutOfRange)?;
+            cur_lba = cur_lba
+                .checked_add(batch_secs as u64)
+                .ok_or(IoFault::OutOfRange)?;
             total_rem -= batch_secs;
         }
         Ok(())
@@ -2296,51 +2394,96 @@ impl target_enterprise::state_store::SectorIo for NvmeDisk {
         use target_enterprise::state_store::IoFault;
         const NVME_MAX_BATCH: usize = 8; // 8 * 512 B = 4 KiB single PRP1 page
 
-        let mut total = 0usize;
+        let mut total_rem = 0usize;
         let mut k = 0usize;
         while k < slices.len() {
-            total = total.checked_add(slices[k].len()).ok_or(IoFault::OutOfRange)?;
+            total_rem = total_rem
+                .checked_add(slices[k].len())
+                .ok_or(IoFault::OutOfRange)?;
             k += 1;
         }
-        self.check_range(lba, total)?;
+        self.check_range(lba, total_rem)?;
+        if total_rem == 0 {
+            return Ok(());
+        }
 
         let mut guard = NVME_STATE_DISK.lock();
         let st = guard.as_mut().ok_or(IoFault::DeviceError)?;
+        let shift = st.lba_shift;
+        if shift != self.lba_shift || (shift != 0 && shift != 3) {
+            return Err(IoFault::DeviceError);
+        }
+
         let mut cur_lba = lba;
         let mut s_idx = 0usize;
         let mut s_off = 0usize;
-        while s_idx < slices.len() {
-            if s_off >= slices[s_idx].len() {
-                s_idx += 1;
-                s_off = 0;
-                continue;
-            }
-            let mut batch_secs = 0usize;
-            // SAFETY: `st.data_pa` is a 4 KiB DMA page (`batch_secs <= 8`), idle before `submit_io`.
-            unsafe {
-                let d = pa_to_va(st.data_pa);
-                while batch_secs < NVME_MAX_BATCH && s_idx < slices.len() {
-                    let rem_in_slice = slices[s_idx].len() - s_off;
-                    if rem_in_slice == 0 {
-                        s_idx += 1;
-                        s_off = 0;
-                        continue;
+        while total_rem > 0 {
+            if shift == 0 {
+                let batch_secs = total_rem.min(NVME_MAX_BATCH);
+                let mut copied = 0usize;
+                // SAFETY: `st.data_pa` is a 4 KiB DMA page (`batch_secs <= 8`), idle before `submit_io`.
+                unsafe {
+                    let d = pa_to_va(st.data_pa);
+                    while copied < batch_secs && s_idx < slices.len() {
+                        let rem_in_slice = slices[s_idx].len() - s_off;
+                        if rem_in_slice == 0 {
+                            s_idx += 1;
+                            s_off = 0;
+                            continue;
+                        }
+                        let take = rem_in_slice.min(batch_secs - copied);
+                        core::ptr::copy_nonoverlapping(
+                            slices[s_idx][s_off].as_ptr(),
+                            d.add(copied * 512),
+                            take * 512,
+                        );
+                        copied += take;
+                        s_off += take;
                     }
-                    let take = rem_in_slice.min(NVME_MAX_BATCH - batch_secs);
-                    core::ptr::copy_nonoverlapping(
-                        slices[s_idx][s_off].as_ptr(),
-                        d.add(batch_secs * 512),
-                        take * 512,
-                    );
-                    batch_secs += take;
-                    s_off += take;
                 }
+                st.submit_io(0x01, cur_lba, (batch_secs - 1) as u16, st.data_pa)?;
+                cur_lba = cur_lba
+                    .checked_add(batch_secs as u64)
+                    .ok_or(IoFault::OutOfRange)?;
+                total_rem -= batch_secs;
+            } else {
+                let blk_lba = cur_lba >> 3;
+                let sub_off = (cur_lba & 7) as usize;
+                let batch_secs = total_rem.min(8 - sub_off);
+                let is_full_aligned = sub_off == 0 && batch_secs == 8;
+                if !is_full_aligned {
+                    // Fail-closed RMW: abort immediately if reading the existing 4 KiB
+                    // block fails, before overwriting any sibling sectors.
+                    st.submit_io(0x02, blk_lba, 0, st.data_pa)?;
+                }
+                let mut copied = 0usize;
+                // SAFETY: `st.data_pa` is a 4 KiB DMA page (`sub_off + batch_secs <= 8`), idle before `submit_io`.
+                unsafe {
+                    let d = pa_to_va(st.data_pa);
+                    while copied < batch_secs && s_idx < slices.len() {
+                        let rem_in_slice = slices[s_idx].len() - s_off;
+                        if rem_in_slice == 0 {
+                            s_idx += 1;
+                            s_off = 0;
+                            continue;
+                        }
+                        let take = rem_in_slice.min(batch_secs - copied);
+                        core::ptr::copy_nonoverlapping(
+                            slices[s_idx][s_off].as_ptr(),
+                            d.add((sub_off + copied) * 512),
+                            take * 512,
+                        );
+                        copied += take;
+                        s_off += take;
+                    }
+                }
+                // Aligned 8-sector writes run as 1 native 4 KiB NVMe Write (zero write amplification).
+                st.submit_io(0x01, blk_lba, 0, st.data_pa)?;
+                cur_lba = cur_lba
+                    .checked_add(batch_secs as u64)
+                    .ok_or(IoFault::OutOfRange)?;
+                total_rem -= batch_secs;
             }
-            if batch_secs == 0 {
-                break;
-            }
-            st.submit_io(0x01, cur_lba, (batch_secs - 1) as u16, st.data_pa)?;
-            cur_lba = cur_lba.checked_add(batch_secs as u64).ok_or(IoFault::OutOfRange)?;
         }
         Ok(())
     }
@@ -3329,9 +3472,9 @@ pub(crate) fn banner_nvme_hw() {
         PCI_CFG_OFFSET_COMMAND_STATUS, PCI_CFG_OFFSET_VENDOR_DEVICE, PCI_COMMAND_BUS_MASTER,
     };
     use target_enterprise::nvme::{
-        CompletionQueueEntry, SubmissionQueueEntry, ADMIN_QUEUE_ENTRIES, CC_EN, CSTS_CFS,
-        CSTS_RDY, IO_QUEUE_ENTRIES, NVME_BLOCK_SIZE, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP,
-        REG_CC, REG_CSTS, REG_VS,
+        identify_namespace_geometry, CompletionQueueEntry, SubmissionQueueEntry,
+        ADMIN_QUEUE_ENTRIES, CC_EN, CSTS_CFS, CSTS_RDY, IO_QUEUE_ENTRIES, REG_ACQ, REG_AQA,
+        REG_ASQ, REG_CAP, REG_CC, REG_CSTS, REG_VS,
     };
     use target_enterprise::pci::PciImpl;
 
@@ -3441,29 +3584,31 @@ pub(crate) fn banner_nvme_hw() {
         serial_write_bytes(&line[..pos]);
     }
 
-    // Admin queues + identify buffer in DMA window.
+    // Admin queues + identify + LBA-0 backup buffers in DMA window (`0x3_0000..0x3_7000`).
     const NVME_ASQ_OFF: u64 = 0x3_0000;
     const NVME_ACQ_OFF: u64 = 0x3_1000;
     const NVME_ID_OFF: u64 = 0x3_2000;
+    const NVME_BACKUP_OFF: u64 = 0x3_3000;
     let asq_phys = dma_phys_base() + NVME_ASQ_OFF;
     let acq_phys = dma_phys_base() + NVME_ACQ_OFF;
     let id_phys = dma_phys_base() + NVME_ID_OFF;
-    // SAFETY: `asq_phys..asq_phys+0x3000` (12 KiB) lies within the 128 KiB reserved DMA window mapped via `pa_to_va` and is zeroed while `CC.EN == 0`.
+    let backup_phys = dma_phys_base() + NVME_BACKUP_OFF;
+    // SAFETY: `asq_phys..asq_phys+0x4000` (16 KiB) lies within the reserved DMA window mapped via `pa_to_va` and is zeroed while `CC.EN == 0`.
     unsafe {
         let mut p = 0u64;
-        while p < 0x3000 {
+        while p < 0x4000 {
             let va = pa_to_va(asq_phys + p);
             core::ptr::write_volatile(va, 0);
             p += 1;
         }
     }
 
-    // Disable controller, wait !RDY.
+    // Disable controller, wait !RDY (calibrated 2 s TSC deadline).
     // SAFETY: `bar0` is mapped uncached via `ensure_mmio_page`, and `asq_phys`/`acq_phys` are 4 KiB-aligned physical pages inside the reserved DMA window.
     unsafe {
         let cc = mmio_read32(bar0 + REG_CC as u64);
         mmio_write32(bar0 + REG_CC as u64, cc & !CC_EN);
-        let mut spins = 0u32;
+        let disable_dl = storage_tsc_deadline_ms(2_000);
         loop {
             let csts = mmio_read32(bar0 + REG_CSTS as u64);
             if csts & CSTS_CFS != 0 {
@@ -3472,8 +3617,7 @@ pub(crate) fn banner_nvme_hw() {
             if csts & CSTS_RDY == 0 {
                 break;
             }
-            spins = spins.wrapping_add(1);
-            if spins > 50_000_000 {
+            if disable_dl.is_expired(crate::smp_hw::read_tsc()) {
                 panic!("NVME_HW: disable RDY timeout");
             }
             core::hint::spin_loop();
@@ -3486,7 +3630,7 @@ pub(crate) fn banner_nvme_hw() {
         // IOSQES=6 (64B), IOCQES=4 (16B), EN=1
         let cc_new = (4u32 << 20) | (6u32 << 16) | CC_EN;
         mmio_write32(bar0 + REG_CC as u64, cc_new);
-        spins = 0;
+        let enable_dl = storage_tsc_deadline_ms(2_000);
         loop {
             let csts = mmio_read32(bar0 + REG_CSTS as u64);
             if csts & CSTS_CFS != 0 {
@@ -3495,8 +3639,7 @@ pub(crate) fn banner_nvme_hw() {
             if csts & CSTS_RDY != 0 {
                 break;
             }
-            spins = spins.wrapping_add(1);
-            if spins > 50_000_000 {
+            if enable_dl.is_expired(crate::smp_hw::read_tsc()) {
                 panic!("NVME_HW: enable RDY timeout");
             }
             core::hint::spin_loop();
@@ -3522,7 +3665,7 @@ pub(crate) fn banner_nvme_hw() {
         mmio_write32(sq_dbl, 1);
 
         let acq_va = pa_to_va(acq_phys);
-        let mut spins = 0u32;
+        let id_dl = storage_tsc_deadline_ms(2_000);
         let phase_expect = true; // first completion uses phase=1
         loop {
             let status_and_cid =
@@ -3544,8 +3687,7 @@ pub(crate) fn banner_nvme_hw() {
                 mmio_write32(cq_dbl, 1);
                 break;
             }
-            spins = spins.wrapping_add(1);
-            if spins > 50_000_000 {
+            if id_dl.is_expired(crate::smp_hw::read_tsc()) {
                 panic!("NVME_HW: identify CQ timeout");
             }
             core::hint::spin_loop();
@@ -3649,7 +3791,7 @@ pub(crate) fn banner_nvme_hw() {
             // Spec: doorbell is new tail value (index of next free slot).
             mmio_write32(sq0_dbl, *admin_sq_tail as u32);
 
-            let mut spins = 0u32;
+            let admin_dl = storage_tsc_deadline_ms(2_000);
             loop {
                 let cq_slot = (*admin_cq_head as usize) % (ADMIN_QUEUE_ENTRIES as usize);
                 let cqe_va = pa_to_va(acq_phys).add(cq_slot * 16);
@@ -3670,12 +3812,41 @@ pub(crate) fn banner_nvme_hw() {
                     mmio_write32(cq0_dbl, *admin_cq_head as u32);
                     break;
                 }
-                spins = spins.wrapping_add(1);
-                if spins > 50_000_000 {
+                if admin_dl.is_expired(crate::smp_hw::read_tsc()) {
                     panic!("NVME_HW: admin CQ timeout");
                 }
                 core::hint::spin_loop();
             }
+        }
+    };
+
+    // Identify Namespace 1 (CNS = 0x00) to detect native block size (`lbads = 9` -> 512B or `lbads = 12` -> 4096B).
+    let io_block_bytes: usize = {
+        let mut sqe = SubmissionQueueEntry::EMPTY;
+        sqe.cdw0 = SubmissionQueueEntry::cdw0(0x06, next_cid);
+        sqe.nsid = 1;
+        sqe.prp1 = id_phys;
+        sqe.cdw10 = 0x00;
+        admin_submit(
+            &sqe,
+            &mut admin_sq_tail,
+            &mut admin_cq_head,
+            &mut admin_phase,
+            bar0,
+            asq_phys,
+            acq_phys,
+            sq0_dbl,
+            cq0_dbl,
+        );
+        next_cid = next_cid.wrapping_add(1);
+        let mut id_ns = [0u8; 384];
+        // SAFETY: `id_phys` is a 4 KiB page in the reserved DMA window holding Identify Namespace data.
+        unsafe {
+            core::ptr::copy_nonoverlapping(pa_to_va(id_phys), id_ns.as_mut_ptr(), id_ns.len());
+        }
+        match identify_namespace_geometry(&id_ns) {
+            Ok(geom) => geom.block_bytes,
+            Err(_) => panic!("NVME_HW: unsupported namespace LBA format"),
         }
     };
 
@@ -3751,7 +3922,7 @@ pub(crate) fn banner_nvme_hw() {
             io_kind,
             slot as u16,
             false,
-            50_000_000,
+            2_000,
             || {
                 let cq_slot = (io_cq_head as usize) % (IO_QUEUE_ENTRIES as usize);
                 // SAFETY: `cq_slot < IO_QUEUE_ENTRIES` bounds accesses within `iocq_phys` and `cq1_dbl` is mapped uncached.
@@ -3787,7 +3958,7 @@ pub(crate) fn banner_nvme_hw() {
         }
     };
 
-    // Save original LBA 0 into `sec_phys + 512` before running the destructive pattern round-trip.
+    // Save original LBA 0 (`io_block_bytes`: 512B or 4096B) into `backup_phys` before the pattern round-trip.
     {
         let mut sqe = SubmissionQueueEntry::EMPTY;
         sqe.cdw0 = SubmissionQueueEntry::cdw0(0x02, next_cid); // Read LBA 0
@@ -3798,19 +3969,22 @@ pub(crate) fn banner_nvme_hw() {
         sqe.cdw12 = 0;
         io_submit(&sqe);
         next_cid = next_cid.wrapping_add(1);
-        // SAFETY: `sec_phys` is a 4 KiB page; copying `[0..512]` to `[512..1024]` stays in-bounds.
+        // SAFETY: `sec_phys` and `backup_phys` are disjoint 4 KiB DMA pages and `io_block_bytes <= 4096`.
         unsafe {
-            let sec_va = pa_to_va(sec_phys);
-            core::ptr::copy_nonoverlapping(sec_va, sec_va.add(NVME_BLOCK_SIZE), NVME_BLOCK_SIZE);
+            core::ptr::copy_nonoverlapping(
+                pa_to_va(sec_phys),
+                pa_to_va(backup_phys),
+                io_block_bytes,
+            );
         }
     }
 
-    // Pattern 0x5A ^ i over 512 B at LBA 0.
-    // SAFETY: `sec_phys` (`dma + 0x5000`) is a 4 KiB page in the reserved DMA window mapped via `pa_to_va`, and `i < 512` is in bounds while no I/O command is in flight.
+    // Pattern 0x5A ^ i over one full native block (`io_block_bytes`) at LBA 0.
+    // SAFETY: `sec_phys` is a 4 KiB page in the reserved DMA window mapped via `pa_to_va`, and `i < io_block_bytes <= 4096` while no I/O command is in flight.
     unsafe {
         let sec_va = pa_to_va(sec_phys);
         let mut i = 0usize;
-        while i < NVME_BLOCK_SIZE {
+        while i < io_block_bytes {
             core::ptr::write_volatile(sec_va.add(i), 0x5Au8 ^ (i as u8));
             i += 1;
         }
@@ -3827,11 +4001,11 @@ pub(crate) fn banner_nvme_hw() {
         next_cid = next_cid.wrapping_add(1);
     }
     // Clear buffer, then Read LBA 0.
-    // SAFETY: `sec_phys` (`dma + 0x5000`) is a 4 KiB page in the reserved DMA window mapped via `pa_to_va`, and the preceding WRITE command completed before clearing.
+    // SAFETY: `sec_phys` is a 4 KiB page in the reserved DMA window mapped via `pa_to_va`, and the preceding WRITE command completed before clearing.
     unsafe {
         let sec_va = pa_to_va(sec_phys);
         let mut i = 0usize;
-        while i < NVME_BLOCK_SIZE {
+        while i < io_block_bytes {
             core::ptr::write_volatile(sec_va.add(i), 0);
             i += 1;
         }
@@ -3852,11 +4026,11 @@ pub(crate) fn banner_nvme_hw() {
     if first != 0x5A {
         panic!("NVME_HW: sector first_byte drift");
     }
-    // SAFETY: `sec_phys` is a 4 KiB mapped DMA page (`512 <= 4096`) and the NVMe READ CQE confirmed DMA transfer completion.
+    // SAFETY: `sec_phys` is a 4 KiB mapped DMA page (`io_block_bytes <= 4096`) and the NVMe READ CQE confirmed DMA transfer completion.
     unsafe {
         let sec_va = pa_to_va(sec_phys);
         let mut i = 1usize;
-        while i < NVME_BLOCK_SIZE {
+        while i < io_block_bytes {
             let got = core::ptr::read_volatile(sec_va.add(i));
             let want = 0x5Au8 ^ (i as u8);
             if got != want {
@@ -3866,12 +4040,15 @@ pub(crate) fn banner_nvme_hw() {
         }
     }
 
-    // Restore original LBA 0 from `sec_phys + 512` and issue NVMe Flush (`0x00`).
+    // Restore full original LBA 0 (`io_block_bytes`) from `backup_phys` and issue NVMe Flush (`0x00`).
     {
-        // SAFETY: `sec_phys` is a 4 KiB DMA page; copying `[512..1024]` back to `[0..512]` is in-bounds.
+        // SAFETY: `backup_phys` and `sec_phys` are disjoint 4 KiB DMA pages and `io_block_bytes <= 4096`.
         unsafe {
-            let sec_va = pa_to_va(sec_phys);
-            core::ptr::copy_nonoverlapping(sec_va.add(NVME_BLOCK_SIZE), sec_va, NVME_BLOCK_SIZE);
+            core::ptr::copy_nonoverlapping(
+                pa_to_va(backup_phys),
+                pa_to_va(sec_phys),
+                io_block_bytes,
+            );
         }
         let mut wr_sqe = SubmissionQueueEntry::EMPTY;
         wr_sqe.cdw0 = SubmissionQueueEntry::cdw0(0x01, next_cid);
@@ -3904,15 +4081,17 @@ pub(crate) fn banner_nvme_hw() {
         serial_write_bytes(&line[..pos]);
     }
 
-    // Quench temporary `banner_nvme_hw` queues (`CC.EN = 0` + wait `!CSTS.RDY`), then re-arm
-    // `NVME_STATE_DISK` if live NVMe persistence was already active on this appliance.
+    // Quench temporary `banner_nvme_hw` queues (`CC.EN = 0` + wait `!CSTS.RDY` up to calibrated 2 s deadline),
+    // then re-arm `NVME_STATE_DISK` if live NVMe persistence was already active on this appliance.
     // SAFETY: `bar0` is the uncached-mapped NVMe MMIO register page (`REG_CC`, `REG_CSTS`).
     unsafe {
         let cc = mmio_read32(bar0 + REG_CC as u64);
         mmio_write32(bar0 + REG_CC as u64, cc & !CC_EN);
-        let mut spins = 0u32;
-        while (mmio_read32(bar0 + REG_CSTS as u64) & CSTS_RDY) != 0 && spins < 5_000_000 {
-            spins = spins.wrapping_add(1);
+        let quench_dl = storage_tsc_deadline_ms(2_000);
+        while (mmio_read32(bar0 + REG_CSTS as u64) & CSTS_RDY) != 0 {
+            if quench_dl.is_expired(crate::smp_hw::read_tsc()) {
+                break;
+            }
             core::hint::spin_loop();
         }
     }
@@ -4171,7 +4350,7 @@ pub(crate) fn virtio_legacy_submit(
     }
 
     let target = prev_avail_idx.wrapping_add(1);
-    let mut spins = 0u32;
+    let completion_dl = storage_tsc_deadline_ms(2_000);
     loop {
         fence(Ordering::SeqCst);
         // SAFETY: `q + used_off + 2` is 2-byte aligned inside the 16 KiB mapped virtqueue DMA allocation; volatile read observes device completion.
@@ -4183,8 +4362,7 @@ pub(crate) fn virtio_legacy_submit(
         if uidx == target {
             break;
         }
-        spins = spins.wrapping_add(1);
-        if spins > 20_000_000 {
+        if completion_dl.is_expired(crate::smp_hw::read_tsc()) {
             // Dump used.idx so the serial log diagnoses the hang.
             let mut line = [0u8; 40];
             let mut pos = 0usize;
