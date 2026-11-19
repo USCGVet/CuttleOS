@@ -33,17 +33,20 @@ import json
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import control_plane_auth as cpa  # noqa: E402
 import triad_controller as tc  # noqa: E402
 
 FLEET_CONFIG = tc.ROOT / "tools" / "fleet.toml"
@@ -613,6 +616,9 @@ class Provider:
         self.accel_setting = os.environ.get("CUTTLE_ACCEL") or cfg["provider"].get("accelerator", "auto")
         fd = fleet_dir()
         fd.mkdir(parents=True, exist_ok=True)
+        self.provider_master_key = load_or_create_secret(
+            fd / "provider_master_key.bin", 32, binary=True
+        )
         # Fresh provider token every start; client tokens persist so clients keep their credentials.
         self.provider_token = secrets.token_hex(16)
         tc.write_secret_file(fd / "provider_token.txt", (self.provider_token + "\n").encode("ascii"))
@@ -628,6 +634,24 @@ class Provider:
                 self.token_errors[cid] = str(e)
                 self.status[cid] = "error"
                 print(f"[WARN] client '{cid}' disabled due to malformed client_token.txt: {e}", flush=True)
+        # Enterprise multi-user RBAC store (`operators.json`, HMAC-sealed) + hash-chained audit log.
+        self.auth_store = cpa.OperatorStore(
+            fd / "operators.json",
+            self.provider_master_key,
+            restrict_fn=tc.restrict_file_permissions,
+        )
+        self.auth_store.set_bootstrap_token(
+            "bootstrap-provider", self.provider_token, role="admin", scope=None
+        )
+        for cid, tok in self.client_tokens.items():
+            if tok:
+                self.auth_store.set_bootstrap_token(
+                    f"client:{cid}", tok, role="operator", scope=cid
+                )
+        self.audit_log = cpa.HashChainedAuditLog(
+            fd / "audit_log.jsonl",
+            restrict_fn=tc.restrict_file_permissions,
+        )
         self.farm_secrets = {cid: secrets.token_hex(24) for cid in self.clients}
         self.procs: dict = {}
         self.farm_jobs: dict = {}
@@ -640,16 +664,39 @@ class Provider:
         self.running = True
 
     # ---- auth ----
+    def rotate_provider_token(self) -> str:
+        """Rotate the ephemeral bootstrap provider admin token and rewrite `provider_token.txt`."""
+        new_tok = secrets.token_hex(16)
+        self.provider_token = new_tok
+        self.auth_store.set_bootstrap_token(
+            "bootstrap-provider", new_tok, role="admin", scope=None
+        )
+        self.auth_store.tokens_rotated_total += 1
+        tc.write_secret_file(
+            fleet_dir() / "provider_token.txt", (new_tok + "\n").encode("ascii")
+        )
+        return new_tok
+
+    def authenticate(self, token: str) -> tuple[cpa.AuthResult, str | None, str | None]:
+        """Authenticate `token` -> `(AuthResult, 'provider'|'client'|None, client_id|None)`."""
+        if not token:
+            return cpa.AuthResult(ok=False, reason="missing credentials"), None, None
+        cur_boot = self.auth_store._bootstrap.get("bootstrap-provider")
+        if cur_boot is None or cur_boot.get("token") != self.provider_token:
+            self.auth_store.set_bootstrap_token(
+                "bootstrap-provider", self.provider_token, role="admin", scope=None
+            )
+        res = self.auth_store.authenticate_token(token)
+        if not res.ok:
+            return res, None, None
+        if res.scope is not None:
+            return res, "client", res.scope
+        return res, "provider", None
+
     def scope_for(self, token: str):
         """('provider', None) | ('client', client_id) | (None, None)."""
-        if not token:
-            return None, None
-        if tc.safe_token_eq(token, self.provider_token):
-            return "provider", None
-        for cid, tok in self.client_tokens.items():
-            if tok and tc.safe_token_eq(token, tok):
-                return "client", cid
-        return None, None
+        _, scope, own = self.authenticate(token)
+        return scope, own
 
     # ---- farms ----
     def farm_port(self, cid: str) -> int:
@@ -727,12 +774,27 @@ class Provider:
             self.status[cid] = "stopped"
             self.cache[cid] = None
 
-    def farm_request(self, cid: str, method: str, path: str, body: bytes = b"", timeout: float = 30.0):
+    def farm_request(
+        self,
+        cid: str,
+        method: str,
+        path: str,
+        body: bytes = b"",
+        timeout: float = 30.0,
+        *,
+        actor: str | None = None,
+        role: str | None = None,
+    ):
+        hdrs = {"X-Cuttle-Farm-Secret": self.farm_secrets[cid], "Content-Type": "text/plain"}
+        if actor:
+            hdrs["X-Cuttle-Forwarded-Actor"] = str(actor)[:48]
+        if role:
+            hdrs["X-Cuttle-Forwarded-Role"] = str(role)[:16]
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.farm_port(cid)}{path}",
             data=body if method == "POST" else None,
             method=method,
-            headers={"X-Cuttle-Farm-Secret": self.farm_secrets[cid], "Content-Type": "text/plain"},
+            headers=hdrs,
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -798,6 +860,86 @@ class Provider:
         plans = {p: {"label": v.get("label", p), "jobs": v["jobs"]} for p, v in self.cfg["plans"].items()}
         return {"scope": scope, "client": cid_scope, "clients": clients, "jobs": jobs, "plans": plans}
 
+    def render_prometheus_metrics(self, scope: str, cid_scope: str | None) -> str:
+        """Render tenant-scoped Prometheus/OpenMetrics telemetry (`GET /metrics`)."""
+        visible_cids = [
+            cid for cid in sorted(self.clients)
+            if scope != "client" or cid == cid_scope
+        ]
+        lines = [
+            "# HELP cuttle_fleet_clients_total Number of visible client farms.",
+            "# TYPE cuttle_fleet_clients_total gauge",
+            f"cuttle_fleet_clients_total {len(visible_cids)}",
+            "# HELP cuttle_fleet_client_up 1 if client farm status is running, 0 otherwise.",
+            "# TYPE cuttle_fleet_client_up gauge",
+        ]
+        for cid in visible_cids:
+            st = self.status.get(cid, "unknown")
+            lines.append(f'cuttle_fleet_client_up{{client="{cid}",status="{st}"}} {1 if st == "running" else 0}')
+        lines.extend(
+            [
+                "# HELP cuttle_fleet_triad_online_nodes Number of online VMs per client Triad.",
+                "# TYPE cuttle_fleet_triad_online_nodes gauge",
+                "# HELP cuttle_fleet_triad_tx_seq Monotonic WAL sequence per client Triad.",
+                "# TYPE cuttle_fleet_triad_tx_seq counter",
+                "# HELP cuttle_fleet_triad_morphs_total Cumulative binary morph count per client Triad.",
+                "# TYPE cuttle_fleet_triad_morphs_total counter",
+                "# HELP cuttle_fleet_triad_alerts Active alert count per client Triad.",
+                "# TYPE cuttle_fleet_triad_alerts gauge",
+            ]
+        )
+        for cid in visible_cids:
+            summary = self.cache.get(cid)
+            if not isinstance(summary, dict):
+                continue
+            for t in summary.get("triads", []):
+                job = t.get("job", "unknown")
+                role = t.get("role", "full")
+                lines.append(
+                    f'cuttle_fleet_triad_online_nodes{{client="{cid}",job="{job}",role="{role}"}} {int(t.get("online", 0))}'
+                )
+                lines.append(
+                    f'cuttle_fleet_triad_tx_seq{{client="{cid}",job="{job}"}} {int(t.get("tx_seq", 0))}'
+                )
+                lines.append(
+                    f'cuttle_fleet_triad_morphs_total{{client="{cid}",job="{job}"}} {int(t.get("morphs", 0))}'
+                )
+                lines.append(
+                    f'cuttle_fleet_triad_alerts{{client="{cid}",job="{job}"}} {int(t.get("alerts", 0))}'
+                )
+        if scope == "provider":
+            am = self.auth_store.metrics_snapshot()
+            asnap = self.audit_log.status_snapshot()
+            lines.extend(
+                [
+                    "# HELP cuttle_fleet_auth_success_total Successful provider control-plane authentications.",
+                    "# TYPE cuttle_fleet_auth_success_total counter",
+                    f"cuttle_fleet_auth_success_total {am['auth_success_total']}",
+                    "# HELP cuttle_fleet_auth_failure_total Failed provider control-plane authentication attempts.",
+                    "# TYPE cuttle_fleet_auth_failure_total counter",
+                    f"cuttle_fleet_auth_failure_total {am['auth_failure_total']}",
+                    "# HELP cuttle_fleet_auth_lockout_total Per-user lockouts triggered on provider control-plane.",
+                    "# TYPE cuttle_fleet_auth_lockout_total counter",
+                    f"cuttle_fleet_auth_lockout_total {am['auth_lockout_total']}",
+                    "# HELP cuttle_fleet_rbac_denied_total Requests denied by RBAC policy.",
+                    "# TYPE cuttle_fleet_rbac_denied_total counter",
+                    f"cuttle_fleet_rbac_denied_total {am['rbac_denied_total']}",
+                    "# HELP cuttle_fleet_managed_users Number of configured RBAC users in operators.json.",
+                    "# TYPE cuttle_fleet_managed_users gauge",
+                    f"cuttle_fleet_managed_users {am['managed_users']}",
+                    "# HELP cuttle_fleet_active_tokens Number of active non-revoked RBAC tokens.",
+                    "# TYPE cuttle_fleet_active_tokens gauge",
+                    f"cuttle_fleet_active_tokens {am['active_tokens']}",
+                    "# HELP cuttle_fleet_audit_entries_total Total entries recorded in provider audit_log.jsonl.",
+                    "# TYPE cuttle_fleet_audit_entries_total counter",
+                    f"cuttle_fleet_audit_entries_total {asnap['total_entries']}",
+                    "# HELP cuttle_fleet_audit_chain_valid 1 if provider audit_log.jsonl chain is intact, 0 otherwise.",
+                    "# TYPE cuttle_fleet_audit_chain_valid gauge",
+                    f"cuttle_fleet_audit_chain_valid {1 if asnap['chain_valid'] else 0}",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
     def shutdown(self):
         self.running = False
         threads = [threading.Thread(target=self.stop_farm, args=(cid,)) for cid in self.clients]
@@ -808,14 +950,20 @@ class Provider:
 
 
 class ProviderHandler(tc.TriadHttpHandler):
-    """Provider console + API. Every /api route needs a provider or client token.
+    """Provider console + API. Every /api route and /metrics requires a valid token.
 
-    GET  /fleet                                   console page (no data, no tokens embedded)
-    POST /api/whoami                              {scope, client}
-    GET  /api/fleet                               provider: every client; client: only itself
-    POST /api/c/<id>/start | stop | load          provider only
-    GET  /api/c/<id>/farm                         that client's farm summary
-    *    /api/c/<id>/t/<job>/<triad path>         proxied to the client's farm
+    GET    /fleet                                 console page (no data, no tokens embedded)
+    GET    /metrics                               tenant-scoped Prometheus metrics
+    GET    /api/audit                             provider audit log (auditor/admin)
+    GET    /api/auth/tokens                       list RBAC users/tokens (provider admin)
+    POST   /api/auth/tokens                       create user / issue token / unlock (provider admin)
+    POST   /api/auth/rotate                       rotate own token or target token (admin)
+    DELETE /api/auth/tokens/<id>                  revoke token (provider admin)
+    POST   /api/whoami                            {scope, client, user, role, token_id}
+    GET    /api/fleet                             provider: every client; client: only itself
+    POST   /api/c/<id>/start | stop | load        provider operator/admin only
+    GET    /api/c/<id>/farm                       that client's farm summary
+    *      /api/c/<id>/t/<job>/<triad path>       RBAC-checked & proxied to the client's farm
     """
 
     provider: Provider = None
@@ -830,6 +978,96 @@ class ProviderHandler(tc.TriadHttpHandler):
 
     def _scope(self):
         return self.provider.scope_for(self._token())
+
+    def _provider_audit(
+        self,
+        auth: cpa.AuthResult | None,
+        method: str,
+        path: str,
+        status: int,
+        outcome: str,
+        detail: str = "",
+    ) -> None:
+        audit_log = getattr(self.provider, "audit_log", None)
+        if audit_log is None:
+            return
+        try:
+            audit_log.record(
+                actor=(auth.principal if auth is not None else None),
+                role=(auth.role if auth is not None else None),
+                remote_ip=self._client_ip(),
+                method=method,
+                path=path,
+                status=status,
+                outcome=outcome,
+                detail=detail,
+            )
+        except OSError:
+            pass
+
+    def _require_provider_role(
+        self,
+        auth: cpa.AuthResult,
+        action: str,
+        method: str,
+        path: str,
+        *,
+        text_mode: bool = False,
+    ) -> bool:
+        if cpa.is_action_allowed(auth.role, action):
+            return True
+        self.provider.auth_store.record_rbac_denial()
+        self._provider_audit(auth, method, path, 403, "forbidden", f"role={auth.role} lacks {action}")
+        if text_mode:
+            self._send_text(
+                403,
+                "text/plain; charset=utf-8",
+                f"error: forbidden (role '{auth.role}' lacks '{action}')\n",
+            )
+        else:
+            self._send_json(
+                403,
+                {"ok": False, "error": f"forbidden: role '{auth.role}' is not permitted to perform '{action}'"},
+            )
+        return False
+
+    @staticmethod
+    def _proxied_triad_action(method: str, sub_path: str, body: bytes) -> str:
+        sub_base = sub_path.split("?", 1)[0]
+        if method == "GET":
+            if sub_base == "/api/backup":
+                return "triad.backup"
+            if sub_base == "/api/audit":
+                return "audit.read"
+            if sub_base == "/api/auth/tokens":
+                return "auth.manage"
+            if sub_base == "/metrics":
+                return "metrics.read"
+            if sub_base.startswith("/sql"):
+                return "triad.sql.read"
+            return "triad.read"
+        if method == "DELETE":
+            return "auth.manage"
+        if sub_base == "/api/whoami":
+            return "whoami"
+        if sub_base == "/api/sh":
+            return "triad.sh.read"
+        if sub_base in ("/api/sql", "/sql"):
+            txt = body.decode("utf-8", errors="replace").strip()
+            return "triad.sql.read" if tc.is_readonly_sql_query(txt) else "triad.sql.write"
+        if sub_base in ("/api/app", "/api/vault", "/api/guard", "/api/cron"):
+            return "triad.app"
+        if sub_base.startswith("/api/morph/") or sub_base == "/api/rolling_wave":
+            return "triad.morph"
+        if sub_base.startswith("/api/tamper/"):
+            return "triad.tamper"
+        if sub_base == "/api/failover":
+            return "triad.failover"
+        if sub_base == "/api/toggle_auto":
+            return "triad.config"
+        if sub_base.startswith("/api/auth/"):
+            return "auth.manage"
+        return "triad.read"
 
     def _send_raw(self, code: int, ctype: str, body: bytes):
         self.send_response(code)
@@ -849,100 +1087,425 @@ class ProviderHandler(tc.TriadHttpHandler):
             return self._send_text(200, "text/html; charset=utf-8", page)
         return self._dispatch("GET", b"")
 
+    def do_DELETE(self):
+        length = self._validate_content_length()
+        if length is None:
+            return
+        if not self._check_browser_origin(length):
+            return
+        base = self.path.split("?", 1)[0]
+        tok = self._token()
+        if tok and _fleet_auth_rate_limited(self, self.provider):
+            self._drain_unread_body_nonblocking(length)
+            self._provider_audit(None, "DELETE", base, 429, "rate_limited")
+            return self._send_json(
+                429,
+                {"ok": False, "error": "too many failed authentication attempts; retry in 60s"},
+                extra_headers={"Retry-After": "60"},
+            )
+        auth, scope, own = self.provider.authenticate(tok)
+        if auth.locked:
+            self._drain_unread_body_nonblocking(length)
+            self._provider_audit(auth, "DELETE", base, 429, "locked", auth.reason)
+            return self._send_json(
+                429,
+                {"ok": False, "error": auth.reason},
+                extra_headers={"Retry-After": str(auth.retry_after or 60)},
+            )
+        if scope is None:
+            if tok:
+                _fleet_record_auth_failure(self, self.provider)
+            self._drain_unread_body_nonblocking(length)
+            self._provider_audit(auth, "DELETE", base, 401, "unauthenticated", auth.reason)
+            return self._send_json(
+                401,
+                {"ok": False, "error": "unauthorized: provide a provider or client token"},
+            )
+        body = self.rfile.read(length) if length else b""
+        return self._dispatch("DELETE", body, pre_auth=(auth, scope, own))
+
     def do_POST(self):
         length = self._validate_content_length()
         if length is None:
             return
         if not self._check_browser_origin(length):
             return
+        base = self.path.split("?", 1)[0]
         tok = self._token()
         if tok and _fleet_auth_rate_limited(self, self.provider):
             self._drain_unread_body_nonblocking(length)
+            self._provider_audit(None, "POST", base, 429, "rate_limited")
             return self._send_json(
                 429,
                 {"ok": False, "error": "too many failed authentication attempts; retry in 60s"},
                 extra_headers={"Retry-After": "60"},
             )
-        scope, own = self.provider.scope_for(tok)
+        auth, scope, own = self.provider.authenticate(tok)
+        if auth.locked:
+            self._drain_unread_body_nonblocking(length)
+            self._provider_audit(auth, "POST", base, 429, "locked", auth.reason)
+            return self._send_json(
+                429,
+                {"ok": False, "error": auth.reason},
+                extra_headers={"Retry-After": str(auth.retry_after or 60)},
+            )
         if scope is None:
             if tok:
                 _fleet_record_auth_failure(self, self.provider)
             self._drain_unread_body_nonblocking(length)
+            self._provider_audit(auth, "POST", base, 401, "unauthenticated", auth.reason)
             return self._send_json(
                 401,
                 {"ok": False, "error": "unauthorized: provide a provider or client token"},
             )
         body = self.rfile.read(length) if length else b""
-        return self._dispatch("POST", body, pre_auth=(scope, own))
+        return self._dispatch("POST", body, pre_auth=(auth, scope, own))
 
     def _dispatch(self, method: str, body: bytes, pre_auth=None):
+        base = self.path.split("?", 1)[0]
+        is_text_ep = method == "GET" and base == "/metrics"
         if pre_auth is not None:
-            scope, own = pre_auth
+            auth, scope, own = pre_auth
         else:
             tok = self._token()
             if tok and _fleet_auth_rate_limited(self, self.provider):
+                self._provider_audit(None, method, base, 429, "rate_limited")
+                if is_text_ep:
+                    return self._send_text(
+                        429,
+                        "text/plain; charset=utf-8",
+                        "error: too many failed authentication attempts; retry in 60s\n",
+                        extra_headers={"Retry-After": "60"},
+                    )
                 return self._send_json(
                     429,
                     {"ok": False, "error": "too many failed authentication attempts; retry in 60s"},
                     extra_headers={"Retry-After": "60"},
                 )
-            scope, own = self.provider.scope_for(tok)
+            auth, scope, own = self.provider.authenticate(tok)
+            if auth.locked:
+                self._provider_audit(auth, method, base, 429, "locked", auth.reason)
+                retry_s = str(auth.retry_after or 60)
+                if is_text_ep:
+                    return self._send_text(
+                        429,
+                        "text/plain; charset=utf-8",
+                        f"error: {auth.reason}\n",
+                        extra_headers={"Retry-After": retry_s},
+                    )
+                return self._send_json(
+                    429,
+                    {"ok": False, "error": auth.reason},
+                    extra_headers={"Retry-After": retry_s},
+                )
             if scope is None:
                 if tok:
                     _fleet_record_auth_failure(self, self.provider)
+                self._provider_audit(auth, method, base, 401, "unauthenticated", auth.reason)
+                if is_text_ep:
+                    return self._send_text(
+                        401,
+                        "text/plain; charset=utf-8",
+                        "error: unauthorized (provide a provider or client token)\n",
+                    )
                 return self._send_json(
                     401, {"ok": False, "error": "unauthorized: provide a provider or client token"}
                 )
-        base = self.path.split("?", 1)[0]
+
+        if method == "GET" and base == "/metrics":
+            if not self._require_provider_role(auth, "metrics.read", method, base, text_mode=True):
+                return
+            self._provider_audit(auth, method, base, 200, "allow", f"scope={scope}")
+            return self._send_text(
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                self.provider.render_prometheus_metrics(scope, own),
+            )
+
+        if method == "GET" and base == "/api/audit":
+            if scope != "provider":
+                self.provider.auth_store.record_rbac_denial()
+                self._provider_audit(auth, method, base, 403, "forbidden", "client scope denied /api/audit")
+                return self._send_json(403, {"ok": False, "error": "forbidden: provider auditor/admin required"})
+            if not self._require_provider_role(auth, "audit.read", method, base):
+                return
+            try:
+                limit = cpa.parse_audit_limit(self.path, default=100)
+            except ValueError as e:
+                self._provider_audit(auth, method, base, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            snap = self.provider.audit_log.status_snapshot()
+            entries = self.provider.audit_log.tail(limit=limit)
+            self._provider_audit(auth, method, base, 200, "allow", f"limit={limit}")
+            return self._send_json(200, {"ok": True, **snap, "entries": entries})
+
+        if method == "GET" and base == "/api/auth/tokens":
+            if scope != "provider":
+                self.provider.auth_store.record_rbac_denial()
+                self._provider_audit(auth, method, base, 403, "forbidden", "client scope denied /api/auth/tokens")
+                return self._send_json(403, {"ok": False, "error": "forbidden: provider admin required"})
+            if not self._require_provider_role(auth, "auth.manage", method, base):
+                return
+            self._provider_audit(auth, method, base, 200, "allow")
+            return self._send_json(200, {"ok": True, **self.provider.auth_store.list_tokens()})
+
+        if method == "POST" and base == "/api/auth/tokens":
+            if scope != "provider":
+                self.provider.auth_store.record_rbac_denial()
+                self._provider_audit(auth, method, base, 403, "forbidden", "client scope denied /api/auth/tokens")
+                return self._send_json(403, {"ok": False, "error": "forbidden: provider admin required"})
+            if not self._require_provider_role(auth, "auth.manage", method, base):
+                return
+            try:
+                req_obj = cpa.parse_json_object_body(body)
+            except cpa.PayloadTooLargeError as e:
+                self._provider_audit(auth, method, base, 413, "error", str(e))
+                return self._send_json(413, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                self._provider_audit(auth, method, base, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            req_client = req_obj.get("client")
+            if req_client is not None and req_client != "":
+                if req_client not in self.provider.clients:
+                    self._provider_audit(auth, method, base, 400, "error", f"unknown client {req_client}")
+                    return self._send_json(400, {"ok": False, "error": f"unknown client scope {req_client!r}"})
+            action = str(req_obj.get("action") or "create_user").strip().lower()
+            try:
+                if action == "create_user":
+                    u_meta, t_meta, plaintext = self.provider.auth_store.create_user(
+                        req_obj.get("username"),
+                        req_obj.get("role"),
+                        password=req_obj.get("password"),
+                        scope=req_client or None,
+                        ttl_s=req_obj.get("ttl_s"),
+                    )
+                    self._provider_audit(
+                        auth,
+                        method,
+                        base,
+                        201,
+                        "allow",
+                        f"create_user={u_meta['username']} role={u_meta['role']} scope={u_meta['scope']} tid={t_meta['token_id']}",
+                    )
+                    return self._send_json(
+                        201, {"ok": True, "user": u_meta, "token_meta": t_meta, "token": plaintext}
+                    )
+                if action == "issue_token":
+                    t_meta, plaintext = self.provider.auth_store.issue_token(
+                        req_obj.get("username"),
+                        ttl_s=req_obj.get("ttl_s"),
+                        scope=req_client or None,
+                        role=req_obj.get("role"),
+                    )
+                    self._provider_audit(
+                        auth,
+                        method,
+                        base,
+                        201,
+                        "allow",
+                        f"issue_token user={t_meta['username']} tid={t_meta['token_id']}",
+                    )
+                    return self._send_json(201, {"ok": True, "token_meta": t_meta, "token": plaintext})
+                if action == "unlock":
+                    u_meta = self.provider.auth_store.unlock_user(req_obj.get("username"))
+                    self._provider_audit(auth, method, base, 200, "allow", f"unlock={u_meta['username']}")
+                    return self._send_json(200, {"ok": True, "user": u_meta})
+                if action in ("enable", "disable"):
+                    u_meta = self.provider.auth_store.set_user_enabled(
+                        req_obj.get("username"), action == "enable"
+                    )
+                    self._provider_audit(auth, method, base, 200, "allow", f"{action}={u_meta['username']}")
+                    return self._send_json(200, {"ok": True, "user": u_meta})
+                self._provider_audit(auth, method, base, 400, "error", f"unknown action {action}")
+                return self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid action: expected create_user, issue_token, unlock, enable, or disable"},
+                )
+            except KeyError as e:
+                self._provider_audit(auth, method, base, 404, "error", str(e))
+                return self._send_json(404, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                self._provider_audit(auth, method, base, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+
+        if method == "POST" and base == "/api/auth/rotate":
+            if body.strip():
+                try:
+                    req_obj = cpa.parse_json_object_body(body)
+                except cpa.PayloadTooLargeError as e:
+                    self._provider_audit(auth, method, base, 413, "error", str(e))
+                    return self._send_json(413, {"ok": False, "error": str(e)})
+                except ValueError as e:
+                    self._provider_audit(auth, method, base, 400, "error", str(e))
+                    return self._send_json(400, {"ok": False, "error": str(e)})
+            else:
+                req_obj = {}
+            want_boot = bool(req_obj.get("bootstrap", False))
+            target_tid = req_obj.get("token_id")
+            if want_boot or (target_tid is None and auth.is_bootstrap and scope == "provider"):
+                if scope != "provider" or not self._require_provider_role(auth, "auth.manage", method, base):
+                    if scope != "provider":
+                        self.provider.auth_store.record_rbac_denial()
+                        self._provider_audit(auth, method, base, 403, "forbidden", "bootstrap rotate denied")
+                        return self._send_json(403, {"ok": False, "error": "forbidden: provider admin required"})
+                    return
+                new_tok = self.provider.rotate_provider_token()
+                self._provider_audit(auth, method, base, 200, "allow", "rotated=bootstrap-provider")
+                return self._send_json(
+                    200,
+                    {"ok": True, "rotated_from": "bootstrap", "token_id": "bootstrap", "token": new_tok},
+                )
+            eff_tid = target_tid if target_tid is not None else auth.token_id
+            if eff_tid == "bootstrap" or not eff_tid:
+                self._provider_audit(auth, method, base, 400, "error", "cannot self-rotate static client bootstrap token")
+                return self._send_json(
+                    400,
+                    {"ok": False, "error": "managed token_id required to rotate this credential"},
+                )
+            if eff_tid != auth.token_id:
+                if scope != "provider":
+                    self.provider.auth_store.record_rbac_denial()
+                    self._provider_audit(auth, method, base, 403, "forbidden", "cross-token rotate denied")
+                    return self._send_json(403, {"ok": False, "error": "forbidden: provider admin required"})
+                if not self._require_provider_role(auth, "auth.manage", method, base):
+                    return
+            elif not self._require_provider_role(auth, "auth.rotate.self", method, base):
+                return
+            try:
+                t_meta, new_tok = self.provider.auth_store.rotate_token(
+                    eff_tid, ttl_s=req_obj.get("ttl_s")
+                )
+            except KeyError as e:
+                self._provider_audit(auth, method, base, 404, "error", str(e))
+                return self._send_json(404, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                self._provider_audit(auth, method, base, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            self._provider_audit(auth, method, base, 200, "allow", f"rotated={eff_tid}->{t_meta['token_id']}")
+            return self._send_json(
+                200,
+                {"ok": True, "rotated_from": eff_tid, "token_meta": t_meta, "token": new_tok},
+            )
+
+        if method == "DELETE" and base.startswith("/api/auth/tokens/"):
+            if scope != "provider":
+                self.provider.auth_store.record_rbac_denial()
+                self._provider_audit(auth, method, base, 403, "forbidden", "client scope denied token revoke")
+                return self._send_json(403, {"ok": False, "error": "forbidden: provider admin required"})
+            if not self._require_provider_role(auth, "auth.manage", method, base):
+                return
+            raw_tid = urllib.parse.unquote(base[len("/api/auth/tokens/"):])
+            try:
+                tid = cpa.validate_token_id(raw_tid)
+            except ValueError as e:
+                self._provider_audit(auth, method, base, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            if not self.provider.auth_store.revoke_token(tid):
+                self._provider_audit(auth, method, base, 404, "error", f"unknown token {tid}")
+                return self._send_json(404, {"ok": False, "error": f"token_id '{tid}' not found"})
+            self._provider_audit(auth, method, base, 200, "allow", f"revoked={tid}")
+            return self._send_json(200, {"ok": True, "revoked": tid})
+
         if method == "POST" and base == "/api/whoami":
             c = self.provider.clients.get(own) if own else None
-            return self._send_json(200, {"ok": True, "scope": scope, "client": own, "name": c.get("name") if c else None})
+            return self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "scope": scope,
+                    "client": own,
+                    "name": c.get("name") if c else None,
+                    "user": auth.principal,
+                    "role": auth.role,
+                    "token_id": auth.token_id,
+                },
+            )
         if method == "GET" and base == "/api/fleet":
+            if not self._require_provider_role(auth, "fleet.read", method, base):
+                return
             return self._send_json(200, self.provider.fleet_view(scope, own))
         m = re.match(r"^/api/c/([a-z0-9-]+)(/.*)$", self.path)
         if not m:
+            self._provider_audit(auth, method, base, 404, "error", "unknown endpoint")
             return self._send_json(404, {"error": "unknown endpoint"})
         cid, rest = m.group(1), m.group(2)
         if scope == "client" and cid != own:
+            self.provider.auth_store.record_rbac_denial()
+            self._provider_audit(auth, method, base, 403, "forbidden", f"cross-client access to {cid}")
             return self._send_json(403, {"ok": False, "error": "forbidden: this token is scoped to another client"})
         if cid not in self.provider.clients:
+            self._provider_audit(auth, method, base, 404, "error", f"unknown client {cid}")
             return self._send_json(404, {"error": "unknown endpoint"})
         if method == "POST" and rest in ("/start", "/stop", "/load"):
             if scope != "provider":
+                self.provider.auth_store.record_rbac_denial()
+                self._provider_audit(auth, method, base, 403, "forbidden", "provider token required")
                 return self._send_json(403, {"ok": False, "error": "forbidden: provider token required"})
+            if not self._require_provider_role(auth, "fleet.control", method, base):
+                return
             if rest == "/start":
                 self.provider.start_farm(cid)
             elif rest == "/stop":
                 threading.Thread(target=self.provider.stop_farm, args=(cid,), daemon=True).start()
             else:
                 if self.provider.status[cid] in ("stopped", "stopping", "error"):
+                    self._provider_audit(auth, method, base, 503, "error", f"farm is {self.provider.status[cid]}")
                     return self._send_json(503, {"ok": False, "error": f"farm is {self.provider.status[cid]}"})
                 try:
-                    code, ctype, raw = self.provider.farm_request(cid, "POST", "/api/load", b"")
+                    code, ctype, raw = self.provider.farm_request(
+                        cid, "POST", "/api/load", b"", actor=auth.principal, role=auth.role
+                    )
                 except Exception as e:
+                    self._provider_audit(auth, method, base, 502, "error", str(e))
                     return self._send_json(502, {"ok": False, "error": f"farm unreachable: {e}"})
+                self._provider_audit(auth, method, base, code, "allow" if code < 400 else "error")
                 return self._send_raw(code, ctype, raw)
+            self._provider_audit(auth, method, base, 200, "allow", f"client={cid} action={rest}")
             return self._send_json(200, {"ok": True, "status": self.provider.status[cid]})
         if method == "GET" and rest == "/farm":
+            if not self._require_provider_role(auth, "fleet.read", method, base):
+                return
             summary = self.provider.cache.get(cid)
             return self._send_json(200, {"status": self.provider.status[cid], "farm": summary})
         if not rest.startswith("/t/"):
+            self._provider_audit(auth, method, base, 404, "error", "unknown endpoint")
             return self._send_json(404, {"error": "unknown endpoint"})
+        tm = re.match(r"^/t/([a-z0-9-]+)(/.*)$", rest)
+        if tm:
+            needed = self._proxied_triad_action(method, tm.group(2), body)
+            if not self._require_provider_role(auth, needed, method, base):
+                return
         if self.provider.status[cid] in ("stopped", "stopping", "error"):
+            self._provider_audit(auth, method, base, 503, "error", f"farm is {self.provider.status[cid]}")
             return self._send_json(503, {"ok": False, "error": f"farm is {self.provider.status[cid]}"})
         try:
-            code, ctype, raw = self.provider.farm_request(cid, method, "/api" + rest, body)
+            code, ctype, raw = self.provider.farm_request(
+                cid, method, "/api" + rest, body, actor=auth.principal, role=auth.role
+            )
         except Exception as e:
+            self._provider_audit(auth, method, base, 502, "error", str(e))
             return self._send_json(502, {"ok": False, "error": f"farm unreachable: {e}"})
+        self._provider_audit(auth, method, base, code, "allow" if code < 400 else "error")
         return self._send_raw(code, ctype, raw)
 
 
-def run_provider(config_path: Path = FLEET_CONFIG, print_token: bool = False):
+def run_provider(
+    config_path: Path = FLEET_CONFIG,
+    print_token: bool = False,
+    *,
+    tls_cert: Path | None = None,
+    tls_key: Path | None = None,
+    tls_client_ca: Path | None = None,
+):
     cfg = load_fleet_config(config_path)
     provider = Provider(cfg, config_path)
     ProviderHandler.provider = provider
     port = cfg["provider"]["port"]
     server = ThreadingHTTPServer(("127.0.0.1", port), ProviderHandler)
+    scheme = "http"
+    if tls_cert is not None and tls_key is not None:
+        cpa.wrap_http_server_tls(server, tls_cert, tls_key, client_ca_path=tls_client_ca)
+        scheme = "https"
     threading.Thread(target=provider.poll_loop, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -953,7 +1516,7 @@ def run_provider(config_path: Path = FLEET_CONFIG, print_token: bool = False):
     )
     print("\n============================================================================", flush=True)
     print("  CUTTLE FLEET PROVIDER ONLINE", flush=True)
-    print(f"  Console        : http://127.0.0.1:{port}/fleet", flush=True)
+    print(f"  Console        : {scheme}://127.0.0.1:{port}/fleet", flush=True)
     print(f"  Provider token : {tok_disp}", flush=True)
     print(f"  Client tokens  : {fleet_dir()}\\<client>\\client_token.txt", flush=True)
     vms = sum(3 * len(cfg["plans"][c["plan"]]["jobs"]) for c in cfg["clients"])
@@ -1106,25 +1669,41 @@ def run_fleet_unit_tests(work: Path):
 
     # R9: Per-process host resource limits (Windows Job Object memory cap + CPU rate control)
     # terminate a runaway child that exceeds its memory limit without affecting a peer child.
+    # Use an explicit stdin pipe barrier so both Job Objects are attached BEFORE either child
+    # allocates memory (eliminates scheduling race under heavy host CPU load).
     runaway_proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(0.15); x = bytearray(96 * 1024 * 1024); print(len(x))"],
+        [sys.executable, "-c", "import sys; sys.stdin.read(1); x = bytearray(96 * 1024 * 1024); print(len(x))"],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     peer_proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(0.15); x = bytearray(1024 * 1024); print('peer-ok')"],
+        [sys.executable, "-c", "import sys; sys.stdin.read(1); x = bytearray(1024 * 1024); print('peer-ok')"],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     job_runaway = tc.apply_host_resource_limits(runaway_proc, max_memory_mb=32, cpu_rate_pct=50)
     job_peer = tc.apply_host_resource_limits(peer_proc, max_memory_mb=256, cpu_rate_pct=50)
     try:
+        for proc in (runaway_proc, peer_proc):
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"g")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    pass
         runaway_rc = runaway_proc.wait(timeout=10.0)
         peer_rc = peer_proc.wait(timeout=10.0)
         if os.name == "nt" and job_runaway is not None:
             assert runaway_rc != 0, "R9: runaway child must fail/terminate when exceeding Job Object memory cap"
         assert peer_rc == 0, f"R9: peer child must succeed unaffected (rc={peer_rc})"
     finally:
+        for proc in (runaway_proc, peer_proc):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
         tc.close_host_resource_limits(job_runaway)
         tc.close_host_resource_limits(job_peer)
 
@@ -1399,6 +1978,201 @@ def run_fleet_unit_tests(work: Path):
         idem_farm.shutdown()
         idem_farm.shutdown()
         assert shut_calls["n"] == 1, f"Farm.shutdown() must be idempotent single-entry, called {shut_calls['n']} times"
+
+        # Track E: Fleet enterprise RBAC, tenant-scoped /metrics, /api/audit, token lifecycle
+        # (create/rotate/revoke/lockout/HMAC-tamper fail-closed), parser edge cases, and TLS/mTLS listener.
+        te_dir = work / "track_e_fleet_state"
+        te_cfg_p = work / "track_e_fleet.toml"
+        te_cfg_p.write_text(SELFTEST_CONFIG, encoding="utf-8")
+        os.environ[FLEET_DIR_ENV] = str(te_dir)
+        te_prov = Provider(load_fleet_config(te_cfg_p), te_cfg_p)
+        te_prov.auth_fail_limit = 500
+        ProviderHandler.provider = te_prov
+        te_srv = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
+        te_port = te_srv.server_address[1]
+        threading.Thread(target=te_srv.serve_forever, daemon=True).start()
+
+        def _fcall(method, path, token=None, body=None, headers=None):
+            hdrs = dict(headers or {})
+            if token is not None:
+                hdrs["X-Cuttle-Session"] = token
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{te_port}{path}",
+                data=body,
+                headers=hdrs,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as r:
+                    return r.status, r.read(), dict(r.headers)
+            except urllib.error.HTTPError as e:
+                return e.code, e.read(), dict(e.headers)
+
+        try:
+            p_tok = te_prov.provider_token
+            a_tok = te_prov.client_tokens["alpha"]
+            assert a_tok is not None
+
+            # 1. Unauthenticated / wrong / non-ASCII tokens refused with 401 on every endpoint:
+            for verb, ep, ep_body in (
+                ("GET", "/metrics", None),
+                ("GET", "/api/audit", None),
+                ("GET", "/api/auth/tokens", None),
+                ("POST", "/api/auth/tokens", b'{"username":"x","role":"readonly"}'),
+                ("POST", "/api/auth/rotate", b"{}"),
+                ("DELETE", "/api/auth/tokens/tok_deadbeef00000000", None),
+                ("GET", "/api/fleet", None),
+                ("POST", "/api/whoami", b""),
+            ):
+                for bad_tok in (None, "bad-token", "é" * 16):
+                    st, _, _ = _fcall(verb, ep, token=bad_tok, body=ep_body)
+                    assert st == 401, f"fleet {verb} {ep} (tok={bad_tok!r}) expected 401, got {st}"
+
+            # 2. Provider admin creates operator, auditor, readonly, and client-scoped alpha readonly users:
+            role_toks = {}
+            role_tids = {}
+            for uname, urole, uclient in (
+                ("fleet_op", "operator", None),
+                ("fleet_aud", "auditor", None),
+                ("fleet_ro", "readonly", None),
+                ("alpha_ro", "readonly", "alpha"),
+            ):
+                payload = {"username": uname, "role": urole}
+                if uclient:
+                    payload["client"] = uclient
+                st, raw, _ = _fcall("POST", "/api/auth/tokens", token=p_tok, body=json.dumps(payload).encode("utf-8"))
+                assert st == 201, f"create fleet user {uname} failed: {st} {raw!r}"
+                j = json.loads(raw.decode("utf-8"))
+                role_toks[uname] = j["token"]
+                role_tids[uname] = j["token_meta"]["token_id"]
+
+            # Verify /api/whoami returns actual user, role, scope, and client:
+            st, raw, _ = _fcall("POST", "/api/whoami", token=p_tok, body=b"")
+            w_p = json.loads(raw.decode("utf-8"))
+            assert st == 200 and w_p["scope"] == "provider" and w_p["role"] == "admin" and w_p["user"] == "bootstrap-provider"
+            st, raw, _ = _fcall("POST", "/api/whoami", token=role_toks["alpha_ro"], body=b"")
+            w_a = json.loads(raw.decode("utf-8"))
+            assert st == 200 and w_a["scope"] == "client" and w_a["client"] == "alpha" and w_a["role"] == "readonly" and w_a["user"] == "alpha_ro"
+
+            # 3. Insufficient-role & tenant-scope 403 matrix:
+            for non_admin_tok in (role_toks["fleet_op"], role_toks["fleet_aud"], role_toks["fleet_ro"], role_toks["alpha_ro"], a_tok):
+                assert _fcall("GET", "/api/auth/tokens", token=non_admin_tok)[0] == 403
+                assert _fcall("POST", "/api/auth/tokens", token=non_admin_tok, body=b'{"username":"z","role":"readonly"}')[0] == 403
+                assert _fcall("DELETE", f"/api/auth/tokens/{role_tids['fleet_ro']}", token=non_admin_tok)[0] == 403
+            # /api/audit allowed ONLY for provider admin & provider auditor:
+            assert _fcall("GET", "/api/audit", token=role_toks["fleet_op"])[0] == 403
+            assert _fcall("GET", "/api/audit", token=role_toks["fleet_ro"])[0] == 403
+            assert _fcall("GET", "/api/audit", token=a_tok)[0] == 403
+            st_aud, raw_aud, _ = _fcall("GET", "/api/audit?limit=20", token=role_toks["fleet_aud"])
+            assert st_aud == 200 and json.loads(raw_aud)["chain_valid"] is True
+            assert _fcall("GET", "/api/audit", token=p_tok)[0] == 200
+
+            # Auditor & readonly cannot control farms or invoke mutating proxied triad endpoints:
+            for ro_tok in (role_toks["fleet_aud"], role_toks["fleet_ro"], role_toks["alpha_ro"]):
+                assert _fcall("POST", "/api/c/alpha/start", token=ro_tok, body=b"")[0] == 403
+                assert _fcall("POST", "/api/c/alpha/stop", token=ro_tok, body=b"")[0] == 403
+                assert _fcall("POST", "/api/c/alpha/load", token=ro_tok, body=b"")[0] == 403
+                assert _fcall("POST", "/api/c/alpha/t/sql/api/morph/1", token=ro_tok, body=b"")[0] == 403
+                assert _fcall("POST", "/api/c/alpha/t/sql/api/sql", token=ro_tok, body=b"INSERT INTO kv VALUES ('a','b',1)")[0] == 403
+                assert _fcall("GET", "/api/c/alpha/t/sql/api/backup", token=ro_tok)[0] == 403
+            # Client-scoped alpha_ro cannot view bravo:
+            assert _fcall("GET", "/api/c/bravo/farm", token=role_toks["alpha_ro"])[0] == 403
+
+            # 4. Tenant-scoped Prometheus /metrics:
+            st_mp, raw_mp, _ = _fcall("GET", "/metrics", token=role_toks["fleet_ro"])
+            txt_mp = raw_mp.decode("utf-8")
+            assert st_mp == 200 and 'client="alpha"' in txt_mp and 'client="bravo"' in txt_mp
+            assert "cuttle_fleet_rbac_denied_total" in txt_mp and "cuttle_fleet_audit_chain_valid 1" in txt_mp
+            st_ma, raw_ma, _ = _fcall("GET", "/metrics", token=role_toks["alpha_ro"])
+            txt_ma = raw_ma.decode("utf-8")
+            assert st_ma == 200 and 'client="alpha"' in txt_ma and 'client="bravo"' not in txt_ma
+            assert "cuttle_fleet_managed_users" not in txt_ma, "client-scoped /metrics must not leak provider-wide user count"
+
+            # 5. Token rotation, revocation, lockout + unlock, parser edge cases:
+            old_ro = role_toks["fleet_ro"]
+            st_rot, raw_rot, _ = _fcall("POST", "/api/auth/rotate", token=old_ro, body=b"{}")
+            assert st_rot == 200
+            rot_j = json.loads(raw_rot.decode("utf-8"))
+            new_ro = rot_j["token"]
+            new_ro_tid = rot_j["token_meta"]["token_id"]
+            assert _fcall("GET", "/api/fleet", token=old_ro)[0] == 401
+            assert _fcall("GET", "/api/fleet", token=new_ro)[0] == 200
+            assert _fcall("DELETE", f"/api/auth/tokens/{new_ro_tid}", token=p_tok)[0] == 200
+            assert _fcall("GET", "/api/fleet", token=new_ro)[0] == 401
+
+            # Lockout on fleet_op after max_failed_attempts wrong token secrets + admin unlock:
+            op_tid = role_tids["fleet_op"]
+            for _ in range(te_prov.auth_store.max_failed_attempts - 1):
+                assert _fcall("GET", "/api/fleet", token=f"cttl_{op_tid}." + ("0" * 48))[0] == 401
+            st_lk, _, hdr_lk = _fcall("GET", "/api/fleet", token=f"cttl_{op_tid}." + ("0" * 48))
+            assert st_lk == 429 and "Retry-After" in hdr_lk
+            assert _fcall("GET", "/api/fleet", token=role_toks["fleet_op"])[0] == 429
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"action":"unlock","username":"fleet_op"}')[0] == 200
+            assert _fcall("GET", "/api/fleet", token=role_toks["fleet_op"])[0] == 200
+
+            # Parser edge cases (empty, malformed, oversized JSON -> 413, control chars, unknown client scope, bad limit/tid):
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b"")[0] == 400
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b"{bad")[0] == 400
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"username":"x\x08y","role":"readonly"}')[0] == 400
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=b'{"username":"ok1","role":"readonly","client":"ghost"}')[0] == 400
+            big_json = b'{"username":"u","role":"readonly","pad":"' + (b"x" * (cpa.MAX_JSON_BODY_BYTES + 100)) + b'"}'
+            assert _fcall("POST", "/api/auth/tokens", token=p_tok, body=big_json)[0] == 413
+            assert _fcall("GET", "/api/audit?limit=0", token=p_tok)[0] == 400
+            assert _fcall("GET", "/api/audit?limit=501", token=p_tok)[0] == 400
+            assert _fcall("DELETE", "/api/auth/tokens/..%2Fbad", token=p_tok)[0] == 400
+
+            # 6. Tampered operators.json fails closed & tampered audit_log.jsonl fails verify_audit_chain:
+            raw_ops = json.loads((te_dir / "operators.json").read_text(encoding="utf-8"))
+            raw_ops["users"]["alpha_ro"]["role"] = "admin"
+            bad_ops = te_dir / "bad_operators.json"
+            bad_ops.write_text(json.dumps(raw_ops), encoding="utf-8")
+            try:
+                cpa.OperatorStore(bad_ops, te_prov.provider_master_key)
+                raise AssertionError("tampered fleet operators.json must raise ValueError")
+            except ValueError as e:
+                assert "OPERATORS_TAMPERED" in str(e), e
+
+            ok_c, cnt_c, _ = cpa.verify_audit_chain(te_dir / "audit_log.jsonl")
+            assert ok_c is True and cnt_c >= 15
+            bad_aud = te_dir / "bad_audit.jsonl"
+            aud_lines = (te_dir / "audit_log.jsonl").read_text(encoding="utf-8").splitlines()
+            tampered_first = json.loads(aud_lines[0])
+            tampered_first["status"] = 999
+            bad_aud.write_text(
+                "\n".join([json.dumps(tampered_first, sort_keys=True, separators=(",", ":"))] + aud_lines[1:]) + "\n",
+                encoding="utf-8",
+            )
+            assert cpa.verify_audit_chain(bad_aud)[0] is False
+
+            # 7. Localhost HTTPS/TLS 1.3 + mTLS listener test on ProviderHandler:
+            f_cert = te_dir / "fleet_srv.crt"
+            f_key = te_dir / "fleet_srv.key"
+            cpa.generate_ephemeral_test_cert_and_key(f_cert, f_key)
+            ftls_srv = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
+            cpa.wrap_http_server_tls(ftls_srv, f_cert, f_key, client_ca_path=f_cert)
+            ftls_port = ftls_srv.server_address[1]
+            threading.Thread(target=ftls_srv.serve_forever, daemon=True).start()
+            try:
+                fctx = ssl.create_default_context(cafile=str(f_cert))
+                fctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                fctx.load_cert_chain(certfile=str(f_cert), keyfile=str(f_key))
+                req_tls = urllib.request.Request(
+                    f"https://127.0.0.1:{ftls_port}/metrics",
+                    headers={"X-Cuttle-Session": p_tok},
+                )
+                with urllib.request.urlopen(req_tls, context=fctx, timeout=5.0) as r_tls:
+                    assert r_tls.status == 200 and b"cuttle_fleet_clients_total 2" in r_tls.read()
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{ftls_port}/metrics", timeout=3.0)
+                    raise AssertionError("plaintext HTTP to TLS fleet listener must fail")
+                except Exception:
+                    pass
+            finally:
+                ftls_srv.shutdown()
+                ftls_srv.server_close()
+        finally:
+            te_srv.shutdown()
+            te_srv.server_close()
     finally:
         if old_fleet_env2 is None:
             os.environ.pop(FLEET_DIR_ENV, None)
@@ -1686,7 +2460,20 @@ def main():
     ap.add_argument("--unit-test", action="store_true")
     ap.add_argument("--print-token", action="store_true", help="display provider token on stdout")
     ap.add_argument("--accel", choices=tc.ACCELERATORS, help="override every plan's QEMU accelerator")
+    ap.add_argument("--tls-cert", type=Path, default=None, help="PEM certificate file to enable HTTPS/TLS listener")
+    ap.add_argument("--tls-key", type=Path, default=None, help="PEM private key file paired with --tls-cert")
+    ap.add_argument("--tls-client-ca", type=Path, default=None, help="Optional PEM CA bundle for mTLS client certificates")
+    ap.add_argument("--add-user", type=str, default=None, help="Create an RBAC user in fleet operators.json and exit")
+    ap.add_argument("--role", choices=cpa.VALID_ROLES, default="operator", help="RBAC role for --add-user")
+    ap.add_argument("--client-scope", type=str, default=None, help="Optional client ID scope for --add-user")
+    ap.add_argument("--ttl", type=float, default=None, help="Optional token TTL in seconds for --add-user / --rotate-token")
+    ap.add_argument("--rotate-token", type=str, default=None, help="Rotate a managed token_id in fleet operators.json and exit")
+    ap.add_argument("--revoke-token", type=str, default=None, help="Revoke a managed token_id in fleet operators.json and exit")
     args = ap.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        ap.error("--tls-cert and --tls-key must be provided together")
+    if args.tls_client_ca is not None and not args.tls_cert:
+        ap.error("--tls-client-ca requires --tls-cert and --tls-key")
     if args.accel:
         os.environ["CUTTLE_ACCEL"] = args.accel  # read by triad_specs; inherited by farm processes
     if args.unit_test:
@@ -1701,6 +2488,72 @@ def main():
             sys.exit(0)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+    if args.add_user is not None or args.rotate_token is not None or args.revoke_token is not None:
+        fd = fleet_dir()
+        fd.mkdir(parents=True, exist_ok=True)
+        key_bytes = load_or_create_secret(fd / "provider_master_key.bin", 32, binary=True)
+        store = cpa.OperatorStore(
+            fd / "operators.json",
+            key_bytes,
+            restrict_fn=tc.restrict_file_permissions,
+        )
+        audit = cpa.HashChainedAuditLog(
+            fd / "audit_log.jsonl",
+            restrict_fn=tc.restrict_file_permissions,
+        )
+        if args.add_user is not None:
+            u_meta, t_meta, plaintext = store.create_user(
+                args.add_user, args.role, scope=args.client_scope, ttl_s=args.ttl
+            )
+            audit.record(
+                actor="cli-admin",
+                role="admin",
+                remote_ip="local",
+                method="CLI",
+                path="--add-user",
+                status=201,
+                outcome="allow",
+                detail=f"user={u_meta['username']} role={u_meta['role']} scope={u_meta['scope']} tid={t_meta['token_id']}",
+            )
+            print(
+                f"CREATED user={u_meta['username']} role={u_meta['role']} scope={u_meta['scope']} token_id={t_meta['token_id']}\n"
+                f"TOKEN (shown once): {plaintext}",
+                flush=True,
+            )
+            sys.exit(0)
+        if args.rotate_token is not None:
+            t_meta, plaintext = store.rotate_token(args.rotate_token, ttl_s=args.ttl)
+            audit.record(
+                actor="cli-admin",
+                role="admin",
+                remote_ip="local",
+                method="CLI",
+                path="--rotate-token",
+                status=200,
+                outcome="allow",
+                detail=f"rotated={args.rotate_token}->{t_meta['token_id']}",
+            )
+            print(
+                f"ROTATED {args.rotate_token} -> token_id={t_meta['token_id']}\n"
+                f"TOKEN (shown once): {plaintext}",
+                flush=True,
+            )
+            sys.exit(0)
+        revoked = store.revoke_token(args.revoke_token)
+        audit.record(
+            actor="cli-admin",
+            role="admin",
+            remote_ip="local",
+            method="CLI",
+            path="--revoke-token",
+            status=200 if revoked else 404,
+            outcome="allow" if revoked else "error",
+            detail=f"revoke={args.revoke_token}",
+        )
+        if not revoked:
+            sys.exit(f"error: token_id {args.revoke_token!r} not found")
+        print(f"REVOKED token_id={args.revoke_token}", flush=True)
+        sys.exit(0)
     if args.self_test:
         sys.exit(run_self_test())
     if args.mode == "farm":
@@ -1708,7 +2561,13 @@ def main():
             ap.error("farm mode needs --client")
         run_farm(args.client)
     else:
-        run_provider(Path(args.config), print_token=args.print_token)
+        run_provider(
+            Path(args.config),
+            print_token=args.print_token,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            tls_client_ca=args.tls_client_ca,
+        )
 
 
 if __name__ == "__main__":

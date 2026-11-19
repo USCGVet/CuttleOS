@@ -798,13 +798,14 @@ function confirmBox(title, body, okLabel = 'Proceed', danger = false) {
    ====================================================================== */
 async function probeToken(tok) {
   // POST /api/whoami: 200 with a valid token, 401 without. No side effects on the VMs.
-  // The fleet provider also says whose token it is: {scope: provider|client, client, name}.
+  // Returns {user, role, token_id} plus fleet {scope: provider|client, client, name}.
   try {
     const r = await fetch('/api/whoami', { method: 'POST', headers: { 'X-Cuttle-Session': tok }, body: '' });
     if (r.status === 401) return false;
     if (!r.ok) return null;
     const j = await r.json().catch(() => ({}));
     S.scope = j.scope || 'operator'; S.scopeClient = j.client || null; S.scopeName = j.name || null;
+    S.user = j.user || null; S.role = j.role || 'operator';
     return true;
   } catch { return null; }
 }
@@ -812,13 +813,14 @@ function setUnlocked(on) {
   S.unlocked = on;
   const b = $('#lockBtn');
   b.classList.toggle('on', on);
-  if (FLEET) b.textContent = on ? (S.scope === 'provider' ? '🔓 Provider' : '🔓 ' + (S.scopeName || S.scopeClient)) : '🔒 Sign in';
-  else b.textContent = on ? '🔓 Operator' : '🔒 Connect';
+  const roleTag = S.role ? ' (' + S.role + ')' : '';
+  if (FLEET) b.textContent = on ? (S.scope === 'provider' ? '🔓 Provider' + roleTag : '🔓 ' + (S.scopeName || S.scopeClient) + roleTag) : '🔒 Sign in';
+  else b.textContent = on ? ('🔓 ' + (S.user && S.user !== 'bootstrap-admin' ? S.user : 'Operator') + roleTag) : '🔒 Connect';
   $('#tokForget').hidden = !on;
   renderControls();
 }
 function openConnect() {
-  $('#tokMsg').textContent = S.unlocked ? 'Connected. Operations are enabled.' : '';
+  $('#tokMsg').textContent = S.unlocked ? ('Connected as ' + (S.user || 'operator') + ' [' + (S.role || 'operator') + '].') : '';
   $('#tokMsg').style.color = S.unlocked ? 'var(--ok)' : '';
   if (!$('#dlgConnect').open) $('#dlgConnect').showModal();
   setTimeout(() => $('#tokIn').focus(), 50);
@@ -828,17 +830,19 @@ async function tryToken(inputSel = '#tokIn', msgSel = '#tokMsg') {
   if (typeof msgSel !== 'string') msgSel = '#tokMsg';
   const tok = $(inputSel).value.trim();
   const msg = $(msgSel);
-  if (!/^[0-9a-fA-F]{16,128}$/.test(tok)) { msg.textContent = 'That doesn’t look like a token: expected hex characters.'; msg.style.color = 'var(--bad)'; return; }
+  const isHex = /^[0-9a-fA-F]{16,128}$/.test(tok);
+  const isRbac = /^cttl_[a-zA-Z0-9._-]{1,48}\.[0-9a-fA-F]{16,128}$/.test(tok);
+  if (!isHex && !isRbac) { msg.textContent = 'That doesn’t look like a token: expected hex or cttl_<id>.<hex> bearer token.'; msg.style.color = 'var(--bad)'; return; }
   msg.textContent = 'Checking…'; msg.style.color = '';
   const ok = await probeToken(tok);
   if (ok === null) { msg.textContent = 'Controller not reachable.'; msg.style.color = 'var(--bad)'; return; }
-  if (!ok) { msg.textContent = 'Rejected. The controller may have restarted with a new token.'; msg.style.color = 'var(--bad)'; return; }
+  if (!ok) { msg.textContent = 'Rejected. Token may be invalid, rotated, revoked, or controller restarted.'; msg.style.color = 'var(--bad)'; return; }
   S.token = tok; tokStore.set(TOKEN_KEY, tok);
   $(inputSel).value = '';
   setUnlocked(true);
   if ($('#dlgConnect').open) $('#dlgConnect').close();
-  if (FLEET) { enterFleet(); toast(S.scope === 'provider' ? 'Signed in as the provider.' : 'Signed in as ' + (S.scopeName || S.scopeClient) + '.', 'ok'); }
-  else toast('Connected as operator. Operations are unlocked.', 'ok');
+  if (FLEET) { enterFleet(); toast((S.scope === 'provider' ? 'Signed in as provider' : 'Signed in as ' + (S.scopeName || S.scopeClient)) + ' [' + (S.role || 'operator') + '].', 'ok'); }
+  else toast('Connected as ' + (S.user || 'operator') + ' [' + (S.role || 'operator') + '].', 'ok');
 }
 async function restoreToken() {
   const tok = tokStore.get(TOKEN_KEY, '');

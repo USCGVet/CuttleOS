@@ -46,6 +46,11 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import control_plane_auth as cpa  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 IMAGES_DIR = ROOT / "target" / "cuttle_images"
 TRIAD_DIR = IMAGES_DIR / "triad"
@@ -1218,6 +1223,20 @@ class TriadController:
                 state_dir / "operator_token.txt",
                 (self.coordinator_token + "\n").encode("ascii"),
             )
+
+        # Enterprise RBAC store (`operators.json`, HMAC-sealed) + tamper-evident hash-chained audit log.
+        self.auth_store = cpa.OperatorStore(
+            state_dir / "operators.json",
+            self.master_key_bytes,
+            restrict_fn=restrict_file_permissions,
+        )
+        self.auth_store.set_bootstrap_token(
+            "bootstrap-admin", self.coordinator_token, role="admin", scope=None
+        )
+        self.audit_log = cpa.HashChainedAuditLog(
+            state_dir / "audit_log.jsonl",
+            restrict_fn=restrict_file_permissions,
+        )
 
         if self.unit_test:
             self.base_elf_bytes = b"\x7fELF" + b"\x00" * 60
@@ -5679,6 +5698,22 @@ class TriadController:
                 break
             last_rot = self._scheduler_step(time.monotonic(), last_rot)
 
+    def rotate_bootstrap_token(self) -> str:
+        """Rotate the ephemeral bootstrap admin token and persist `operator_token.txt` if enabled."""
+        new_tok = secrets.token_hex(16)
+        self.coordinator_token = new_tok
+        if getattr(self, "auth_store", None) is not None:
+            self.auth_store.set_bootstrap_token(
+                "bootstrap-admin", new_tok, role="admin", scope=None
+            )
+            self.auth_store.tokens_rotated_total += 1
+        if self.spec.write_operator_token:
+            write_secret_file(
+                self.spec.state_dir / "operator_token.txt",
+                (new_tok + "\n").encode("ascii"),
+            )
+        return new_tok
+
     def render_prometheus_metrics(self) -> str:
         """Render Prometheus exposition-format metrics (`GET /metrics`)."""
         online_count = sum(1 for n in self.nodes if n.state == "ONLINE")
@@ -5731,6 +5766,44 @@ class TriadController:
         )
         for reason, cnt in sorted(self.vote_skipped_total.items()):
             lines.append(f'cuttle_triad_vote_skipped_total{{reason="{reason}"}} {cnt}')
+        auth_store = getattr(self, "auth_store", None)
+        if auth_store is not None:
+            am = auth_store.metrics_snapshot()
+            lines.extend(
+                [
+                    "# HELP cuttle_triad_auth_success_total Total successful control-plane authentications.",
+                    "# TYPE cuttle_triad_auth_success_total counter",
+                    f"cuttle_triad_auth_success_total {am['auth_success_total']}",
+                    "# HELP cuttle_triad_auth_failure_total Total failed control-plane authentication attempts.",
+                    "# TYPE cuttle_triad_auth_failure_total counter",
+                    f"cuttle_triad_auth_failure_total {am['auth_failure_total']}",
+                    "# HELP cuttle_triad_auth_lockout_total Total per-user authentication lockouts triggered.",
+                    "# TYPE cuttle_triad_auth_lockout_total counter",
+                    f"cuttle_triad_auth_lockout_total {am['auth_lockout_total']}",
+                    "# HELP cuttle_triad_rbac_denied_total Total requests rejected by RBAC role policy.",
+                    "# TYPE cuttle_triad_rbac_denied_total counter",
+                    f"cuttle_triad_rbac_denied_total {am['rbac_denied_total']}",
+                    "# HELP cuttle_triad_managed_users Number of configured RBAC users in operators.json.",
+                    "# TYPE cuttle_triad_managed_users gauge",
+                    f"cuttle_triad_managed_users {am['managed_users']}",
+                    "# HELP cuttle_triad_active_tokens Number of active non-revoked, non-expired RBAC tokens.",
+                    "# TYPE cuttle_triad_active_tokens gauge",
+                    f"cuttle_triad_active_tokens {am['active_tokens']}",
+                ]
+            )
+        audit_log = getattr(self, "audit_log", None)
+        if audit_log is not None:
+            asnap = audit_log.status_snapshot()
+            lines.extend(
+                [
+                    "# HELP cuttle_triad_audit_entries_total Total entries recorded in the hash-chained audit log.",
+                    "# TYPE cuttle_triad_audit_entries_total counter",
+                    f"cuttle_triad_audit_entries_total {asnap['total_entries']}",
+                    "# HELP cuttle_triad_audit_chain_valid 1 if audit_log.jsonl SHA-256 chain verifies intact, 0 otherwise.",
+                    "# TYPE cuttle_triad_audit_chain_valid gauge",
+                    f"cuttle_triad_audit_chain_valid {1 if asnap['chain_valid'] else 0}",
+                ]
+            )
         return "\n".join(lines) + "\n"
 
     def shutdown(self):
@@ -6171,39 +6244,104 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             return None
         return length
 
-    def _is_authenticated(self) -> bool:
-        expected = self.ctrl.coordinator_token
+    def _extract_token(self) -> str:
         for hdr in ("X-Cuttle-Session", "X-Session-Token"):
             val = (self.headers.get(hdr) or "").strip()
-            if val and safe_token_eq(val, expected):
-                return True
+            if val:
+                return val
         auth = (self.headers.get("Authorization") or "").strip()
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
-            if tok and safe_token_eq(tok, expected):
-                return True
+            if tok:
+                return tok
         cookie = self.headers.get("Cookie") or ""
         for part in cookie.split(";"):
             kv = part.strip()
             if kv.startswith("triad_sid="):
                 tok = kv[len("triad_sid="):].strip()
-                if tok and safe_token_eq(tok, expected):
-                    return True
-        return False
+                if tok:
+                    return tok
+        return ""
+
+    def _client_ip(self) -> str:
+        return (self.client_address[0] if getattr(self, "client_address", None) else "127.0.0.1") or "127.0.0.1"
+
+    def _record_audit(
+        self,
+        auth: cpa.AuthResult | None,
+        method: str,
+        path: str,
+        status: int,
+        outcome: str,
+        detail: str = "",
+    ) -> None:
+        ctrl = getattr(self, "ctrl", None)
+        audit_log = getattr(ctrl, "audit_log", None) if ctrl is not None else None
+        if audit_log is None:
+            return
+        try:
+            audit_log.record(
+                actor=(auth.principal if auth is not None else None),
+                role=(auth.role if auth is not None else None),
+                remote_ip=self._client_ip(),
+                method=method,
+                path=path,
+                status=status,
+                outcome=outcome,
+                detail=detail,
+            )
+        except OSError:
+            pass
+
+    def _authenticate(self) -> cpa.AuthResult:
+        # Subclasses (e.g. cuttle_fleet.FarmHandler) that override `_is_authenticated` use their
+        # own trusted internal channel auth (X-Cuttle-Farm-Secret) and forward actor/role headers.
+        if type(self)._is_authenticated is not TriadHttpHandler._is_authenticated:
+            if not self._is_authenticated():
+                return cpa.AuthResult(ok=False, reason="unauthorized")
+            fwd_role = (self.headers.get("X-Cuttle-Forwarded-Role") or "admin").strip().lower()
+            if fwd_role not in cpa.VALID_ROLES:
+                fwd_role = "readonly"
+            fwd_actor = (self.headers.get("X-Cuttle-Forwarded-Actor") or "farm-proxy").strip()[:48]
+            return cpa.AuthResult(
+                ok=True,
+                principal=fwd_actor or "farm-proxy",
+                role=fwd_role,
+                token_id="farm-proxy",
+                is_bootstrap=True,
+                reason="ok",
+            )
+        tok = self._extract_token()
+        if not tok:
+            return cpa.AuthResult(ok=False, reason="missing credentials")
+        ctrl = getattr(self, "ctrl", None)
+        if ctrl is None:
+            return cpa.AuthResult(ok=False, reason="controller unavailable")
+        auth_store = getattr(ctrl, "auth_store", None)
+        if auth_store is not None:
+            # Keep bootstrap admin token synchronized if a caller/test updated coordinator_token directly.
+            expected = getattr(ctrl, "coordinator_token", "")
+            if expected:
+                cur_boot = auth_store._bootstrap.get("bootstrap-admin")
+                if cur_boot is None or cur_boot.get("token") != expected:
+                    auth_store.set_bootstrap_token("bootstrap-admin", expected, role="admin", scope=None)
+            return auth_store.authenticate_token(tok)
+        if safe_token_eq(tok, ctrl.coordinator_token):
+            return cpa.AuthResult(
+                ok=True,
+                principal="bootstrap-admin",
+                role="admin",
+                token_id="bootstrap",
+                is_bootstrap=True,
+                reason="ok",
+            )
+        return cpa.AuthResult(ok=False, reason="invalid token")
+
+    def _is_authenticated(self) -> bool:
+        return self._authenticate().ok
 
     def _has_supplied_credentials(self) -> bool:
-        for hdr in ("X-Cuttle-Session", "X-Session-Token"):
-            if (self.headers.get(hdr) or "").strip():
-                return True
-        auth = (self.headers.get("Authorization") or "").strip()
-        if auth.lower().startswith("bearer ") and auth[7:].strip():
-            return True
-        cookie = self.headers.get("Cookie") or ""
-        for part in cookie.split(";"):
-            kv = part.strip()
-            if kv.startswith("triad_sid=") and kv[len("triad_sid="):].strip():
-                return True
-        return False
+        return bool(self._extract_token())
 
     def _auth_rate_limited(self) -> bool:
         if type(self) is not TriadHttpHandler:
@@ -6219,7 +6357,7 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             lock = threading.Lock()
             ctrl._auth_rate_lock = lock
             ctrl._auth_fail_by_ip = {}
-        client_ip = (self.client_address[0] if getattr(self, "client_address", None) else "127.0.0.1") or "127.0.0.1"
+        client_ip = self._client_ip()
         now = time.monotonic()
         with lock:
             hist = [t for t in ctrl._auth_fail_by_ip.get(client_ip, []) if now - t < 60.0]
@@ -6237,52 +6375,117 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             lock = threading.Lock()
             ctrl._auth_rate_lock = lock
             ctrl._auth_fail_by_ip = {}
-        client_ip = (self.client_address[0] if getattr(self, "client_address", None) else "127.0.0.1") or "127.0.0.1"
+        client_ip = self._client_ip()
         now = time.monotonic()
         with lock:
             hist = [t for t in ctrl._auth_fail_by_ip.get(client_ip, []) if now - t < 60.0]
             hist.append(now)
             ctrl._auth_fail_by_ip[client_ip] = hist
 
-    def _check_auth_or_reject_json(self, drain_len: int = 0) -> bool:
+    def _authenticate_or_reject_json(self, method: str, path: str, drain_len: int = 0) -> cpa.AuthResult | None:
         if self._auth_rate_limited():
             if drain_len > 0:
                 self._drain_unread_body_nonblocking(drain_len)
+            self._record_audit(None, method, path, 429, "rate_limited", "ip auth rate limit")
             self._send_json(
                 429,
                 {"ok": False, "error": "too many failed authentication attempts; retry in 60s"},
                 extra_headers={"Retry-After": "60"},
             )
-            return False
-        if self._is_authenticated():
-            return True
+            return None
+        auth = self._authenticate()
+        if auth.ok:
+            return auth
+        if auth.locked:
+            retry_s = str(auth.retry_after or 60)
+            if drain_len > 0:
+                self._drain_unread_body_nonblocking(drain_len)
+            self._record_audit(auth, method, path, 429, "locked", auth.reason)
+            self._send_json(
+                429,
+                {"ok": False, "error": auth.reason},
+                extra_headers={"Retry-After": retry_s},
+            )
+            return None
         self._record_failed_auth_guess()
         if drain_len > 0:
             self._drain_unread_body_nonblocking(drain_len)
+        self._record_audit(auth, method, path, 401, "unauthenticated", auth.reason)
         self._send_json(
             401,
             {"ok": False, "error": "unauthorized: provide valid X-Cuttle-Session or Authorization: Bearer token"},
         )
+        return None
+
+    def _require_role_json(self, auth: cpa.AuthResult, action: str, method: str, path: str) -> bool:
+        if cpa.is_action_allowed(auth.role, action):
+            return True
+        auth_store = getattr(self.ctrl, "auth_store", None)
+        if auth_store is not None:
+            auth_store.record_rbac_denial()
+        self._record_audit(auth, method, path, 403, "forbidden", f"role={auth.role} lacks {action}")
+        self._send_json(
+            403,
+            {"ok": False, "error": f"forbidden: role '{auth.role}' is not permitted to perform '{action}'"},
+        )
         return False
 
-    def _check_auth_or_reject_text(self) -> bool:
+    def _authorize_json(self, action: str, method: str, path: str, drain_len: int = 0) -> cpa.AuthResult | None:
+        auth = self._authenticate_or_reject_json(method, path, drain_len=drain_len)
+        if auth is None:
+            return None
+        if not self._require_role_json(auth, action, method, path):
+            return None
+        return auth
+
+    def _authorize_text(self, action: str, method: str, path: str) -> cpa.AuthResult | None:
         if self._auth_rate_limited():
+            self._record_audit(None, method, path, 429, "rate_limited", "ip auth rate limit")
             self._send_text(
                 429,
                 "text/plain; charset=utf-8",
                 "error: too many failed authentication attempts; retry in 60s\n",
                 extra_headers={"Retry-After": "60"},
             )
-            return False
-        if self._is_authenticated():
-            return True
-        self._record_failed_auth_guess()
-        self._send_text(
-            401,
-            "text/plain; charset=utf-8",
-            "error: unauthorized (provide valid X-Cuttle-Session or Authorization: Bearer token)\n",
-        )
-        return False
+            return None
+        auth = self._authenticate()
+        if auth.locked:
+            retry_s = str(auth.retry_after or 60)
+            self._record_audit(auth, method, path, 429, "locked", auth.reason)
+            self._send_text(
+                429,
+                "text/plain; charset=utf-8",
+                f"error: {auth.reason}\n",
+                extra_headers={"Retry-After": retry_s},
+            )
+            return None
+        if not auth.ok:
+            self._record_failed_auth_guess()
+            self._record_audit(auth, method, path, 401, "unauthenticated", auth.reason)
+            self._send_text(
+                401,
+                "text/plain; charset=utf-8",
+                "error: unauthorized (provide valid X-Cuttle-Session or Authorization: Bearer token)\n",
+            )
+            return None
+        if not cpa.is_action_allowed(auth.role, action):
+            auth_store = getattr(self.ctrl, "auth_store", None)
+            if auth_store is not None:
+                auth_store.record_rbac_denial()
+            self._record_audit(auth, method, path, 403, "forbidden", f"role={auth.role} lacks {action}")
+            self._send_text(
+                403,
+                "text/plain; charset=utf-8",
+                f"error: forbidden (role '{auth.role}' lacks '{action}')\n",
+            )
+            return None
+        return auth
+
+    def _check_auth_or_reject_json(self, drain_len: int = 0) -> bool:
+        return self._authenticate_or_reject_json(self.command or "GET", self.path, drain_len=drain_len) is not None
+
+    def _check_auth_or_reject_text(self) -> bool:
+        return self._authorize_text("metrics.read", self.command or "GET", self.path) is not None
 
     def _send_security_headers(self):
         self.send_header(
@@ -6408,21 +6611,47 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             return self._send_text(200, "text/html; charset=utf-8", page)
 
         if base_path == "/metrics":
-            if not self._check_auth_or_reject_text():
+            auth = self._authorize_text("metrics.read", "GET", base_path)
+            if auth is None:
                 return
+            self._record_audit(auth, "GET", base_path, 200, "allow")
             return self._send_text(
                 200,
                 "text/plain; version=0.0.4; charset=utf-8",
                 self.ctrl.render_prometheus_metrics(),
             )
 
+        if base_path == "/api/audit":
+            auth = self._authorize_json("audit.read", "GET", base_path)
+            if auth is None:
+                return
+            try:
+                limit = cpa.parse_audit_limit(self.path, default=100)
+            except ValueError as e:
+                self._record_audit(auth, "GET", base_path, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            snap = self.ctrl.audit_log.status_snapshot()
+            entries = self.ctrl.audit_log.tail(limit=limit)
+            self._record_audit(auth, "GET", base_path, 200, "allow", f"limit={limit}")
+            return self._send_json(200, {"ok": True, **snap, "entries": entries})
+
+        if base_path == "/api/auth/tokens":
+            auth = self._authorize_json("auth.manage", "GET", base_path)
+            if auth is None:
+                return
+            self._record_audit(auth, "GET", base_path, 200, "allow")
+            return self._send_json(200, {"ok": True, **self.ctrl.auth_store.list_tokens()})
+
         if base_path == "/api/backup":
-            if not self._check_auth_or_reject_json():
+            auth = self._authorize_json("triad.backup", "GET", base_path)
+            if auth is None:
                 return
             try:
                 blob = self.ctrl.export_encrypted_backup_bytes()
             except Exception as e:
+                self._record_audit(auth, "GET", base_path, 500, "error", str(e))
                 return self._send_json(500, {"ok": False, "error": f"backup export failed: {e}"})
+            self._record_audit(auth, "GET", base_path, 200, "allow", f"bytes={len(blob)}")
             return self._send_bytes(
                 200,
                 "application/octet-stream",
@@ -6431,7 +6660,8 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             )
 
         if base_path == "/api/triad":
-            if not self._check_auth_or_reject_json():
+            auth = self._authorize_json("triad.read", "GET", base_path)
+            if auth is None:
                 return
             c = self.ctrl
             data = {
@@ -6476,18 +6706,21 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             return self._send_json(200, data)
 
         if self.path.startswith("/sql"):
-            if not self._check_auth_or_reject_text():
+            auth = self._authorize_text("triad.sql.read", "GET", base_path)
+            if auth is None:
                 return
             q = "SELECT * FROM kv"
             if "?" in self.path:
                 q = urllib.parse.unquote_plus(self.path.split("?", 1)[1]).strip()
             if not is_printable_ascii_command(q):
+                self._record_audit(auth, "GET", base_path, 400, "error", "non-printable query")
                 return self._send_text(
                     400,
                     "text/plain; charset=utf-8",
                     "error: query contains non-printable or control characters\n",
                 )
             if not is_readonly_sql_query(q):
+                self._record_audit(auth, "GET", base_path, 405, "denied", "mutating GET /sql")
                 return self._send_text(
                     405,
                     "text/plain; charset=utf-8",
@@ -6497,6 +6730,7 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             try:
                 res = self.ctrl.execute_triad_sql(q)
             except ValueError as e:
+                self._record_audit(auth, "GET", base_path, 400, "error", str(e))
                 return self._send_text(
                     400,
                     "text/plain; charset=utf-8",
@@ -6510,10 +6744,42 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
                     if ("quorum lost" in low_err or "split-brain" in low_err or "fewer than 2" in low_err)
                     else 400
                 )
+                self._record_audit(auth, "GET", base_path, err_code, "error", err_txt[:80])
                 return self._send_text(err_code, "text/plain; charset=utf-8", err_txt + "\n")
+            self._record_audit(auth, "GET", base_path, 200, "allow", q[:80])
             return self._send_text(200, "text/plain; charset=utf-8", res.get("output", "") + "\n")
 
         return self._send_text(404, "text/plain", "not found\n")
+
+    def do_DELETE(self):
+        cl = self._validate_content_length()
+        if cl is None:
+            return
+        if not self._check_browser_origin(cl):
+            return
+        base_path = self.path.split("?", 1)[0]
+        auth = self._authorize_json("auth.manage", "DELETE", base_path, drain_len=cl)
+        if auth is None:
+            return
+        if cl > 0:
+            _ = self._read_bounded_body(cl)
+
+        if base_path.startswith("/api/auth/tokens/"):
+            raw_tid = urllib.parse.unquote(base_path[len("/api/auth/tokens/"):])
+            try:
+                tid = cpa.validate_token_id(raw_tid)
+            except ValueError as e:
+                self._record_audit(auth, "DELETE", base_path, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            revoked = self.ctrl.auth_store.revoke_token(tid)
+            if not revoked:
+                self._record_audit(auth, "DELETE", base_path, 404, "error", f"unknown token {tid}")
+                return self._send_json(404, {"ok": False, "error": f"token_id '{tid}' not found"})
+            self._record_audit(auth, "DELETE", base_path, 200, "allow", f"revoked={tid}")
+            return self._send_json(200, {"ok": True, "revoked": tid})
+
+        self._record_audit(auth, "DELETE", base_path, 404, "error", "unknown endpoint")
+        return self._send_json(404, {"ok": False, "error": "unknown endpoint"})
 
     def do_POST(self):
         cl = self._validate_content_length()
@@ -6521,21 +6787,153 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             return
         if not self._check_browser_origin(cl):
             return
-        if not self._check_auth_or_reject_json(drain_len=cl):
+        base_path = self.path.split("?", 1)[0]
+        auth = self._authenticate_or_reject_json("POST", base_path, drain_len=cl)
+        if auth is None:
             return
 
         body = self._read_bounded_body(cl)
         if body is None:
             return
 
-        if self.path == "/api/whoami":
+        if base_path == "/api/whoami":
             # Side-effect-free token check for the /console page's Connect dialog.
-            return self._send_json(200, {"ok": True, "role": "operator"})
+            return self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "user": auth.principal,
+                    "role": auth.role,
+                    "token_id": auth.token_id,
+                },
+            )
 
-        if self.path == "/api/failover":
+        if base_path == "/api/auth/tokens":
+            if not self._require_role_json(auth, "auth.manage", "POST", base_path):
+                return
+            try:
+                req_obj = cpa.parse_json_object_body(body)
+            except cpa.PayloadTooLargeError as e:
+                self._record_audit(auth, "POST", base_path, 413, "error", str(e))
+                return self._send_json(413, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            action = str(req_obj.get("action") or "create_user").strip().lower()
+            try:
+                if action == "create_user":
+                    u_meta, t_meta, plaintext = self.ctrl.auth_store.create_user(
+                        req_obj.get("username"),
+                        req_obj.get("role"),
+                        password=req_obj.get("password"),
+                        ttl_s=req_obj.get("ttl_s"),
+                    )
+                    self._record_audit(
+                        auth,
+                        "POST",
+                        base_path,
+                        201,
+                        "allow",
+                        f"create_user={u_meta['username']} role={u_meta['role']} tid={t_meta['token_id']}",
+                    )
+                    return self._send_json(
+                        201,
+                        {"ok": True, "user": u_meta, "token_meta": t_meta, "token": plaintext},
+                    )
+                if action == "issue_token":
+                    t_meta, plaintext = self.ctrl.auth_store.issue_token(
+                        req_obj.get("username"),
+                        ttl_s=req_obj.get("ttl_s"),
+                        role=req_obj.get("role"),
+                    )
+                    self._record_audit(
+                        auth,
+                        "POST",
+                        base_path,
+                        201,
+                        "allow",
+                        f"issue_token user={t_meta['username']} tid={t_meta['token_id']}",
+                    )
+                    return self._send_json(
+                        201,
+                        {"ok": True, "token_meta": t_meta, "token": plaintext},
+                    )
+                if action == "unlock":
+                    u_meta = self.ctrl.auth_store.unlock_user(req_obj.get("username"))
+                    self._record_audit(auth, "POST", base_path, 200, "allow", f"unlock={u_meta['username']}")
+                    return self._send_json(200, {"ok": True, "user": u_meta})
+                if action in ("enable", "disable"):
+                    u_meta = self.ctrl.auth_store.set_user_enabled(
+                        req_obj.get("username"), action == "enable"
+                    )
+                    self._record_audit(auth, "POST", base_path, 200, "allow", f"{action}={u_meta['username']}")
+                    return self._send_json(200, {"ok": True, "user": u_meta})
+                self._record_audit(auth, "POST", base_path, 400, "error", f"unknown action {action}")
+                return self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid action: expected create_user, issue_token, unlock, enable, or disable"},
+                )
+            except KeyError as e:
+                self._record_audit(auth, "POST", base_path, 404, "error", str(e))
+                return self._send_json(404, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+
+        if base_path == "/api/auth/rotate":
+            if body:
+                try:
+                    req_obj = cpa.parse_json_object_body(body)
+                except cpa.PayloadTooLargeError as e:
+                    self._record_audit(auth, "POST", base_path, 413, "error", str(e))
+                    return self._send_json(413, {"ok": False, "error": str(e)})
+                except ValueError as e:
+                    self._record_audit(auth, "POST", base_path, 400, "error", str(e))
+                    return self._send_json(400, {"ok": False, "error": str(e)})
+            else:
+                req_obj = {}
+            want_boot = bool(req_obj.get("bootstrap", False))
+            target_tid = req_obj.get("token_id")
+            if want_boot or (target_tid is None and auth.is_bootstrap):
+                if not self._require_role_json(auth, "auth.manage", "POST", base_path):
+                    return
+                new_tok = self.ctrl.rotate_bootstrap_token()
+                self._record_audit(auth, "POST", base_path, 200, "allow", "rotated=bootstrap")
+                return self._send_json(
+                    200,
+                    {"ok": True, "rotated_from": "bootstrap", "token_id": "bootstrap", "token": new_tok},
+                )
+            eff_tid = target_tid if target_tid is not None else auth.token_id
+            if eff_tid != auth.token_id:
+                if not self._require_role_json(auth, "auth.manage", "POST", base_path):
+                    return
+            elif not self._require_role_json(auth, "auth.rotate.self", "POST", base_path):
+                return
+            try:
+                t_meta, new_tok = self.ctrl.auth_store.rotate_token(
+                    eff_tid, ttl_s=req_obj.get("ttl_s")
+                )
+            except KeyError as e:
+                self._record_audit(auth, "POST", base_path, 404, "error", str(e))
+                return self._send_json(404, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 400, "error", str(e))
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            self._record_audit(
+                auth, "POST", base_path, 200, "allow", f"rotated={eff_tid}->{t_meta['token_id']}"
+            )
+            return self._send_json(
+                200,
+                {"ok": True, "rotated_from": eff_tid, "token_meta": t_meta, "token": new_tok},
+            )
+
+        if base_path == "/api/failover":
+            if not self._require_role_json(auth, "triad.failover", "POST", base_path):
+                return
             target_ep = None
             if body:
                 if not body.isdigit():
+                    self._record_audit(auth, "POST", base_path, 400, "error", "invalid epoch")
                     return self._send_json(
                         400,
                         {"ok": False, "error": "rejected: failover body must be empty or a positive integer epoch"},
@@ -6544,34 +6942,48 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
             try:
                 promoted = self.ctrl.promote_standby_epoch(target_ep)
             except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 409, "error", str(e))
                 return self._send_json(409, {"ok": False, "error": str(e)})
+            self._record_audit(auth, "POST", base_path, 200, "allow", f"epoch={promoted}")
             return self._send_json(200, {"ok": True, "coordinator_epoch": promoted})
 
-        if self.path in ("/api/sql", "/sql"):
+        if base_path in ("/api/sql", "/sql"):
             if not is_printable_ascii_command(body):
+                self._record_audit(auth, "POST", base_path, 400, "error", "non-printable sql")
                 return self._send_json(
                     400,
                     {"ok": False, "error": "rejected: query contains non-printable or control characters"},
                 )
+            sql_action = "triad.sql.read" if is_readonly_sql_query(body) else "triad.sql.write"
+            if not self._require_role_json(auth, sql_action, "POST", base_path):
+                return
             try:
                 res = self.ctrl.execute_triad_sql(body)
             except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 400, "error", str(e))
                 return self._send_json(400, {"ok": False, "error": f"rejected: {e}"})
-            return self._send_json(res.get("status_code", 200 if res.get("ok") else 400), res)
+            code = res.get("status_code", 200 if res.get("ok") else 400)
+            self._record_audit(auth, "POST", base_path, code, "allow" if res.get("ok") else "error", body[:80])
+            return self._send_json(code, res)
 
-        if self.path == "/api/sh":
+        if base_path == "/api/sh":
+            if not self._require_role_json(auth, "triad.sh.read", "POST", base_path):
+                return
             if not is_printable_ascii_command(body):
+                self._record_audit(auth, "POST", base_path, 400, "error", "non-printable cmd")
                 return self._send_json(
                     400,
                     {"ok": False, "error": "rejected: command contains non-printable or control characters"},
                 )
             first_word = body.split()[0].lower() if body.split() else ""
             if first_word in ("halt", "reboot"):
+                self._record_audit(auth, "POST", base_path, 403, "forbidden", "halt/reboot denied")
                 return self._send_json(
                     403,
                     {"ok": False, "error": "Use the Hypervisor Morph controls to bounce nodes safely."},
                 )
             if not is_readonly_shell_command(body):
+                self._record_audit(auth, "POST", base_path, 403, "forbidden", "non-readonly shell cmd")
                 return self._send_json(
                     403,
                     {
@@ -6589,63 +7001,85 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
                     else:
                         per_node[n.name] = f"[{n.state}]"
             except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 400, "error", str(e))
                 return self._send_json(400, {"ok": False, "error": f"rejected: {e}"})
+            self._record_audit(auth, "POST", base_path, 200, "allow", body[:80])
             return self._send_json(200, {"ok": True, "per_node": per_node})
 
-        if self.path in ("/api/app", "/api/vault", "/api/guard", "/api/cron"):
+        if base_path in ("/api/app", "/api/vault", "/api/guard", "/api/cron"):
+            if not self._require_role_json(auth, "triad.app", "POST", base_path):
+                return
             if not is_printable_ascii_command(body):
+                self._record_audit(auth, "POST", base_path, 400, "error", "non-printable app cmd")
                 return self._send_json(
                     400,
                     {"ok": False, "error": "rejected: command contains non-printable or control characters"},
                 )
             cmd_str = body
-            if self.path == "/api/vault" and not cmd_str.lower().startswith("vault"):
+            if base_path == "/api/vault" and not cmd_str.lower().startswith("vault"):
                 cmd_str = f"vault {cmd_str}"
-            elif self.path == "/api/guard" and not cmd_str.lower().startswith("guard"):
+            elif base_path == "/api/guard" and not cmd_str.lower().startswith("guard"):
                 cmd_str = f"guard {cmd_str}"
-            elif self.path == "/api/cron" and not cmd_str.lower().startswith("cron"):
+            elif base_path == "/api/cron" and not cmd_str.lower().startswith("cron"):
                 cmd_str = f"cron {cmd_str}"
             try:
                 res = self.ctrl.execute_triad_app(cmd_str)
             except ValueError as e:
+                self._record_audit(auth, "POST", base_path, 400, "error", str(e))
                 return self._send_json(400, {"ok": False, "error": f"rejected: {e}"})
             code = res.get("status_code", 200 if res.get("ok") else 400)
+            self._record_audit(auth, "POST", base_path, code, "allow" if res.get("ok") else "error", cmd_str[:80])
             return self._send_json(code, res)
 
-        if self.path.startswith("/api/morph/"):
-            raw_nid = self.path.rsplit("/", 1)[-1]
+        if base_path.startswith("/api/morph/"):
+            if not self._require_role_json(auth, "triad.morph", "POST", base_path):
+                return
+            raw_nid = base_path.rsplit("/", 1)[-1]
             if not raw_nid.isdigit() or int(raw_nid) not in (1, 2, 3):
+                self._record_audit(auth, "POST", base_path, 400, "error", "invalid node_id")
                 return self._send_json(400, {"ok": False, "error": "node_id must be 1, 2, or 3"})
             nid = int(raw_nid)
             threading.Thread(
                 target=self.ctrl.bounce_and_morph_node, args=(nid,), daemon=True
             ).start()
+            self._record_audit(auth, "POST", base_path, 200, "allow", f"node={nid}")
             return self._send_json(200, {"ok": True})
 
-        if self.path.startswith("/api/tamper/"):
-            raw_nid = self.path.rsplit("/", 1)[-1]
+        if base_path.startswith("/api/tamper/"):
+            if not self._require_role_json(auth, "triad.tamper", "POST", base_path):
+                return
+            raw_nid = base_path.rsplit("/", 1)[-1]
             if not raw_nid.isdigit() or int(raw_nid) not in (1, 2, 3):
+                self._record_audit(auth, "POST", base_path, 400, "error", "invalid node_id")
                 return self._send_json(400, {"ok": False, "error": "node_id must be 1, 2, or 3"})
             nid = int(raw_nid)
             threading.Thread(
                 target=self.ctrl.simulate_byzantine_tamper, args=(nid,), daemon=True
             ).start()
+            self._record_audit(auth, "POST", base_path, 200, "allow", f"node={nid}")
             return self._send_json(200, {"ok": True})
 
-        if self.path == "/api/rolling_wave":
+        if base_path == "/api/rolling_wave":
+            if not self._require_role_json(auth, "triad.morph", "POST", base_path):
+                return
             def _wave():
                 for nid in (1, 2, 3):
                     self.ctrl.bounce_and_morph_node(nid)
                     time.sleep(1.0)
             threading.Thread(target=_wave, daemon=True).start()
+            self._record_audit(auth, "POST", base_path, 200, "allow", "rolling_wave")
             return self._send_json(200, {"ok": True})
 
-        if self.path == "/api/toggle_auto":
+        if base_path == "/api/toggle_auto":
+            if not self._require_role_json(auth, "triad.config", "POST", base_path):
+                return
             self.ctrl.auto_morph_enabled = not self.ctrl.auto_morph_enabled
             state_str = "ENABLED (45s wave)" if self.ctrl.auto_morph_enabled else "DISABLED"
             self.ctrl.log_event("CONFIG", f"Automatic Rolling Morph {state_str}")
+            self._record_audit(auth, "POST", base_path, 200, "allow", f"auto_morph={self.ctrl.auto_morph_enabled}")
             return self._send_json(200, {"ok": True, "auto_morph": self.ctrl.auto_morph_enabled})
 
+        self._record_audit(auth, "POST", base_path, 404, "error", "unknown endpoint")
         return self._send_json(404, {"error": "unknown endpoint"})
 
 
@@ -9816,6 +10250,272 @@ def run_stage8_security_and_wal_unit_tests(tmp_dir: Path, sc_harness: RealOsShel
                 r_srv.shutdown()
                 r_srv.server_close()
                 TriadHttpHandler.ctrl = prev_c
+
+        # Track E: Enterprise multi-user RBAC, PBKDF2-HMAC-SHA256 KATs, token lifecycle,
+        # per-user lockout, HMAC-sealed operators.json fail-closed, hash-chained audit_log.jsonl
+        # tamper detection, parser edge cases, per-role 401/403 matrix across all 4 node roles,
+        # and localhost HTTPS/TLS 1.3 + mTLS listener verification.
+        assert (
+            cpa.pbkdf2_sha256_hex("password", b"salt".hex(), 1)
+            == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        )
+        assert (
+            cpa.pbkdf2_sha256_hex("password", b"salt".hex(), 2)
+            == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        )
+        assert (
+            cpa.pbkdf2_sha256_hex("password", b"salt".hex(), 4096)
+            == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        )
+
+        # Verify RBAC + unauthenticated 401 + insufficient-role 403 across every node role:
+        for role_name in ("full", "wfe", "sql", "shell"):
+            e_dir = sd_root / f"track_e_role_{role_name}"
+            e_ctrl = TriadController(
+                show_gui=False,
+                spec=TriadSpec(
+                    name=f"te-{role_name}",
+                    role=role_name,
+                    state_dir=e_dir,
+                    master_key_path=sd_key,
+                    write_operator_token=False,
+                ),
+                unit_test=True,
+            )
+            e_ctrl.shutdown()
+            e_ctrl.auth_fail_limit = 500
+            prev_c = getattr(TriadHttpHandler, "ctrl", None)
+            TriadHttpHandler.ctrl = e_ctrl
+            e_srv = ThreadingHTTPServer(("127.0.0.1", 0), TriadHttpHandler)
+            e_port = e_srv.server_address[1]
+            threading.Thread(target=e_srv.serve_forever, daemon=True).start()
+
+            def _http_call(method, path, token=None, body=None, extra_hdrs=None):
+                hdrs = dict(extra_hdrs or {})
+                if token is not None:
+                    hdrs["X-Cuttle-Session"] = token
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{e_port}{path}",
+                    data=body,
+                    headers=hdrs,
+                    method=method,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        raw = resp.read()
+                        return resp.status, raw, dict(resp.headers)
+                except urllib.error.HTTPError as err:
+                    return err.code, err.read(), dict(err.headers)
+
+            try:
+                boot_tok = e_ctrl.coordinator_token
+                # 1. Every new/protected endpoint rejects unauthenticated/wrong/non-ASCII tokens with 401:
+                new_endpoints = [
+                    ("GET", "/metrics", None),
+                    ("GET", "/api/audit", None),
+                    ("GET", "/api/auth/tokens", None),
+                    ("POST", "/api/auth/tokens", b'{"username":"x","role":"readonly"}'),
+                    ("POST", "/api/auth/rotate", b"{}"),
+                    ("DELETE", "/api/auth/tokens/tok_deadbeef00000000", None),
+                ]
+                for verb, ep, ep_body in new_endpoints:
+                    for bad_tok in (None, "invalid-token", "é" * 16):
+                        st, _, _ = _http_call(verb, ep, token=bad_tok, body=ep_body)
+                        assert st == 401, f"role={role_name}: {verb} {ep} (tok={bad_tok!r}) expected 401, got {st}"
+
+                # 2. Admin creates operator, auditor, readonly users via POST /api/auth/tokens:
+                created_tokens = {}
+                created_tids = {}
+                for uname, urole in (
+                    ("alice_op", "operator"),
+                    ("bob_aud", "auditor"),
+                    ("carol_ro", "readonly"),
+                ):
+                    st, raw, _ = _http_call(
+                        "POST",
+                        "/api/auth/tokens",
+                        token=boot_tok,
+                        body=json.dumps({"username": uname, "role": urole, "password": "StrongPassword!1"}).encode("utf-8"),
+                    )
+                    assert st == 201, f"create_user {uname} failed: {st} {raw!r}"
+                    j = json.loads(raw.decode("utf-8"))
+                    assert j["ok"] is True and j["user"]["role"] == urole
+                    created_tokens[urole] = j["token"]
+                    created_tids[urole] = j["token_meta"]["token_id"]
+
+                # Verify /api/whoami returns actual user and role for each principal:
+                st, raw, _ = _http_call("POST", "/api/whoami", token=boot_tok, body=b"")
+                assert st == 200 and json.loads(raw)["role"] == "admin" and json.loads(raw)["user"] == "bootstrap-admin"
+                for urole, expected_user in (("operator", "alice_op"), ("auditor", "bob_aud"), ("readonly", "carol_ro")):
+                    st, raw, _ = _http_call("POST", "/api/whoami", token=created_tokens[urole], body=b"")
+                    j = json.loads(raw.decode("utf-8"))
+                    assert st == 200 and j["ok"] is True and j["user"] == expected_user and j["role"] == urole, j
+
+                # 3. Insufficient-role 403 matrix:
+                #    - operator/auditor/readonly CANNOT manage tokens (GET/POST/DELETE /api/auth/tokens)
+                for deny_role in ("operator", "auditor", "readonly"):
+                    dtok = created_tokens[deny_role]
+                    assert _http_call("GET", "/api/auth/tokens", token=dtok)[0] == 403
+                    assert _http_call("POST", "/api/auth/tokens", token=dtok, body=b'{"username":"z","role":"readonly"}')[0] == 403
+                    assert _http_call("DELETE", f"/api/auth/tokens/{created_tids['readonly']}", token=dtok)[0] == 403
+                    # Non-admin cannot rotate another user's token:
+                    other_tid = created_tids["operator" if deny_role != "operator" else "auditor"]
+                    assert _http_call("POST", "/api/auth/rotate", token=dtok, body=json.dumps({"token_id": other_tid}).encode())[0] == 403
+                    assert _http_call("POST", "/api/auth/rotate", token=dtok, body=b'{"bootstrap":true}')[0] == 403
+
+                #    - operator and readonly CANNOT read /api/audit (403); auditor and admin CAN (200):
+                assert _http_call("GET", "/api/audit", token=created_tokens["operator"])[0] == 403
+                assert _http_call("GET", "/api/audit", token=created_tokens["readonly"])[0] == 403
+                st_aud, raw_aud, _ = _http_call("GET", "/api/audit?limit=10", token=created_tokens["auditor"])
+                assert st_aud == 200
+                aud_j = json.loads(raw_aud.decode("utf-8"))
+                assert aud_j["ok"] is True and aud_j["chain_valid"] is True and len(aud_j["entries"]) > 0
+                assert _http_call("GET", "/api/audit", token=boot_tok)[0] == 200
+
+                #    - auditor and readonly CANNOT mutate SQL/app/morph/tamper/failover/backup/toggle_auto (403):
+                for ro_role in ("auditor", "readonly"):
+                    rtok = created_tokens[ro_role]
+                    assert _http_call("GET", "/api/backup", token=rtok)[0] == 403
+                    assert _http_call("POST", "/api/sql", token=rtok, body=b"INSERT INTO kv VALUES ('k','v',1)")[0] == 403
+                    assert _http_call("POST", "/api/app", token=rtok, body=b"guard status")[0] == 403
+                    assert _http_call("POST", "/api/vault", token=rtok, body=b"get k")[0] == 403
+                    assert _http_call("POST", "/api/morph/1", token=rtok, body=b"")[0] == 403
+                    assert _http_call("POST", "/api/tamper/1", token=rtok, body=b"")[0] == 403
+                    assert _http_call("POST", "/api/rolling_wave", token=rtok, body=b"")[0] == 403
+                    assert _http_call("POST", "/api/toggle_auto", token=rtok, body=b"")[0] == 403
+                    assert _http_call("POST", "/api/failover", token=rtok, body=b"")[0] == 403
+                    # Read-only endpoints succeed:
+                    assert _http_call("GET", "/api/triad", token=rtok)[0] == 200
+                    st_m, raw_m, _ = _http_call("GET", "/metrics", token=rtok)
+                    assert st_m == 200 and b"cuttle_triad_rbac_denied_total" in raw_m and b"cuttle_triad_audit_chain_valid 1" in raw_m
+
+                if role_name == "full":
+                    # 4. Parser edge cases: empty, malformed, oversized JSON (>16 KiB -> 413), control chars, bad limit/tid:
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b"")[0] == 400
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b"not-json")[0] == 400
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b"[]")[0] == 400
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b'{"username":"bad\x07u","role":"readonly"}')[0] == 400
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b'{"username":"okuser","role":"superroot"}')[0] == 400
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b'{"username":"' + (b"a" * 33) + b'","role":"readonly"}')[0] == 400
+                    oversized_json = b'{"username":"u","role":"readonly","pad":"' + (b"x" * (cpa.MAX_JSON_BODY_BYTES + 100)) + b'"}'
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=oversized_json)[0] == 413
+                    assert _http_call("GET", "/api/audit?limit=0", token=boot_tok)[0] == 400
+                    assert _http_call("GET", "/api/audit?limit=9999", token=boot_tok)[0] == 400
+                    assert _http_call("GET", "/api/audit?limit=abc", token=boot_tok)[0] == 400
+                    assert _http_call("DELETE", "/api/auth/tokens/..%2Fescape", token=boot_tok)[0] == 400
+                    assert _http_call("DELETE", "/api/auth/tokens/" + ("a" * 60), token=boot_tok)[0] == 400
+
+                    # 5. Token rotation (self-rotate) immediately invalidates old token & accepts new token:
+                    old_ro = created_tokens["readonly"]
+                    st_rot, raw_rot, _ = _http_call("POST", "/api/auth/rotate", token=old_ro, body=b"{}")
+                    assert st_rot == 200
+                    rot_j = json.loads(raw_rot.decode("utf-8"))
+                    new_ro = rot_j["token"]
+                    new_ro_tid = rot_j["token_meta"]["token_id"]
+                    assert _http_call("GET", "/api/triad", token=old_ro)[0] == 401, "rotated-out token must immediately fail with 401"
+                    assert _http_call("GET", "/api/triad", token=new_ro)[0] == 200
+
+                    # 6. Admin revokes token via DELETE /api/auth/tokens/<id>:
+                    assert _http_call("DELETE", f"/api/auth/tokens/{new_ro_tid}", token=boot_tok)[0] == 200
+                    assert _http_call("GET", "/api/triad", token=new_ro)[0] == 401, "revoked token must immediately fail with 401"
+                    assert _http_call("DELETE", "/api/auth/tokens/tok_0000000000000000", token=boot_tok)[0] == 404
+
+                    # 7. Token TTL expiry:
+                    _, exp_meta, exp_tok = e_ctrl.auth_store.create_user("temp_u", "readonly", ttl_s=10.0, now=1000.0)
+                    assert e_ctrl.auth_store.authenticate_token(exp_tok, now=1005.0).ok is True
+                    assert e_ctrl.auth_store.authenticate_token(exp_tok, now=1010.0).ok is False
+
+                    # 8. Per-user lockout after repeated wrong token secrets & password attempts + admin unlock:
+                    op_tid = created_tids["operator"]
+                    for attempt in range(e_ctrl.auth_store.max_failed_attempts - 1):
+                        st_fail, _, _ = _http_call("GET", "/api/triad", token=f"cttl_{op_tid}." + ("0" * 48))
+                        assert st_fail == 401, f"pre-lockout attempt {attempt} expected 401, got {st_fail}"
+                    st_lock, _, hdrs_lock = _http_call("GET", "/api/triad", token=f"cttl_{op_tid}." + ("0" * 48))
+                    assert st_lock == 429 and "Retry-After" in hdrs_lock, f"expected 429 lockout, got {st_lock}"
+                    # Even the valid token is refused while locked out:
+                    assert _http_call("GET", "/api/triad", token=created_tokens["operator"])[0] == 429
+                    # Admin unlocks alice_op:
+                    assert _http_call("POST", "/api/auth/tokens", token=boot_tok, body=b'{"action":"unlock","username":"alice_op"}')[0] == 200
+                    assert _http_call("GET", "/api/triad", token=created_tokens["operator"])[0] == 200
+                    assert e_ctrl.auth_store.verify_password("alice_op", "StrongPassword!1").ok is True
+                    assert e_ctrl.auth_store.verify_password("alice_op", "WrongPassword!9").ok is False
+
+                    # 9. Persisted operators.json reloads cleanly and fails closed on HMAC tamper:
+                    reloaded_store = cpa.OperatorStore(e_dir / "operators.json", e_ctrl.master_key_bytes)
+                    assert reloaded_store.authenticate_token(created_tokens["auditor"]).role == "auditor"
+                    tamper_ops = e_dir / "operators_tampered.json"
+                    raw_ops = json.loads((e_dir / "operators.json").read_text(encoding="utf-8"))
+                    raw_ops["users"]["carol_ro"]["role"] = "admin"
+                    tamper_ops.write_text(json.dumps(raw_ops), encoding="utf-8")
+                    try:
+                        cpa.OperatorStore(tamper_ops, e_ctrl.master_key_bytes)
+                        raise AssertionError("tampered operators.json must fail closed with ValueError")
+                    except ValueError as e:
+                        assert "OPERATORS_TAMPERED" in str(e), e
+
+                    # 10. Hash-chained audit_log.jsonl tamper detection (modify line & delete line):
+                    ok_ch, cnt_ch, _ = cpa.verify_audit_chain(e_dir / "audit_log.jsonl")
+                    assert ok_ch is True and cnt_ch >= 20, (ok_ch, cnt_ch)
+                    orig_lines = (e_dir / "audit_log.jsonl").read_text(encoding="utf-8").splitlines()
+                    mod_path = e_dir / "audit_mod.jsonl"
+                    mod_lines = list(orig_lines)
+                    mod_entry = json.loads(mod_lines[0])
+                    mod_entry["actor"] = "forged_actor"
+                    mod_lines[0] = json.dumps(mod_entry, sort_keys=True, separators=(",", ":"))
+                    mod_path.write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+                    assert cpa.verify_audit_chain(mod_path)[0] is False, "modified audit line must break SHA-256 chain"
+                    del_path = e_dir / "audit_del.jsonl"
+                    del_path.write_text("\n".join(orig_lines[1:]) + "\n", encoding="utf-8")
+                    assert cpa.verify_audit_chain(del_path)[0] is False, "deleted first audit line must break SHA-256 chain"
+
+                    # 11. Localhost HTTPS/TLS 1.3 + mTLS listener test (pure stdlib ephemeral ECDSA P-256 cert):
+                    cert_p = e_dir / "tls_srv.crt"
+                    key_p = e_dir / "tls_srv.key"
+                    cpa.generate_ephemeral_test_cert_and_key(cert_p, key_p)
+                    tls_srv = ThreadingHTTPServer(("127.0.0.1", 0), TriadHttpHandler)
+                    cpa.wrap_http_server_tls(tls_srv, cert_p, key_p, client_ca_path=cert_p)
+                    tls_port = tls_srv.server_address[1]
+                    threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+                    try:
+                        cli_ctx = ssl.create_default_context(cafile=str(cert_p))
+                        cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                        cli_ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
+                        tls_req = urllib.request.Request(
+                            f"https://127.0.0.1:{tls_port}/api/whoami",
+                            data=b"",
+                            headers={"X-Cuttle-Session": boot_tok},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(tls_req, context=cli_ctx, timeout=5.0) as tls_resp:
+                            assert tls_resp.status == 200
+                            assert json.loads(tls_resp.read().decode("utf-8"))["role"] == "admin"
+                        # Plaintext HTTP against TLS port must fail cleanly:
+                        try:
+                            urllib.request.urlopen(f"http://127.0.0.1:{tls_port}/api/triad", timeout=3.0)
+                            raise AssertionError("plaintext HTTP to TLS listener must fail")
+                        except (urllib.error.URLError, OSError, Exception):
+                            pass
+                        # Missing client cert against mTLS listener must fail:
+                        no_cli_ctx = ssl.create_default_context(cafile=str(cert_p))
+                        try:
+                            urllib.request.urlopen(
+                                urllib.request.Request(
+                                    f"https://127.0.0.1:{tls_port}/api/triad",
+                                    headers={"X-Cuttle-Session": boot_tok},
+                                ),
+                                context=no_cli_ctx,
+                                timeout=3.0,
+                            )
+                            raise AssertionError("mTLS listener must reject client without certificate")
+                        except (urllib.error.URLError, ssl.SSLError, OSError):
+                            pass
+                    finally:
+                        tls_srv.shutdown()
+                        tls_srv.server_close()
+            finally:
+                e_srv.shutdown()
+                e_srv.server_close()
+                TriadHttpHandler.ctrl = prev_c
     finally:
         shutil.rmtree(sd_root, ignore_errors=True)
 
@@ -9885,7 +10585,60 @@ def main():
         action="store_true",
         help="Display the operator session token on stdout (otherwise masked and written only to operator_token.txt)",
     )
+    parser.add_argument(
+        "--tls-cert",
+        type=Path,
+        default=None,
+        help="Optional PEM certificate file to enable HTTPS/TLS listener (>= TLS 1.2 / TLS 1.3)",
+    )
+    parser.add_argument(
+        "--tls-key",
+        type=Path,
+        default=None,
+        help="Optional PEM private key file paired with --tls-cert",
+    )
+    parser.add_argument(
+        "--tls-client-ca",
+        type=Path,
+        default=None,
+        help="Optional PEM CA bundle to require mutual TLS (mTLS) client certificates",
+    )
+    parser.add_argument(
+        "--add-user",
+        type=str,
+        default=None,
+        help="Create an RBAC user in --state-dir/operators.json, print its initial bearer token once, and exit",
+    )
+    parser.add_argument(
+        "--role",
+        choices=cpa.VALID_ROLES,
+        default="operator",
+        help="RBAC role for --add-user (default: operator)",
+    )
+    parser.add_argument(
+        "--ttl",
+        type=float,
+        default=None,
+        help="Optional token TTL in seconds for --add-user or --rotate-token",
+    )
+    parser.add_argument(
+        "--rotate-token",
+        type=str,
+        default=None,
+        help="Rotate a managed token_id in --state-dir/operators.json, print the replacement token once, and exit",
+    )
+    parser.add_argument(
+        "--revoke-token",
+        type=str,
+        default=None,
+        help="Immediately revoke a managed token_id in --state-dir/operators.json and exit",
+    )
     args = parser.parse_args()
+
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be provided together")
+    if args.tls_client_ca is not None and not args.tls_cert:
+        parser.error("--tls-client-ca requires --tls-cert and --tls-key")
 
     if args.fault_test:
         run_fault_injection_unit_tests()
@@ -9897,6 +10650,68 @@ def main():
         return
 
     target_state_dir = args.state_dir if args.state_dir is not None else TRIAD_DIR
+    if args.add_user is not None or args.rotate_token is not None or args.revoke_token is not None:
+        key_bytes = load_or_create_secret_file(ROOT / "device_secret_key.bin", 32, binary=True)
+        store = cpa.OperatorStore(
+            target_state_dir / "operators.json",
+            key_bytes,
+            restrict_fn=restrict_file_permissions,
+        )
+        audit = cpa.HashChainedAuditLog(
+            target_state_dir / "audit_log.jsonl",
+            restrict_fn=restrict_file_permissions,
+        )
+        if args.add_user is not None:
+            u_meta, t_meta, plaintext = store.create_user(args.add_user, args.role, ttl_s=args.ttl)
+            audit.record(
+                actor="cli-admin",
+                role="admin",
+                remote_ip="local",
+                method="CLI",
+                path="--add-user",
+                status=201,
+                outcome="allow",
+                detail=f"user={u_meta['username']} role={u_meta['role']} tid={t_meta['token_id']}",
+            )
+            print(
+                f"CREATED user={u_meta['username']} role={u_meta['role']} token_id={t_meta['token_id']}\n"
+                f"TOKEN (shown once): {plaintext}",
+                flush=True,
+            )
+            return
+        if args.rotate_token is not None:
+            t_meta, plaintext = store.rotate_token(args.rotate_token, ttl_s=args.ttl)
+            audit.record(
+                actor="cli-admin",
+                role="admin",
+                remote_ip="local",
+                method="CLI",
+                path="--rotate-token",
+                status=200,
+                outcome="allow",
+                detail=f"rotated={args.rotate_token}->{t_meta['token_id']}",
+            )
+            print(
+                f"ROTATED {args.rotate_token} -> token_id={t_meta['token_id']}\n"
+                f"TOKEN (shown once): {plaintext}",
+                flush=True,
+            )
+            return
+        revoked = store.revoke_token(args.revoke_token)
+        audit.record(
+            actor="cli-admin",
+            role="admin",
+            remote_ip="local",
+            method="CLI",
+            path="--revoke-token",
+            status=200 if revoked else 404,
+            outcome="allow" if revoked else "error",
+            detail=f"revoke={args.revoke_token}",
+        )
+        if not revoked:
+            sys.exit(f"error: token_id {args.revoke_token!r} not found")
+        print(f"REVOKED token_id={args.revoke_token}", flush=True)
+        return
     if args.verify_backup is not None:
         key_bytes = load_or_create_secret_file(ROOT / "device_secret_key.bin", 32, binary=True)
         info = TriadController.verify_encrypted_backup(args.verify_backup, key_bytes)
@@ -10478,6 +11293,10 @@ def main():
         return
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), TriadHttpHandler)
+    scheme = "http"
+    if args.tls_cert is not None and args.tls_key is not None:
+        cpa.wrap_http_server_tls(server, args.tls_cert, args.tls_key, client_ca_path=args.tls_client_ca)
+        scheme = "https"
     tok_display = (
         ctrl.coordinator_token
         if args.print_token
@@ -10485,10 +11304,10 @@ def main():
     )
     print("\n============================================================================", flush=True)
     print(f"  CUTTLE 3-AS-1 TRIAD APPLIANCE ONLINE!", flush=True)
-    print(f"  Unified Command Center : http://127.0.0.1:{args.port}/app", flush=True)
-    print(f"  Live Ops Console       : http://127.0.0.1:{args.port}/console", flush=True)
+    print(f"  Unified Command Center : {scheme}://127.0.0.1:{args.port}/app", flush=True)
+    print(f"  Live Ops Console       : {scheme}://127.0.0.1:{args.port}/console", flush=True)
     print(f"  Operator Session Token : {tok_display}", flush=True)
-    print(f"  Unified SQL Endpoint   : POST http://127.0.0.1:{args.port}/api/sql (with X-Cuttle-Session header)", flush=True)
+    print(f"  Unified SQL Endpoint   : POST {scheme}://127.0.0.1:{args.port}/api/sql (with X-Cuttle-Session header)", flush=True)
     print(f"  Individual OS Ports    : OS-1 :18101 | OS-2 :18102 | OS-3 (Parity) :18103", flush=True)
     print(f"  Accelerator            : {ctrl.accel} (requested {args.accel})", flush=True)
     print(f"  Press Ctrl+C to shut down all 3 VMs cleanly.", flush=True)

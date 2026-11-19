@@ -36,12 +36,57 @@ jobs:
         run: |
           cargo test --locked -p cuttle-morph-engine --lib factory::tests::workspace_policy_files_verify_against_factory_keys -- --exact
 
-      - name: Run cargo-deny supply-chain check and THIRD_PARTY_NOTICES.md verification
+      - name: Run cargo-deny supply-chain check across all 3 Cargo manifests and THIRD_PARTY_NOTICES.md verification
         run: |
           python3 tools/third_party_notices.py --check
-          if command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny; then
-            cargo deny check advisories licenses bans sources
-          fi
+          command -v cargo-deny >/dev/null 2>&1 || cargo install --locked cargo-deny
+          cargo deny check advisories licenses bans sources
+          cargo deny --manifest-path target_enterprise_kernel/Cargo.toml check advisories licenses bans sources
+          cargo deny --manifest-path factory_builder_pkg/Cargo.toml check advisories licenses bans sources
+
+  clippy_totality:
+    name: Clippy Totality Gates & Prod Kernel Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install pinned Rust nightly toolchain with clippy & rust-src (fail closed)
+        run: |
+          rustup toolchain install nightly-2026-10-22 --profile minimal --component clippy --component rust-src --component llvm-tools-preview
+          rustup default nightly-2026-10-22
+          rustc -vV
+          cargo clippy -V
+
+      - name: Run target_enterprise library totality clippy gate
+        run: |
+          cargo clippy --locked -p target_enterprise --lib --no-deps -- \
+            -D clippy::unwrap_used \
+            -D clippy::expect_used \
+            -D clippy::panic \
+            -D clippy::todo \
+            -D clippy::unimplemented \
+            -D clippy::unreachable \
+            -D clippy::fallible_impl_from
+
+      - name: Run workspace clippy gate across all targets
+        run: |
+          cargo clippy --locked --workspace --all-targets --no-deps
+
+      - name: Run bare-metal kernel release clippy totality gate
+        run: |
+          (cd target_enterprise_kernel && cargo clippy --locked --release --no-deps -- \
+            -D clippy::unwrap_used \
+            -D clippy::expect_used \
+            -D clippy::todo \
+            -D clippy::unimplemented \
+            -D clippy::unreachable \
+            -D clippy::fallible_impl_from)
+
+      - name: Build bare-metal kernel release with --features prod
+        run: |
+          (cd target_enterprise_kernel && cargo build --locked --release --features prod)
 
   fast_unit:
     name: Workspace Unit Tests, Differential Equivalence & Triad Fault Suite (R15)
@@ -72,7 +117,7 @@ jobs:
 
       - name: Run Triad controller, Fleet manager & Chaos fault-injection suites
         run: |
-          python3 -c "import ast; ast.parse(open('tools/triad_controller.py', encoding='utf-8').read())"
+          python3 -c "import ast; [ast.parse(open(p, encoding='utf-8').read()) for p in ('tools/control_plane_auth.py', 'tools/triad_controller.py', 'tools/cuttle_fleet.py')]"
           python3 tools/triad_controller.py --unit-test
           python3 tools/cuttle_fleet.py --unit-test
           python3 tools/chaos.py --scenario all --seed 1
@@ -131,25 +176,32 @@ jobs:
           cmp -s /tmp/kernel_seed_101_a.morphed.elf /tmp/kernel_seed_101_b.morphed.elf
 
   qemu_smoke:
-    name: Bare-Metal QEMU Smoke, Tamper & Multi-Seed Continuity Gate (Claude #4/#13)
+    name: Bare-Metal QEMU Smoke, Live swtpm TPM 2.0 Rollback & Multi-Seed Continuity Gate (Claude #4/#13/Medium-1)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CUTTLE_REQUIRE_QEMU: "1"
+      CUTTLE_REQUIRE_SWTPM: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install QEMU and system dependencies
+      - name: Install QEMU, swtpm TPM 2.0 emulator, and system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 python3
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 swtpm swtpm-tools python3
+          swtpm --version
+          qemu-system-x86_64 -tpmdev help
 
       - name: Install pinned Rust nightly toolchain (fail closed)
         run: |
           rustup toolchain install nightly-2026-10-22 --profile minimal --component rust-src --component llvm-tools-preview
           rustup default nightly-2026-10-22
 
-      - name: Run bare-metal QEMU smoke, AHCI tamper, and multi-seed morphed kernel boot continuity tests
+      - name: Run live swtpm + QEMU TPM 2.0 rollback and re-anchor gate (Claude Medium 1)
         run: |
-          cargo test --locked -p factory_builder --test qemu_smoke -- --ignored --test-threads=1 --nocapture
+          cargo test --locked -p factory_builder --test qemu_smoke swtpm_tis_rollback_and_reanchor_under_qemu_when_supported -- --ignored --exact --nocapture
+
+      - name: Run remaining bare-metal QEMU smoke, AHCI tamper, and multi-seed morphed kernel boot continuity tests
+        run: |
+          cargo test --locked -p factory_builder --test qemu_smoke -- --ignored --skip swtpm_tis_rollback_and_reanchor_under_qemu_when_supported --test-threads=1 --nocapture
