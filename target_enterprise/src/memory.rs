@@ -712,6 +712,169 @@ pub mod kernel_guards {
         Ok(total_entries)
     }
 
+    /// Maximum L1 page tables (`PD[1..1+4]` = `4 * 2 MiB = 8 MiB`, `2048` pages) supported
+    /// by multi-PD guarded stack regions ([`build_guarded_stacks_pts`]).
+    pub const MAX_GUARDED_STACK_PTS: usize = 4;
+
+    /// Compute `(bottom_guard_va, stack_base_va, stack_top_va)` for guarded 16 KiB stack `slot_idx`
+    /// inside a contiguous multi-PT guarded stack region spanning `num_pts` L1 page tables
+    /// (`1..=MAX_GUARDED_STACK_PTS`).
+    pub const fn guarded_stack16k_bounds_va_multi(
+        region_base_va: u64,
+        num_pts: usize,
+        slot_idx: usize,
+    ) -> Option<(u64, u64, u64)> {
+        if region_base_va == 0
+            || (region_base_va & 0x1F_FFFF) != 0
+            || num_pts == 0
+            || num_pts > MAX_GUARDED_STACK_PTS
+        {
+            return None;
+        }
+        let max_pages = num_pts * 512;
+        let first_page = match slot_idx.checked_mul(STACK16K_STRIDE_PAGES) {
+            Some(p) if p + STACK16K_STRIDE_PAGES < max_pages => p,
+            _ => return None,
+        };
+        let guard_lo = region_base_va + (first_page as u64) * 4096;
+        let base = guard_lo + 4096;
+        let top = base + 16 * 1024;
+        Some((guard_lo, base, top))
+    }
+
+    /// Compute `(bottom_guard_va, ist_base_va, ist_top_va)` for guarded 4 KiB IST stack `ist_idx`
+    /// placed after `num_16k_slots` guarded 16 KiB stacks inside a contiguous `num_pts`-PT region.
+    pub const fn guarded_ist4k_bounds_va_multi(
+        region_base_va: u64,
+        num_pts: usize,
+        num_16k_slots: usize,
+        ist_idx: usize,
+    ) -> Option<(u64, u64, u64)> {
+        if region_base_va == 0
+            || (region_base_va & 0x1F_FFFF) != 0
+            || num_pts == 0
+            || num_pts > MAX_GUARDED_STACK_PTS
+        {
+            return None;
+        }
+        let max_pages = num_pts * 512;
+        let base_pt = match num_16k_slots.checked_mul(STACK16K_STRIDE_PAGES) {
+            Some(v) => v,
+            None => return None,
+        };
+        let off_pt = match ist_idx.checked_mul(IST4K_STRIDE_PAGES) {
+            Some(v) => v,
+            None => return None,
+        };
+        let first_page = match base_pt.checked_add(off_pt) {
+            Some(p) if p + IST4K_STRIDE_PAGES < max_pages => p,
+            _ => return None,
+        };
+        let guard_lo = region_base_va + (first_page as u64) * 4096;
+        let base = guard_lo + 4096;
+        let top = base + 4096;
+        Some((guard_lo, base, top))
+    }
+
+    /// Populate `1..=MAX_GUARDED_STACK_PTS` contiguous 512-entry L1 Page Tables (`pts_out`) with
+    /// guarded 16 KiB stacks (`stacks_16k`) and guarded 4 KiB IST stacks (`ists_4k`), placing an
+    /// unmapped (`PTE_P = 0`) 4 KiB guard page below and above every stack and enforcing
+    /// `Supervisor RW + NX` on all interior pages.
+    ///
+    /// Validates every frame and pairwise disjointness before mutating `pts_out`, leaving `pts_out`
+    /// completely untouched on any error and avoiding large stack temporaries. Returns
+    /// `Ok((total_entries, used_pts))`.
+    #[inline(never)]
+    pub fn build_guarded_stacks_pts(
+        stacks_16k: &[[u64; 4]],
+        ists_4k: &[u64],
+        pts_out: &mut [[u64; 512]],
+    ) -> Result<(usize, usize), &'static str> {
+        if pts_out.is_empty() || pts_out.len() > MAX_GUARDED_STACK_PTS {
+            return Err("invalid guarded stack page table slice length");
+        }
+        let s_entries = stacks_16k
+            .len()
+            .checked_mul(STACK16K_STRIDE_PAGES)
+            .ok_or("stack count overflow")?;
+        let i_entries = ists_4k
+            .len()
+            .checked_mul(IST4K_STRIDE_PAGES)
+            .ok_or("ist count overflow")?;
+        let total_entries = s_entries
+            .checked_add(i_entries)
+            .and_then(|v| v.checked_add(1))
+            .ok_or("pt entry count overflow")?;
+        let max_entries = pts_out.len() * 512;
+        if total_entries > max_entries {
+            return Err("guarded stacks exceed available L1 page tables");
+        }
+
+        // Phase 1: validate every physical frame alignment and pairwise disjointness without
+        // mutating `pts_out` or allocating a multi-kilobyte stack staging array.
+        let total_frames = stacks_16k
+            .len()
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(ists_4k.len()))
+            .ok_or("frame count overflow")?;
+        let frame_at = |idx: usize| -> u64 {
+            let s_frames = stacks_16k.len() * 4;
+            if idx < s_frames {
+                stacks_16k[idx / 4][idx % 4]
+            } else {
+                ists_4k[idx - s_frames]
+            }
+        };
+        let mut a = 0usize;
+        while a < total_frames {
+            let pa_a = frame_at(a);
+            if pa_a == 0 || (pa_a & 0xFFF) != 0 || (pa_a & !PTE_PHYS_MASK) != 0 {
+                return Err("unaligned or invalid guarded stack physical frame");
+            }
+            let mut b = a + 1;
+            while b < total_frames {
+                if frame_at(b) == pa_a {
+                    return Err("duplicate physical frame in guarded stack table");
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+
+        // Phase 2: zero all supplied L1 page tables and emit RW+NX leaf entries + guards.
+        let mut t = 0usize;
+        while t < pts_out.len() {
+            pts_out[t] = [0u64; 512];
+            t += 1;
+        }
+        let mut cursor = 0usize;
+        let mut s = 0usize;
+        while s < stacks_16k.len() {
+            // Unmapped 4 KiB bottom guard page (already 0).
+            cursor += 1;
+            let mut p = 0usize;
+            while p < 4 {
+                let pa = stacks_16k[s][p];
+                pts_out[cursor / 512][cursor % 512] = pa | PTE_P_BIT | PTE_W_BIT | PTE_NX_BIT;
+                cursor += 1;
+                p += 1;
+            }
+            s += 1;
+        }
+        let mut k = 0usize;
+        while k < ists_4k.len() {
+            // Unmapped 4 KiB bottom guard page (already 0).
+            cursor += 1;
+            let pa = ists_4k[k];
+            pts_out[cursor / 512][cursor % 512] = pa | PTE_P_BIT | PTE_W_BIT | PTE_NX_BIT;
+            cursor += 1;
+            k += 1;
+        }
+        // Trailing unmapped 4 KiB top guard page is already 0 at `cursor`.
+        let used_pts = total_entries.div_ceil(512);
+        Ok((total_entries, used_pts))
+    }
+
     /// Return `true` iff allocating `requested` bytes from a heap with `used` of `total` bytes
     /// preserves at least `min_reserve` bytes of emergency Ring-0 headroom.
     pub const fn heap_has_headroom(
@@ -941,5 +1104,90 @@ mod tests {
             [0xDEAD_BEEF_CAFE_BABEu64; 512],
             "build_guarded_stacks_pt clobbered pt_out before rejecting invalid tail frame"
         );
+    }
+
+    #[test]
+    fn build_guarded_stacks_pts_scales_across_4_16_32_and_64_cpus_multi_pd() {
+        extern crate alloc;
+        use alloc::vec;
+        use super::kernel_guards::{
+            build_guarded_stacks_pts, guarded_ist4k_bounds_va_multi,
+            guarded_stack16k_bounds_va_multi, MAX_GUARDED_STACK_PTS, PTE_NX_BIT, PTE_P_BIT,
+            PTE_W_BIT,
+        };
+
+        let region_va: u64 = 0xFFFF_8080_0020_0000;
+        let kthreads = 4usize;
+
+        // Exercise 4, 16, 32 (single PT = 309 pages), and 64 CPUs (multi-PT = 597 pages -> 2 L1 PTs!).
+        for &cpus in &[4usize, 16, 32, 64] {
+            let num_16k = cpus + kthreads;
+            let num_ists = cpus * 2;
+            let mut next_pa = 0x0100_0000u64;
+            let mut stacks = vec![[0u64; 4]; num_16k];
+            for s in &mut stacks {
+                for p in s.iter_mut() {
+                    *p = next_pa;
+                    next_pa += 4096;
+                }
+            }
+            let mut ists = vec![0u64; num_ists];
+            for p in &mut ists {
+                *p = next_pa;
+                next_pa += 4096;
+            }
+            let mut pts = vec![[0xAAAA_5555_AAAA_5555u64; 512]; MAX_GUARDED_STACK_PTS];
+            let (entries, used_pts) = build_guarded_stacks_pts(&stacks, &ists, &mut pts)
+                .expect("multi-PD guarded stacks must build");
+            assert_eq!(entries, num_16k * 5 + num_ists * 2 + 1);
+            assert_eq!(used_pts, if cpus == 64 { 2 } else { 1 });
+
+            // Verify every 16 KiB stack & every 4 KiB IST has unmapped guards and RW+NX interior pages.
+            for idx in 0..num_16k {
+                let (glo, base, top) =
+                    guarded_stack16k_bounds_va_multi(region_va, MAX_GUARDED_STACK_PTS, idx)
+                        .expect("stack bounds");
+                let glo_p = ((glo - region_va) / 4096) as usize;
+                let top_p = ((top - region_va) / 4096) as usize;
+                assert_eq!(pts[glo_p / 512][glo_p % 512], 0);
+                assert_eq!(pts[top_p / 512][top_p % 512], 0);
+                for k in 0..4 {
+                    let ip = ((base - region_va) / 4096) as usize + k;
+                    let pte = pts[ip / 512][ip % 512];
+                    assert_eq!(
+                        pte & (PTE_P_BIT | PTE_W_BIT | PTE_NX_BIT),
+                        PTE_P_BIT | PTE_W_BIT | PTE_NX_BIT
+                    );
+                }
+            }
+            for idx in 0..num_ists {
+                let (glo, base, top) = guarded_ist4k_bounds_va_multi(
+                    region_va,
+                    MAX_GUARDED_STACK_PTS,
+                    num_16k,
+                    idx,
+                )
+                .expect("ist bounds");
+                let glo_p = ((glo - region_va) / 4096) as usize;
+                let in_p = ((base - region_va) / 4096) as usize;
+                let top_p = ((top - region_va) / 4096) as usize;
+                assert_eq!(pts[glo_p / 512][glo_p % 512], 0);
+                assert_eq!(pts[top_p / 512][top_p % 512], 0);
+                assert_eq!(
+                    pts[in_p / 512][in_p % 512] & (PTE_P_BIT | PTE_W_BIT | PTE_NX_BIT),
+                    PTE_P_BIT | PTE_W_BIT | PTE_NX_BIT
+                );
+            }
+
+            // Duplicate frame across PT boundary must fail closed without mutating output!
+            if cpus == 64 {
+                let mut dup_ists = ists.clone();
+                dup_ists[num_ists - 1] = stacks[0][0];
+                let mut sentinel = vec![[0xBEEF_CAFE_0000_1111u64; 512]; 2];
+                assert!(build_guarded_stacks_pts(&stacks, &dup_ists, &mut sentinel).is_err());
+                assert_eq!(sentinel[0][0], 0xBEEF_CAFE_0000_1111u64);
+                assert_eq!(sentinel[1][0], 0xBEEF_CAFE_0000_1111u64);
+            }
+        }
     }
 }

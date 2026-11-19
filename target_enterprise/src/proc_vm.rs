@@ -1,26 +1,36 @@
 //! Multi-process Ring-3 (`CPL=3`) ELF64 virtual memory layout, `UserTrapFrame` context,
-//! capability-gated extended syscall dispatch, IPC mailboxes, and preemptive SMP process table (`proc_vm`).
+//! stateless explicit-capability syscall dispatch, pipes/FDs, anonymous `W^X` `mmap`,
+//! IPC mailboxes, and preemptive SMP process table (`proc_vm`).
 //!
-//! # Per-process 2 MiB `PD[0]` virtual layout (`proc_base_va = ((64 + slot) as u64) << 39`)
-//! Every active process owns a dedicated lower-half 512 GiB PML4 slot (`64 .. 64 + MAX_PROCS`)
-//! whose isolated `user_pml4` maps **zero** higher-half kernel PML4 entries (`256..512`) and
-//! **zero** peer-process slots:
+//! # Per-process 14 MiB multi-PD virtual layout (`proc_base_va = ((96 + slot) as u64) << 39`)
+//! Every active process owns a dedicated lower-half 512 GiB PML4 slot (`96 .. 96 + MAX_PROCS`,
+//! `MAX_PROCS = 64`) whose isolated `user_pml4` maps **zero** higher-half kernel PML4 entries
+//! (`256..512`) and **zero** peer-process slots:
 //!
-//! - `PT[0 .. 64)` (`256 KiB`): Multi-page ELF64 `PT_LOAD` segments enforcing strict `W^X`
-//!   (`PF_X -> User RX`, `PF_W -> User RW+NX`, `PF_R -> User RO+NX`).
-//! - `PT[64]`: Unmapped (`PTE_P = 0`) guard page isolating `.bss` from the user heap.
-//! - `PT[65 .. 97)` (`128 KiB`): Dynamic `PROC_SYS_BRK` user heap (`User RW+NX`), demand-allocated
-//!   and reclaimed page-by-page.
-//! - `PT[97]`: Unmapped (`PTE_P = 0`) bottom stack guard page (catches Ring-3 stack overflow via `#PF`).
-//! - `PT[98 .. 102)` (`16 KiB` = 4 pages): User stack (`User RW+NX`, initial `RSP = base + 0x6_5FF0`).
-//! - `PT[102]`: Unmapped (`PTE_P = 0`) top stack guard page.
-//! - `PT[103]` (`4 KiB`): Per-process structured Ring-3 IPC / service mailbox page (`User RW+NX`).
-//! - `PT[104 .. 508)`: Unmapped (`PTE_P = 0`) isolation moat.
-//! - `PT[508]`: KPTI Supervisor `RX` trampoline (`PTE_USER = 0`, `entry_to_ring3`, `int 0x80`,
-//!   `SYSCALL` `LSTAR`, `0x50` preemption timer, `0..31` fault stubs).
-//! - `PT[509]`: KPTI Supervisor `RW+NX` (`PTE_USER = 0`) GDT, TSS, `ProcBridgeState`, `RSP0`, `IST1`.
-//! - `PT[510]`: KPTI Supervisor `RO+NX` (`PTE_USER = 0`) 256-entry IDT.
-//! - `PT[511]`: Unmapped (`PTE_P = 0`) trailing guard page.
+//! - `PD[0]` (`0 .. 2 MiB`, `pt_pa`, always allocated):
+//!   - `PT[0 .. 256)` (`1 MiB`): Small/standard ELF64 `PT_LOAD` segments (`PF_X -> User RX`,
+//!     `PF_W -> User RW+NX`, `PF_R -> User RO+NX`). For `<= 256 KiB` ELFs, `PT[64]` remains `0`.
+//!   - `PT[256]`: Unmapped ELF trailing guard page.
+//!   - `PT[257]`: Unmapped bottom stack guard page (`PROC_STACK_GUARD_LO_PT`).
+//!   - `PT[258 .. 262)` (`16 KiB` = 4 pages): User stack (`User RW+NX`).
+//!   - `PT[262]`: Unmapped top stack guard page (`PROC_STACK_GUARD_HI_PT`).
+//!   - `PT[263]` (`4 KiB`): Per-process structured Ring-3 IPC / service mailbox page (`User RW+NX`).
+//!   - `PT[264]`: Unmapped guard page.
+//!   - `PT[265]`: KPTI Supervisor `RX` trampoline (`PTE_USER = 0`, `PROC_TRAMP_PT`).
+//!   - `PT[266]`: KPTI Supervisor `RW+NX` (`PTE_USER = 0`, `PROC_SUP_RW_PT == PROC_TRAMP_PT + 1`
+//!     so `state_va == tramp_va + 0x1200`).
+//!   - `PT[267]`: KPTI Supervisor `RO+NX` (`PTE_USER = 0`, `PROC_SUP_IDT_PT`) 256-entry IDT.
+//!   - `PT[268 .. 272)`: Unmapped 4-page guard moat isolating KPTI from the user heap.
+//!   - `PT[272 .. 512)` (`960 KiB`): First `240` pages of the contiguous `PROC_SYS_BRK` heap.
+//! - `PD[1 .. 3)` (`2 .. 6 MiB`, demand-allocated): Contiguous `PROC_SYS_BRK` heap extension
+//!   bringing total `brk` capacity to `1024` pages (`4 MiB`).
+//! - `PD[3 .. 5)` (`6 .. 10 MiB`, demand-allocated): Large ELF64 `PT_LOAD` window (`4 MiB`,
+//!   `1024` contiguous pages) used automatically when an ELF image exceeds `1 MiB`.
+//! - `PD[5 .. 7)` (`10 .. 14 MiB`, demand-allocated): Anonymous `PROC_SYS_MMAP`/`PROC_SYS_MUNMAP`
+//!   arena (`4 MiB`, `1024` pages) enforcing strict `W^X` (`PROT_WRITE | PROT_EXEC` refused).
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use cuttle_contracts::{
     Elf64, ElfError, ElfPhdr, ELF_CLASS64, ELF_DATA_LE, ELF_EHDR_LEN, ELF_EM_X86_64, ELF_ET_DYN,
@@ -29,49 +39,99 @@ use cuttle_contracts::{
 
 use crate::elf64::Elf64Impl;
 use crate::kpti::{PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITABLE};
-use crate::phys_mm::PageFrameSource;
-use crate::svc_runtime::{ServiceId, SVC_CAP_IPC};
-use crate::syscall::{dispatch_syscall, Errno, SYS_EXIT, SYS_GETPID, SYS_MAX, SYS_READ, SYS_SLEEP_MS, SYS_WRITE, SYS_YIELD};
+use crate::phys_mm::{scrub_frame_bytes, PageFrameSource};
+use crate::svc_runtime::{ServiceId, SVC_CAP_EXEC, SVC_CAP_IPC};
+use crate::syscall::{
+    dispatch_syscall_with_explicit_cap, Errno, SYS_CLOSE, SYS_EXIT, SYS_GETPID, SYS_MAX, SYS_READ,
+    SYS_SLEEP_MS, SYS_WRITE, SYS_YIELD,
+};
 
 /// Maximum concurrent Ring-3 processes tracked in [`ProcessTable`].
-pub const MAX_PROCS: usize = 16;
+pub const MAX_PROCS: usize = 64;
 
-/// First lower-half PML4 index reserved for per-process isolated address spaces (`96..112`),
+/// First lower-half PML4 index reserved for per-process isolated address spaces (`96..160`),
 /// strictly disjoint from transient `exec_service_ring3_core` slot `64` and higher-half kernel `256..512`.
 pub const PROC_PML4_BASE_SLOT: usize = 96;
 
-/// Maximum 4 KiB pages mapped by ELF64 `PT_LOAD` segments (`PT[0..64)` = `256 KiB`).
-pub const PROC_MAX_ELF_PAGES: usize = 64;
+/// Maximum 4 KiB pages mapped in the low `PD[0]` ELF64 window (`PT[0..256)` = `1 MiB`).
+pub const PROC_MAX_ELF_LOW_PAGES: usize = 256;
 
-/// First L1 PT index of the dynamic `PROC_SYS_BRK` heap (`PT[65]`, above `PT[64]` guard).
-pub const PROC_HEAP_FIRST_PT: usize = 65;
+/// Maximum 4 KiB pages mapped by ELF64 `PT_LOAD` segments (`1024` pages = `4 MiB`).
+///
+/// Images fitting within `<= 256` pages (`1 MiB`) map at `PD[0] PT[0..256)` with zero extra PT
+/// frames; larger images (`257..=1024` pages, up to `4 MiB`) automatically map contiguously into
+/// `PD[3..5)` (`base_va + 0x0060_0000 .. +0x00A0_0000`).
+pub const PROC_MAX_ELF_PAGES: usize = 1024;
 
-/// Maximum 4 KiB pages in the dynamic `PROC_SYS_BRK` heap (`32` pages = `128 KiB`, `PT[65..97)`).
-pub const PROC_MAX_HEAP_PAGES: usize = 32;
+/// Unmapped bottom stack guard PT index (`PT[257]`).
+pub const PROC_STACK_GUARD_LO_PT: usize = 257;
 
-/// Unmapped bottom stack guard PT index (`PT[97]`).
-pub const PROC_STACK_GUARD_LO_PT: usize = 97;
-
-/// First L1 PT index of the 4-page (`16 KiB`) Ring-3 stack (`PT[98..102)`).
-pub const PROC_STACK_FIRST_PT: usize = 98;
+/// First L1 PT index of the 4-page (`16 KiB`) Ring-3 stack (`PT[258..262)`).
+pub const PROC_STACK_FIRST_PT: usize = 258;
 
 /// Number of 4 KiB pages in each process's Ring-3 stack (`4` pages = `16 KiB`).
 pub const PROC_STACK_PAGES: usize = 4;
 
-/// Unmapped top stack guard PT index (`PT[102]`).
-pub const PROC_STACK_GUARD_HI_PT: usize = 102;
+/// Unmapped top stack guard PT index (`PT[262]`).
+pub const PROC_STACK_GUARD_HI_PT: usize = 262;
 
-/// L1 PT index of the 4 KiB structured IPC / service mailbox page (`PT[103]`).
-pub const PROC_IPC_PAGE_PT: usize = 103;
+/// L1 PT index of the 4 KiB structured IPC / service mailbox page (`PT[263]`).
+pub const PROC_IPC_PAGE_PT: usize = 263;
 
-/// L1 PT index of the KPTI Supervisor `RX` trampoline page (`PT[508]`).
-pub const PROC_TRAMP_PT: usize = 508;
+/// L1 PT index of the KPTI Supervisor `RX` trampoline page (`PT[265]`).
+pub const PROC_TRAMP_PT: usize = 265;
 
-/// L1 PT index of the KPTI Supervisor `RW+NX` GDT/TSS/bridge/stacks page (`PT[509]`).
-pub const PROC_SUP_RW_PT: usize = 509;
+/// L1 PT index of the KPTI Supervisor `RW+NX` GDT/TSS/bridge/stacks page (`PT[266]`,
+/// immediately adjacent to `PROC_TRAMP_PT` so `state_va == tramp_va + 0x1200`).
+pub const PROC_SUP_RW_PT: usize = 266;
 
-/// L1 PT index of the KPTI Supervisor `RO+NX` 256-entry IDT page (`PT[510]`).
-pub const PROC_SUP_IDT_PT: usize = 510;
+/// L1 PT index of the KPTI Supervisor `RO+NX` 256-entry IDT page (`PT[267]`).
+pub const PROC_SUP_IDT_PT: usize = 267;
+
+/// First L1 PT index in `PD[0]` of the contiguous dynamic `PROC_SYS_BRK` heap (`PT[272]`,
+/// separated from KPTI `PT[265..268)` by a 4-page unmapped guard moat `PT[268..272)`).
+pub const PROC_HEAP_FIRST_PT: usize = 272;
+
+/// Number of `PROC_SYS_BRK` heap pages stored directly in `PD[0]` (`PT[272..512)` = `240` pages = `960 KiB`)
+/// before demand-allocating `PD[1]` and `PD[2]`.
+pub const PROC_HEAP_PD0_PAGES: usize = 512 - PROC_HEAP_FIRST_PT;
+
+/// Maximum 4 KiB pages in the contiguous dynamic `PROC_SYS_BRK` heap (`1024` pages = `4 MiB`,
+/// spanning `PD[0] PT[272..512)` + `PD[1]` + `PD[2]`).
+pub const PROC_MAX_HEAP_PAGES: usize = 1024;
+
+/// First L2 PD index (`PD[3]`, `base_va + 0x0060_0000`) for large (`> 1 MiB`, up to `4 MiB`) ELF64 images.
+pub const PROC_ELF_EXT_FIRST_PD: usize = 3;
+
+/// First L2 PD index (`PD[5]`, `base_va + 0x00A0_0000`) for the anonymous `PROC_SYS_MMAP` arena.
+pub const PROC_MMAP_FIRST_PD: usize = 5;
+
+/// Maximum 4 KiB pages in the per-process anonymous `PROC_SYS_MMAP` arena (`1024` pages = `4 MiB`,
+/// spanning `PD[5]` and `PD[6]`).
+pub const PROC_MAX_MMAP_PAGES: usize = 1024;
+
+/// Minimum physical 4 KiB frames (`256` frames = `1 MiB`) always reserved exclusively for Ring-0
+/// kernel subsystems, slabs, and DMA whenever the [`PageFrameSource`] reports `free_frames_hint()`.
+pub const MIN_KERNEL_FREE_FRAMES: usize = 256;
+
+/// Default per-process physical 4 KiB frame quota (`1152` frames = `4.5 MiB`), allowing up to a
+/// full `4 MiB` ELF, heap, or `mmap` arena while bounding runaway processes.
+pub const PROC_DEFAULT_FRAME_QUOTA: usize = 1152;
+
+/// Maximum configurable per-process physical 4 KiB frame quota (`2048` frames = `8 MiB`).
+pub const PROC_MAX_FRAME_QUOTA: usize = 2048;
+
+/// Maximum ELF64 image byte length accepted by `PROC_SYS_SPAWN` (`4 MiB`).
+pub const PROC_MAX_SPAWN_ELF_BYTES: usize = PROC_MAX_ELF_PAGES * 4096;
+
+/// Maximum open file descriptors per process (`0=stdin, 1=stdout, 2=stderr, 3..16=pipes/dups`).
+pub const MAX_PROC_FDS: usize = 16;
+
+/// Maximum simultaneous kernel pipes tracked inside [`ProcessTable`].
+pub const MAX_PIPES: usize = 32;
+
+/// Ring-buffer byte capacity of each kernel pipe (`4096` bytes).
+pub const PIPE_BUF_BYTES: usize = 4096;
 
 /// Extended Ring-3 syscall: query (`a0 == 0`) or set (`a0 = new_brk`) dynamic user heap break.
 pub const PROC_SYS_BRK: u64 = 64;
@@ -82,7 +142,7 @@ pub const PROC_SYS_IPC_SEND: u64 = 65;
 /// Extended Ring-3 syscall: non-blocking receive IPC message `(user_va, max_len, tag_out_va)`.
 pub const PROC_SYS_IPC_RECV: u64 = 66;
 
-/// Extended Ring-3 syscall: return hardware SMP CPU core index (`0..3`) executing this quantum.
+/// Extended Ring-3 syscall: return hardware SMP CPU core index (`0..31`) executing this quantum.
 pub const PROC_SYS_GETCPU: u64 = 67;
 
 /// Extended Ring-3 syscall: set canonical user `FS_BASE` (`IA32_FS_BASE`, TLS pointer) for this process.
@@ -90,6 +150,52 @@ pub const PROC_SYS_SET_FS_BASE: u64 = 68;
 
 /// Extended Ring-3 syscall: set canonical user `GS_BASE` (`IA32_GS_BASE`) for this process.
 pub const PROC_SYS_SET_GS_BASE: u64 = 69;
+
+/// Extended Ring-3 syscall: spawn child ELF64 process `(elf_ptr, elf_len, child_cap_mask, flags)`.
+pub const PROC_SYS_SPAWN: u64 = 70;
+
+/// Extended Ring-3 syscall: wait for and reap child process `(pid_or_neg1, status_out_va, flags)`.
+pub const PROC_SYS_WAITPID: u64 = 71;
+
+/// Extended Ring-3 syscall: create a unidirectional kernel pipe `(fds_out_va)` writing `[read_fd, write_fd]`.
+pub const PROC_SYS_PIPE: u64 = 72;
+
+/// Extended Ring-3 syscall: map anonymous private memory `(hint_va, len, prot, flags)` enforcing strict `W^X`.
+pub const PROC_SYS_MMAP: u64 = 73;
+
+/// Extended Ring-3 syscall: unmap anonymous memory `(va, len)` strictly within the `mmap` arena.
+pub const PROC_SYS_MUNMAP: u64 = 74;
+
+/// Extended Ring-3 syscall: irreversibly attenuate the caller's capability mask `(keep_mask)`.
+pub const PROC_SYS_CAP_DROP: u64 = 75;
+
+/// Extended Ring-3 syscall: query the caller's current capability bitmask.
+pub const PROC_SYS_CAP_GET: u64 = 76;
+
+/// Extended Ring-3 syscall: duplicate file descriptor `(old_fd, new_fd) -> new_fd`.
+pub const PROC_SYS_DUP2: u64 = 77;
+
+/// `PROC_SYS_WAITPID` flag: return `0` immediately if matching child is still running.
+pub const WNOHANG: u64 = 1;
+
+/// `PROC_SYS_SPAWN` flag: inherit the caller's open file descriptor table (with bumped pipe refcounts).
+pub const SPAWN_INHERIT_FDS: u64 = 1;
+
+/// `PROC_SYS_MMAP` protection flag: no access (rejected as invalid for anonymous mappings).
+pub const PROT_NONE: u64 = 0;
+/// `PROC_SYS_MMAP` protection flag: readable pages.
+pub const PROT_READ: u64 = 1;
+/// `PROC_SYS_MMAP` protection flag: writable pages (mutually exclusive with `PROT_EXEC` under `W^X`).
+pub const PROT_WRITE: u64 = 2;
+/// `PROC_SYS_MMAP` protection flag: executable pages (mutually exclusive with `PROT_WRITE` under `W^X`).
+pub const PROT_EXEC: u64 = 4;
+
+/// `PROC_SYS_MMAP` mapping flag: private copy-on-write / unshared mapping.
+pub const MAP_PRIVATE: u64 = 0x02;
+/// `PROC_SYS_MMAP` mapping flag: map exactly at page-aligned `hint_va` inside the `mmap` arena.
+pub const MAP_FIXED: u64 = 0x10;
+/// `PROC_SYS_MMAP` mapping flag: anonymous zero-filled pages (required).
+pub const MAP_ANONYMOUS: u64 = 0x20;
 
 /// 16-byte-aligned 512-byte architectural `FXSAVE64` / `FXRSTOR64` x87 + SSE/XMM save area.
 #[repr(C, align(16))]
@@ -117,8 +223,20 @@ pub const fn is_canonical_user_tls_base(va: u64) -> bool {
     va < 0x0000_8000_0000_0000
 }
 
-/// POSIX `ENOMEM` (`12`) returned negatively (`-12`) when `PROC_SYS_BRK` exceeds the heap window or physical RAM.
+/// POSIX `E2BIG` (`7`) returned negatively (`-7`) when an ELF image exceeds `PROC_MAX_SPAWN_ELF_BYTES`.
+pub const PROC_E2BIG: i64 = 7;
+
+/// POSIX `ECHILD` (`10`) returned negatively (`-10`) when `PROC_SYS_WAITPID` finds no matching child.
+pub const PROC_ECHILD: i64 = 10;
+
+/// POSIX `ENOMEM` (`12`) returned negatively (`-12`) when memory growth exceeds quota, window, or physical RAM.
 pub const PROC_ENOMEM: i64 = 12;
+
+/// POSIX `EMFILE` (`24`) returned negatively (`-24`) when per-process FDs or global kernel pipes are exhausted.
+pub const PROC_EMFILE: i64 = 24;
+
+/// POSIX `EPIPE` (`32`) returned negatively (`-32`) when writing to a pipe with zero remaining readers.
+pub const PROC_EPIPE: i64 = 32;
 
 /// Maximum bytes retained in a process's captured `stdout`/`stderr` ring.
 pub const PROC_STDOUT_CAP: usize = 256;
@@ -290,112 +408,318 @@ impl UserPagePerm {
     }
 }
 
-/// Complete physical-frame ownership record for one isolated Ring-3 process.
-#[derive(Copy, Clone)]
+/// Compact 72-byte `Copy` handle extracted from [`ProcAddressSpace`] when entering a
+/// hardware Ring-3 quantum on a 16 KiB guarded AP stack, avoiding any by-value copy of
+/// [`ProcAddressSpace`] or [`ProcessEntry`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct QuantumVmHandles {
+    /// Lower-half PML4 index (`PROC_PML4_BASE_SLOT + slot_idx`).
+    pub pml4_slot: usize,
+    /// Isolated user `CR3` PML4 physical frame.
+    pub user_pml4_pa: u64,
+    /// L3 PDPT physical frame.
+    pub pdpt_pa: u64,
+    /// Physical frame backing `PROC_TRAMP_PT`.
+    pub tramp_pa: u64,
+    /// Physical frame backing `PROC_SUP_RW_PT`.
+    pub sup_rw_pa: u64,
+    /// Physical frame backing `PROC_SUP_IDT_PT`.
+    pub sup_idt_pa: u64,
+    /// Virtual address of `PROC_TRAMP_PT`.
+    pub tramp_va: u64,
+    /// Virtual address of `PROC_SUP_RW_PT`.
+    pub sup_rw_va: u64,
+    /// Virtual address of `PROC_SUP_IDT_PT`.
+    pub sup_idt_va: u64,
+}
+
+/// Sparse heap-allocated per-process page-frame metadata (`0` bytes in `.bss` for idle slots).
+#[derive(Clone, Debug, Default)]
+pub struct ProcVmBacking {
+    /// Mapped ELF64 `PT_LOAD` physical frames and `W^X` permissions (up to `PROC_MAX_ELF_PAGES`).
+    pub elf_pages: Vec<(u64, UserPagePerm)>,
+    /// Mapped `PROC_SYS_BRK` heap physical frames (up to `PROC_MAX_HEAP_PAGES`).
+    pub heap_pages: Vec<u64>,
+    /// Mapped anonymous `PROC_SYS_MMAP` physical frames and strict `W^X` permissions (up to `PROC_MAX_MMAP_PAGES`).
+    pub mmap_pages: Vec<(u64, UserPagePerm)>,
+}
+
+impl ProcVmBacking {
+    fn ensure_elf_len(&mut self, needed: usize) -> Result<(), ProcError> {
+        if needed > PROC_MAX_ELF_PAGES {
+            return Err(ProcError::SegmentOutOfBounds);
+        }
+        if self.elf_pages.len() < needed {
+            self.elf_pages
+                .try_reserve_exact(needed - self.elf_pages.len())
+                .map_err(|_| ProcError::OutOfPhysicalMemory)?;
+            self.elf_pages.resize(needed, (0u64, UserPagePerm::Unmapped));
+        }
+        Ok(())
+    }
+
+    fn ensure_heap_len(&mut self, needed: usize) -> Result<(), ProcError> {
+        if needed > PROC_MAX_HEAP_PAGES {
+            return Err(ProcError::OutOfPhysicalMemory);
+        }
+        if self.heap_pages.len() < needed {
+            self.heap_pages
+                .try_reserve_exact(needed - self.heap_pages.len())
+                .map_err(|_| ProcError::OutOfPhysicalMemory)?;
+            self.heap_pages.resize(needed, 0u64);
+        }
+        Ok(())
+    }
+
+    fn ensure_mmap_len(&mut self, needed: usize) -> Result<(), ProcError> {
+        if needed > PROC_MAX_MMAP_PAGES {
+            return Err(ProcError::OutOfPhysicalMemory);
+        }
+        if self.mmap_pages.len() < needed {
+            self.mmap_pages
+                .try_reserve_exact(needed - self.mmap_pages.len())
+                .map_err(|_| ProcError::OutOfPhysicalMemory)?;
+            self.mmap_pages
+                .resize(needed, (0u64, UserPagePerm::Unmapped));
+        }
+        Ok(())
+    }
+}
+
+/// Complete physical-frame ownership record for one isolated Ring-3 process across `PD[0..7]`.
+#[derive(Clone)]
 pub struct ProcAddressSpace {
     /// Slot index `0..MAX_PROCS` (`pml4_slot = PROC_PML4_BASE_SLOT + slot`).
     pub slot_idx: usize,
-    /// Base user virtual address (`((64 + slot_idx) as u64) << 39`).
+    /// Base user virtual address (`((PROC_PML4_BASE_SLOT + slot_idx) as u64) << 39`).
     pub base_va: u64,
+    /// Base virtual address of loaded ELF64 image (`base_va` for `<= 1 MiB` ELFs, or `elf_ext_base_va()` for `1..4 MiB` ELFs).
+    pub elf_base_va: u64,
     /// Isolated user `CR3` PML4 physical frame (`0` when reclaimed).
     pub user_pml4_pa: u64,
     /// L3 PDPT physical frame.
     pub pdpt_pa: u64,
     /// L2 PD physical frame.
     pub pd_pa: u64,
-    /// L1 PT physical frame.
+    /// Primary L1 PT physical frame (`PD[0]`).
     pub pt_pa: u64,
-    /// Physical frames backing `PT[0..64)` ELF64 `PT_LOAD` pages (`0` if unmapped).
-    pub elf_page_pa: [u64; PROC_MAX_ELF_PAGES],
-    /// Permissions for `PT[0..64)` ELF64 `PT_LOAD` pages.
-    pub elf_page_perm: [UserPagePerm; PROC_MAX_ELF_PAGES],
-    /// Physical frames backing `PT[65..97)` `PROC_SYS_BRK` heap pages (`0` if unmapped).
-    pub heap_page_pa: [u64; PROC_MAX_HEAP_PAGES],
-    /// Number of currently mapped heap pages (`0..=PROC_MAX_HEAP_PAGES`).
+    /// Demand-allocated L1 PT frames extending `PROC_SYS_BRK` heap across `PD[1]` and `PD[2]` (`4 MiB` total).
+    pub pt_heap_ext_pa: [u64; 2],
+    /// Demand-allocated L1 PT frames backing large (`> 1 MiB`, up to `4 MiB`) ELF images across `PD[3]` and `PD[4]`.
+    pub pt_elf_ext_pa: [u64; 2],
+    /// Demand-allocated L1 PT frames backing anonymous `PROC_SYS_MMAP` across `PD[5]` and `PD[6]` (`4 MiB` total).
+    pub pt_mmap_pa: [u64; 2],
+    /// Number of currently mapped `PROC_SYS_BRK` heap pages (`0..=PROC_MAX_HEAP_PAGES`).
     pub heap_pages_mapped: usize,
     /// Current user heap break virtual address (`[heap_base_va .. heap_max_va]`).
     pub brk_va: u64,
-    /// Physical frames backing `PT[98..102)` 16 KiB user stack.
+    /// Number of currently mapped anonymous `PROC_SYS_MMAP` pages (`0..=PROC_MAX_MMAP_PAGES`).
+    pub mmap_pages_mapped: usize,
+    /// Physical frames backing `PT[PROC_STACK_FIRST_PT..]` 16 KiB user stack.
     pub stack_page_pa: [u64; PROC_STACK_PAGES],
-    /// Physical frame backing `PT[103]` 4 KiB IPC mailbox page.
+    /// Physical frame backing `PT[PROC_IPC_PAGE_PT]` 4 KiB IPC mailbox page.
     pub ipc_page_pa: u64,
-    /// Physical frame backing `PT[508]` KPTI Supervisor `RX` trampoline page.
+    /// Physical frame backing `PT[PROC_TRAMP_PT]` KPTI Supervisor `RX` trampoline page.
     pub tramp_pa: u64,
-    /// Physical frame backing `PT[509]` KPTI Supervisor `RW+NX` GDT/TSS/state/stacks page.
+    /// Physical frame backing `PT[PROC_SUP_RW_PT]` KPTI Supervisor `RW+NX` GDT/TSS/state/stacks page.
     pub sup_rw_pa: u64,
-    /// Physical frame backing `PT[510]` KPTI Supervisor `RO+NX` IDT page.
+    /// Physical frame backing `PT[PROC_SUP_IDT_PT]` KPTI Supervisor `RO+NX` IDT page.
     pub sup_idt_pa: u64,
+    /// Sparse heap-allocated per-page ELF/heap/mmap metadata (`None` when unused).
+    pub backing: Option<Box<ProcVmBacking>>,
 }
 
 impl ProcAddressSpace {
-    /// Construct an empty unallocated address-space record.
+    /// Construct an empty unallocated address-space record (`const fn`, zero heap allocation).
     pub const fn empty() -> Self {
         Self {
             slot_idx: 0,
             base_va: 0,
+            elf_base_va: 0,
             user_pml4_pa: 0,
             pdpt_pa: 0,
             pd_pa: 0,
             pt_pa: 0,
-            elf_page_pa: [0u64; PROC_MAX_ELF_PAGES],
-            elf_page_perm: [UserPagePerm::Unmapped; PROC_MAX_ELF_PAGES],
-            heap_page_pa: [0u64; PROC_MAX_HEAP_PAGES],
+            pt_heap_ext_pa: [0u64; 2],
+            pt_elf_ext_pa: [0u64; 2],
+            pt_mmap_pa: [0u64; 2],
             heap_pages_mapped: 0,
             brk_va: 0,
+            mmap_pages_mapped: 0,
             stack_page_pa: [0u64; PROC_STACK_PAGES],
             ipc_page_pa: 0,
             tramp_pa: 0,
             sup_rw_pa: 0,
             sup_idt_pa: 0,
+            backing: None,
         }
     }
 
-    /// Lower-half PML4 index (`64 + slot_idx`).
+    /// Extract compact 72-byte `Copy` handles required for hardware Ring-3 quantum entry/exit.
+    #[inline]
+    pub const fn quantum_handles(&self) -> QuantumVmHandles {
+        QuantumVmHandles {
+            pml4_slot: self.pml4_slot(),
+            user_pml4_pa: self.user_pml4_pa,
+            pdpt_pa: self.pdpt_pa,
+            tramp_pa: self.tramp_pa,
+            sup_rw_pa: self.sup_rw_pa,
+            sup_idt_pa: self.sup_idt_pa,
+            tramp_va: self.tramp_va(),
+            sup_rw_va: self.sup_rw_va(),
+            sup_idt_va: self.sup_idt_va(),
+        }
+    }
+
+    /// Lower-half PML4 index (`PROC_PML4_BASE_SLOT + slot_idx`).
     #[inline]
     pub const fn pml4_slot(&self) -> usize {
         PROC_PML4_BASE_SLOT + self.slot_idx
     }
 
-    /// Start virtual address of the `PROC_SYS_BRK` heap (`PT[65]`).
+    /// Base virtual address of the large (`> 1 MiB`, up to `4 MiB`) ELF64 window (`PD[3..5)`).
+    #[inline]
+    pub const fn elf_ext_base_va(&self) -> u64 {
+        self.base_va + (PROC_ELF_EXT_FIRST_PD as u64) * 0x0020_0000
+    }
+
+    /// Start virtual address of the contiguous `PROC_SYS_BRK` heap (`PD[0] PT[PROC_HEAP_FIRST_PT]`).
     #[inline]
     pub const fn heap_base_va(&self) -> u64 {
         self.base_va + (PROC_HEAP_FIRST_PT as u64) * 4096
     }
 
-    /// Maximum virtual address of the `PROC_SYS_BRK` heap (`PT[97]` guard boundary).
+    /// Maximum virtual address of the contiguous `PROC_SYS_BRK` heap (`heap_base_va + 4 MiB`).
     #[inline]
     pub const fn heap_max_va(&self) -> u64 {
-        self.base_va + ((PROC_HEAP_FIRST_PT + PROC_MAX_HEAP_PAGES) as u64) * 4096
+        self.heap_base_va() + (PROC_MAX_HEAP_PAGES as u64) * 4096
     }
 
-    /// Initial 16-byte-aligned top-of-stack virtual address inside `PT[101]`.
+    /// Start virtual address of the anonymous `PROC_SYS_MMAP` arena (`PD[5..7)`).
+    #[inline]
+    pub const fn mmap_base_va(&self) -> u64 {
+        self.base_va + (PROC_MMAP_FIRST_PD as u64) * 0x0020_0000
+    }
+
+    /// Exclusive end virtual address of the anonymous `PROC_SYS_MMAP` arena (`mmap_base_va + 4 MiB`).
+    #[inline]
+    pub const fn mmap_max_va(&self) -> u64 {
+        self.mmap_base_va() + (PROC_MAX_MMAP_PAGES as u64) * 4096
+    }
+
+    /// Initial 16-byte-aligned top-of-stack virtual address inside the 16 KiB user stack.
     #[inline]
     pub const fn initial_stack_rsp(&self) -> u64 {
         self.base_va + ((PROC_STACK_FIRST_PT + PROC_STACK_PAGES) as u64) * 4096 - 16
     }
 
-    /// Virtual address of the 4 KiB user IPC mailbox page (`PT[103]`).
+    /// Virtual address of the 4 KiB user IPC mailbox page (`PT[PROC_IPC_PAGE_PT]`).
     #[inline]
     pub const fn ipc_page_va(&self) -> u64 {
         self.base_va + (PROC_IPC_PAGE_PT as u64) * 4096
     }
 
-    /// Virtual address of KPTI Supervisor `RX` trampoline page (`PT[508]`).
+    /// Virtual address of KPTI Supervisor `RX` trampoline page (`PT[PROC_TRAMP_PT]`).
     #[inline]
     pub const fn tramp_va(&self) -> u64 {
         self.base_va + (PROC_TRAMP_PT as u64) * 4096
     }
 
-    /// Virtual address of KPTI Supervisor `RW+NX` GDT/TSS/state/stacks page (`PT[509]`).
+    /// Virtual address of KPTI Supervisor `RW+NX` GDT/TSS/state/stacks page (`PT[PROC_SUP_RW_PT]`).
     #[inline]
     pub const fn sup_rw_va(&self) -> u64 {
         self.base_va + (PROC_SUP_RW_PT as u64) * 4096
     }
 
-    /// Virtual address of KPTI Supervisor `RO+NX` IDT page (`PT[510]`).
+    /// Virtual address of KPTI Supervisor `RO+NX` IDT page (`PT[PROC_SUP_IDT_PT]`).
     #[inline]
     pub const fn sup_idt_va(&self) -> u64 {
         self.base_va + (PROC_SUP_IDT_PT as u64) * 4096
+    }
+
+    /// Look up ELF page physical address at `idx` (`0` if unmapped).
+    pub fn elf_page_pa(&self, idx: usize) -> u64 {
+        self.backing
+            .as_ref()
+            .and_then(|b| b.elf_pages.get(idx))
+            .map_or(0, |e| e.0)
+    }
+
+    /// Look up ELF page permission at `idx` (`Unmapped` if absent).
+    pub fn elf_page_perm(&self, idx: usize) -> UserPagePerm {
+        self.backing
+            .as_ref()
+            .and_then(|b| b.elf_pages.get(idx))
+            .map_or(UserPagePerm::Unmapped, |e| e.1)
+    }
+
+    /// Look up `PROC_SYS_BRK` heap page physical address at `idx` (`0` if unmapped).
+    pub fn heap_page_pa(&self, idx: usize) -> u64 {
+        self.backing
+            .as_ref()
+            .and_then(|b| b.heap_pages.get(idx))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Look up anonymous `PROC_SYS_MMAP` page physical address at `idx` (`0` if unmapped).
+    pub fn mmap_page_pa(&self, idx: usize) -> u64 {
+        self.backing
+            .as_ref()
+            .and_then(|b| b.mmap_pages.get(idx))
+            .map_or(0, |e| e.0)
+    }
+
+    /// Look up anonymous `PROC_SYS_MMAP` page permission at `idx` (`Unmapped` if absent).
+    pub fn mmap_page_perm(&self, idx: usize) -> UserPagePerm {
+        self.backing
+            .as_ref()
+            .and_then(|b| b.mmap_pages.get(idx))
+            .map_or(UserPagePerm::Unmapped, |e| e.1)
+    }
+
+    fn ensure_backing(&mut self) -> Result<&mut ProcVmBacking, ProcError> {
+        if self.backing.is_none() {
+            self.backing = Some(Box::new(ProcVmBacking::default()));
+        }
+        self.backing.as_deref_mut().ok_or(ProcError::OutOfPhysicalMemory)
+    }
+
+    /// Resolve `(pt_frame_pa, pt_index)` for heap page `h_idx` (`0..PROC_MAX_HEAP_PAGES`).
+    fn heap_pt_loc(&self, h_idx: usize) -> Option<(u64, usize)> {
+        if h_idx >= PROC_MAX_HEAP_PAGES {
+            return None;
+        }
+        if h_idx < PROC_HEAP_PD0_PAGES {
+            if self.pt_pa != 0 {
+                Some((self.pt_pa, PROC_HEAP_FIRST_PT + h_idx))
+            } else {
+                None
+            }
+        } else {
+            let ext = h_idx - PROC_HEAP_PD0_PAGES;
+            let pd_off = ext / 512;
+            let pt_off = ext % 512;
+            if pd_off < 2 && self.pt_heap_ext_pa[pd_off] != 0 {
+                Some((self.pt_heap_ext_pa[pd_off], pt_off))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Resolve `(pt_frame_pa, pt_index)` for anonymous `mmap` page `m_idx` (`0..PROC_MAX_MMAP_PAGES`).
+    fn mmap_pt_loc(&self, m_idx: usize) -> Option<(u64, usize)> {
+        if m_idx >= PROC_MAX_MMAP_PAGES {
+            return None;
+        }
+        let pd_off = m_idx / 512;
+        let pt_off = m_idx % 512;
+        if pd_off < 2 && self.pt_mmap_pa[pd_off] != 0 {
+            Some((self.pt_mmap_pa[pd_off], pt_off))
+        } else {
+            None
+        }
     }
 
     /// Count all non-zero physical 4 KiB frames currently owned by this process.
@@ -406,6 +730,12 @@ impl ProcAddressSpace {
             self.pdpt_pa,
             self.pd_pa,
             self.pt_pa,
+            self.pt_heap_ext_pa[0],
+            self.pt_heap_ext_pa[1],
+            self.pt_elf_ext_pa[0],
+            self.pt_elf_ext_pa[1],
+            self.pt_mmap_pa[0],
+            self.pt_mmap_pa[1],
             self.ipc_page_pa,
             self.tramp_pa,
             self.sup_rw_pa,
@@ -415,20 +745,6 @@ impl ProcAddressSpace {
                 n += 1;
             }
         }
-        let mut i = 0usize;
-        while i < PROC_MAX_ELF_PAGES {
-            if self.elf_page_pa[i] != 0 {
-                n += 1;
-            }
-            i += 1;
-        }
-        let mut h = 0usize;
-        while h < PROC_MAX_HEAP_PAGES {
-            if self.heap_page_pa[h] != 0 {
-                n += 1;
-            }
-            h += 1;
-        }
         let mut s = 0usize;
         while s < PROC_STACK_PAGES {
             if self.stack_page_pa[s] != 0 {
@@ -436,34 +752,79 @@ impl ProcAddressSpace {
             }
             s += 1;
         }
+        if let Some(ref b) = self.backing {
+            for &(pa, _) in &b.elf_pages {
+                if pa != 0 {
+                    n += 1;
+                }
+            }
+            for &pa in &b.heap_pages {
+                if pa != 0 {
+                    n += 1;
+                }
+            }
+            for &(pa, _) in &b.mmap_pages {
+                if pa != 0 {
+                    n += 1;
+                }
+            }
+        }
         n
     }
 
     /// Translate a user virtual address `va` within `self` to `(phys_addr, page_offset, writable)`,
-    /// rejecting unmapped pages, guard pages, and supervisor KPTI pages (`PT[508..510]`).
+    /// rejecting unmapped pages, guard pages, and supervisor KPTI pages.
     pub fn translate_user_va(&self, va: u64) -> Option<(u64, usize, bool)> {
         if self.user_pml4_pa == 0 || va < self.base_va {
             return None;
         }
+        let page_off = (va & 0xFFF) as usize;
+
+        // 1. Loaded ELF64 region (`[elf_base_va .. elf_base_va + 4 MiB)`).
+        let elf_limit = if self.elf_base_va == self.base_va {
+            PROC_MAX_ELF_LOW_PAGES
+        } else {
+            PROC_MAX_ELF_PAGES
+        };
+        if va >= self.elf_base_va {
+            let elf_rel = va - self.elf_base_va;
+            let elf_idx = (elf_rel / 4096) as usize;
+            if elf_idx < elf_limit {
+                let pa = self.elf_page_pa(elf_idx);
+                if pa != 0 {
+                    let writable = self.elf_page_perm(elf_idx) == UserPagePerm::ReadWrite;
+                    return Some((pa, page_off, writable));
+                }
+            }
+        }
+
+        // 2. Contiguous `PROC_SYS_BRK` heap (`[heap_base_va .. heap_base_va + heap_pages_mapped * 4096)`).
+        let heap_base = self.heap_base_va();
+        if va >= heap_base {
+            let h_idx = ((va - heap_base) / 4096) as usize;
+            if h_idx < self.heap_pages_mapped {
+                let pa = self.heap_page_pa(h_idx);
+                if pa != 0 {
+                    return Some((pa, page_off, true));
+                }
+            }
+        }
+
+        // 3. Anonymous `PROC_SYS_MMAP` arena (`[mmap_base_va .. mmap_max_va)`).
+        let mmap_base = self.mmap_base_va();
+        if va >= mmap_base && va < self.mmap_max_va() {
+            let m_idx = ((va - mmap_base) / 4096) as usize;
+            let pa = self.mmap_page_pa(m_idx);
+            if pa != 0 {
+                let writable = self.mmap_page_perm(m_idx) == UserPagePerm::ReadWrite;
+                return Some((pa, page_off, writable));
+            }
+        }
+
+        // 4. `PD[0]` Ring-3 stack (`PROC_STACK_FIRST_PT..`) & IPC mailbox page (`PROC_IPC_PAGE_PT`).
         let rel = va - self.base_va;
         let pt_idx = (rel / 4096) as usize;
-        let page_off = (rel & 0xFFF) as usize;
-        if pt_idx < PROC_MAX_ELF_PAGES {
-            let pa = self.elf_page_pa[pt_idx];
-            if pa == 0 {
-                return None;
-            }
-            let writable = self.elf_page_perm[pt_idx] == UserPagePerm::ReadWrite;
-            return Some((pa, page_off, writable));
-        }
-        if pt_idx >= PROC_HEAP_FIRST_PT && pt_idx < PROC_HEAP_FIRST_PT + self.heap_pages_mapped {
-            let h_idx = pt_idx - PROC_HEAP_FIRST_PT;
-            let pa = self.heap_page_pa[h_idx];
-            if pa != 0 {
-                return Some((pa, page_off, true));
-            }
-        }
-        if pt_idx >= PROC_STACK_FIRST_PT && pt_idx < PROC_STACK_FIRST_PT + PROC_STACK_PAGES {
+        if (PROC_STACK_FIRST_PT..PROC_STACK_FIRST_PT + PROC_STACK_PAGES).contains(&pt_idx) {
             let s_idx = pt_idx - PROC_STACK_FIRST_PT;
             let pa = self.stack_page_pa[s_idx];
             if pa != 0 {
@@ -476,9 +837,9 @@ impl ProcAddressSpace {
         None
     }
 
-    /// Serialize the 512-entry `user_pml4`, `pdpt`, `pd`, and `pt` tables for this process,
-    /// enforcing KPTI higher-half exclusion (`PML4[256..512] == 0`), unmapped stack/heap guard
-    /// pages, and strict `W^X` across all 512 L1 PTEs.
+    /// Serialize the 512-entry `user_pml4`, `pdpt`, `pd`, and primary `PD[0]` `pt` tables for this
+    /// process, enforcing KPTI higher-half exclusion (`PML4[256..512] == 0`), unmapped stack/heap
+    /// guard pages, and strict `W^X` across all 512 L1 PTEs.
     pub fn serialize_4level_tables(
         &self,
         pml4_out: &mut [u64; 512],
@@ -498,31 +859,51 @@ impl ProcAddressSpace {
         pml4_out[pml4_idx] = self.pdpt_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
         pdpt_out[0] = self.pd_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
         pd_out[0] = self.pt_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-
-        let mut i = 0usize;
-        while i < PROC_MAX_ELF_PAGES {
-            if self.elf_page_pa[i] != 0 {
-                pt_out[i] = self.elf_page_pa[i] | self.elf_page_perm[i].pte_flags();
+        for (k, &pt_ext) in self.pt_heap_ext_pa.iter().enumerate() {
+            if pt_ext != 0 {
+                pd_out[1 + k] = pt_ext | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
             }
-            i += 1;
         }
-        // PT[64] = 0 (heap bottom guard)
+        for (k, &pt_ext) in self.pt_elf_ext_pa.iter().enumerate() {
+            if pt_ext != 0 {
+                pd_out[PROC_ELF_EXT_FIRST_PD + k] = pt_ext | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            }
+        }
+        for (k, &pt_ext) in self.pt_mmap_pa.iter().enumerate() {
+            if pt_ext != 0 {
+                pd_out[PROC_MMAP_FIRST_PD + k] = pt_ext | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            }
+        }
+
+        if self.elf_base_va == self.base_va
+            && let Some(ref b) = self.backing
+        {
+            let lim = b.elf_pages.len().min(PROC_MAX_ELF_LOW_PAGES);
+            let mut i = 0usize;
+            while i < lim {
+                let (pa, perm) = b.elf_pages[i];
+                if pa != 0 {
+                    pt_out[i] = pa | perm.pte_flags();
+                }
+                i += 1;
+            }
+        }
         let mut h = 0usize;
-        while h < self.heap_pages_mapped && h < PROC_MAX_HEAP_PAGES {
-            if self.heap_page_pa[h] != 0 {
+        let pd0_heap = self.heap_pages_mapped.min(PROC_HEAP_PD0_PAGES);
+        while h < pd0_heap {
+            let pa = self.heap_page_pa(h);
+            if pa != 0 {
                 pt_out[PROC_HEAP_FIRST_PT + h] =
-                    self.heap_page_pa[h] | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
+                    pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
             }
             h += 1;
         }
-        // PT[97] = 0 (stack bottom guard)
         let mut s = 0usize;
         while s < PROC_STACK_PAGES {
             pt_out[PROC_STACK_FIRST_PT + s] =
                 self.stack_page_pa[s] | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
             s += 1;
         }
-        // PT[102] = 0 (stack top guard)
         pt_out[PROC_IPC_PAGE_PT] =
             self.ipc_page_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
 
@@ -532,11 +913,25 @@ impl ProcAddressSpace {
         pt_out[PROC_SUP_IDT_PT] = self.sup_idt_pa | PTE_PRESENT | PTE_NX;
     }
 
-    /// Write the 4-level KPTI isolated page tables directly into `user_pml4_pa..pt_pa` via `source`
-    /// without allocating `[u64; 512]` (`4 KiB`) arrays on the kernel stack.
+    /// Write the multi-PD 4-level KPTI isolated page tables directly into physical frames via
+    /// `source` without allocating `[u64; 512]` (`4 KiB`) arrays on the kernel stack.
     pub fn write_4level_tables_to_source<S: PageFrameSource>(&self, source: &mut S) {
         let zero64 = [0u8; 64];
-        for pa in [self.user_pml4_pa, self.pdpt_pa, self.pd_pa, self.pt_pa] {
+        for pa in [
+            self.user_pml4_pa,
+            self.pdpt_pa,
+            self.pd_pa,
+            self.pt_pa,
+            self.pt_heap_ext_pa[0],
+            self.pt_heap_ext_pa[1],
+            self.pt_elf_ext_pa[0],
+            self.pt_elf_ext_pa[1],
+            self.pt_mmap_pa[0],
+            self.pt_mmap_pa[1],
+        ] {
+            if pa == 0 {
+                continue;
+            }
             let mut off = 0usize;
             while off < 4096 {
                 source.write_frame_bytes(pa, off, &zero64);
@@ -563,29 +958,90 @@ impl ProcAddressSpace {
             0,
             self.pt_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
         );
+        for (k, &pt_ext) in self.pt_heap_ext_pa.iter().enumerate() {
+            if pt_ext != 0 {
+                source.write_frame_u64_at(
+                    self.pd_pa,
+                    1 + k,
+                    pt_ext | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+                );
+            }
+        }
+        for (k, &pt_ext) in self.pt_elf_ext_pa.iter().enumerate() {
+            if pt_ext != 0 {
+                source.write_frame_u64_at(
+                    self.pd_pa,
+                    PROC_ELF_EXT_FIRST_PD + k,
+                    pt_ext | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+                );
+            }
+        }
+        for (k, &pt_ext) in self.pt_mmap_pa.iter().enumerate() {
+            if pt_ext != 0 {
+                source.write_frame_u64_at(
+                    self.pd_pa,
+                    PROC_MMAP_FIRST_PD + k,
+                    pt_ext | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+                );
+            }
+        }
 
-        let mut i = 0usize;
-        while i < PROC_MAX_ELF_PAGES {
-            if self.elf_page_pa[i] != 0 {
-                source.write_frame_u64_at(
-                    self.pt_pa,
-                    i,
-                    self.elf_page_pa[i] | self.elf_page_perm[i].pte_flags(),
-                );
+        if let Some(ref b) = self.backing {
+            if self.elf_base_va == self.base_va {
+                let lim = b.elf_pages.len().min(PROC_MAX_ELF_LOW_PAGES);
+                let mut i = 0usize;
+                while i < lim {
+                    let (pa, perm) = b.elf_pages[i];
+                    if pa != 0 {
+                        source.write_frame_u64_at(self.pt_pa, i, pa | perm.pte_flags());
+                    }
+                    i += 1;
+                }
+            } else {
+                let lim = b.elf_pages.len().min(PROC_MAX_ELF_PAGES);
+                let mut i = 0usize;
+                while i < lim {
+                    let (pa, perm) = b.elf_pages[i];
+                    if pa != 0 {
+                        let pd_off = i / 512;
+                        let pt_off = i % 512;
+                        if pd_off < 2 && self.pt_elf_ext_pa[pd_off] != 0 {
+                            source.write_frame_u64_at(
+                                self.pt_elf_ext_pa[pd_off],
+                                pt_off,
+                                pa | perm.pte_flags(),
+                            );
+                        }
+                    }
+                    i += 1;
+                }
             }
-            i += 1;
-        }
-        let mut h = 0usize;
-        while h < self.heap_pages_mapped && h < PROC_MAX_HEAP_PAGES {
-            if self.heap_page_pa[h] != 0 {
-                source.write_frame_u64_at(
-                    self.pt_pa,
-                    PROC_HEAP_FIRST_PT + h,
-                    self.heap_page_pa[h] | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX,
-                );
+            let mut h = 0usize;
+            while h < self.heap_pages_mapped && h < b.heap_pages.len() {
+                let pa = b.heap_pages[h];
+                if pa != 0
+                    && let Some((pt_frame, pt_idx)) = self.heap_pt_loc(h)
+                {
+                    source.write_frame_u64_at(
+                        pt_frame,
+                        pt_idx,
+                        pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX,
+                    );
+                }
+                h += 1;
             }
-            h += 1;
+            let mut m = 0usize;
+            while m < b.mmap_pages.len() {
+                let (pa, perm) = b.mmap_pages[m];
+                if pa != 0
+                    && let Some((pt_frame, pt_idx)) = self.mmap_pt_loc(m)
+                {
+                    source.write_frame_u64_at(pt_frame, pt_idx, pa | perm.pte_flags());
+                }
+                m += 1;
+            }
         }
+
         let mut s = 0usize;
         while s < PROC_STACK_PAGES {
             source.write_frame_u64_at(
@@ -616,46 +1072,57 @@ impl ProcAddressSpace {
     /// Reset all fields of `self` in place without constructing a stack temporary.
     pub fn reset_in_place(&mut self, slot_idx: usize) {
         self.slot_idx = slot_idx;
-        self.base_va = ((PROC_PML4_BASE_SLOT + slot_idx) as u64) << 39;
+        let base = ((PROC_PML4_BASE_SLOT + slot_idx) as u64) << 39;
+        self.base_va = base;
+        self.elf_base_va = base;
         self.user_pml4_pa = 0;
         self.pdpt_pa = 0;
         self.pd_pa = 0;
         self.pt_pa = 0;
-        self.elf_page_pa.fill(0);
-        self.elf_page_perm.fill(UserPagePerm::Unmapped);
-        self.heap_page_pa.fill(0);
+        self.pt_heap_ext_pa = [0u64; 2];
+        self.pt_elf_ext_pa = [0u64; 2];
+        self.pt_mmap_pa = [0u64; 2];
         self.heap_pages_mapped = 0;
         self.brk_va = 0;
+        self.mmap_pages_mapped = 0;
         self.stack_page_pa.fill(0);
         self.ipc_page_pa = 0;
         self.tramp_pa = 0;
         self.sup_rw_pa = 0;
         self.sup_idt_pa = 0;
+        self.backing = None;
     }
 
-    /// Release every owned physical frame via `source` and reset `self` to empty.
+    /// Release every owned physical frame via `source` and drop heap page metadata.
     pub fn release_all_frames<S: PageFrameSource>(&mut self, source: &mut S) -> usize {
         let mut freed = 0usize;
-        let mut i = 0usize;
-        while i < PROC_MAX_ELF_PAGES {
-            if self.elf_page_pa[i] != 0 {
-                source.free_zeroed_frame(self.elf_page_pa[i]);
-                self.elf_page_pa[i] = 0;
-                self.elf_page_perm[i] = UserPagePerm::Unmapped;
-                freed += 1;
+        if let Some(mut b) = self.backing.take() {
+            for (pa, perm) in b.elf_pages.iter_mut() {
+                if *pa != 0 {
+                    source.free_zeroed_frame(*pa);
+                    *pa = 0;
+                    *perm = UserPagePerm::Unmapped;
+                    freed += 1;
+                }
             }
-            i += 1;
-        }
-        let mut h = 0usize;
-        while h < PROC_MAX_HEAP_PAGES {
-            if self.heap_page_pa[h] != 0 {
-                source.free_zeroed_frame(self.heap_page_pa[h]);
-                self.heap_page_pa[h] = 0;
-                freed += 1;
+            for pa in b.heap_pages.iter_mut() {
+                if *pa != 0 {
+                    source.free_zeroed_frame(*pa);
+                    *pa = 0;
+                    freed += 1;
+                }
             }
-            h += 1;
+            for (pa, perm) in b.mmap_pages.iter_mut() {
+                if *pa != 0 {
+                    source.free_zeroed_frame(*pa);
+                    *pa = 0;
+                    *perm = UserPagePerm::Unmapped;
+                    freed += 1;
+                }
+            }
         }
         self.heap_pages_mapped = 0;
+        self.mmap_pages_mapped = 0;
         let mut s = 0usize;
         while s < PROC_STACK_PAGES {
             if self.stack_page_pa[s] != 0 {
@@ -664,6 +1131,19 @@ impl ProcAddressSpace {
                 freed += 1;
             }
             s += 1;
+        }
+        for arr in [
+            &mut self.pt_heap_ext_pa,
+            &mut self.pt_elf_ext_pa,
+            &mut self.pt_mmap_pa,
+        ] {
+            for pa_slot in arr.iter_mut() {
+                if *pa_slot != 0 {
+                    source.free_zeroed_frame(*pa_slot);
+                    *pa_slot = 0;
+                    freed += 1;
+                }
+            }
         }
         for pa_slot in [
             &mut self.ipc_page_pa,
@@ -685,11 +1165,144 @@ impl ProcAddressSpace {
     }
 }
 
+/// Per-process open file descriptor table entry (`0..MAX_PROC_FDS`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FdEntry {
+    /// Closed file descriptor slot.
+    Closed,
+    /// Standard input (backed by IPC inbox for legacy `SYS_READ(0)` compatibility).
+    Stdin,
+    /// Standard output / error capture ring (`stdout_buf`).
+    Stdout,
+    /// Read end of kernel pipe `pipe_idx` (`0..MAX_PIPES`).
+    PipeRead(u16),
+    /// Write end of kernel pipe `pipe_idx` (`0..MAX_PIPES`).
+    PipeWrite(u16),
+}
+
+/// Default initial file descriptor table (`0=Stdin, 1=Stdout, 2=Stdout, 3..=Closed`).
+const fn default_fd_table() -> [FdEntry; MAX_PROC_FDS] {
+    let mut fds = [FdEntry::Closed; MAX_PROC_FDS];
+    fds[0] = FdEntry::Stdin;
+    fds[1] = FdEntry::Stdout;
+    fds[2] = FdEntry::Stdout;
+    fds
+}
+
+/// Reference-counted kernel pipe ring buffer (`PIPE_BUF_BYTES = 4096`), heap-allocated only
+/// while open and zero-scrubbed before release when both `readers` and `writers` hit `0`.
+struct KernelPipe {
+    in_use: bool,
+    readers: u16,
+    writers: u16,
+    read_pos: usize,
+    len: usize,
+    buf: Vec<u8>,
+}
+
+impl KernelPipe {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            readers: 0,
+            writers: 0,
+            read_pos: 0,
+            len: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> Result<(), i64> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(PIPE_BUF_BYTES)
+            .map_err(|_| PROC_ENOMEM)?;
+        v.resize(PIPE_BUF_BYTES, 0u8);
+        self.buf = v;
+        self.in_use = true;
+        self.readers = 1;
+        self.writers = 1;
+        self.read_pos = 0;
+        self.len = 0;
+        Ok(())
+    }
+
+    fn scrub_and_release(&mut self) {
+        if self.buf.len() == PIPE_BUF_BYTES {
+            if let Ok(arr) = <&mut [u8; 4096]>::try_from(self.buf.as_mut_slice()) {
+                scrub_frame_bytes(arr);
+            }
+        } else {
+            self.buf.fill(0);
+        }
+        self.buf = Vec::new();
+        self.in_use = false;
+        self.readers = 0;
+        self.writers = 0;
+        self.read_pos = 0;
+        self.len = 0;
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<usize, i64> {
+        if !self.in_use || self.readers == 0 {
+            return Err(PROC_EPIPE);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let free = PIPE_BUF_BYTES.saturating_sub(self.len);
+        if free == 0 {
+            return Err(Errno::EAGAIN as i64);
+        }
+        let take = data.len().min(free);
+        let mut i = 0usize;
+        while i < take {
+            let idx = (self.read_pos + self.len + i) % PIPE_BUF_BYTES;
+            if idx < self.buf.len() {
+                self.buf[idx] = data[i];
+            }
+            i += 1;
+        }
+        self.len += take;
+        Ok(take)
+    }
+
+    fn peek_bytes(&self, out: &mut [u8]) -> Result<usize, i64> {
+        if !self.in_use {
+            return Err(Errno::EBADF as i64);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.len == 0 {
+            if self.writers == 0 {
+                return Ok(0); // EOF
+            }
+            return Err(Errno::EAGAIN as i64);
+        }
+        let take = out.len().min(self.len);
+        let mut i = 0usize;
+        while i < take {
+            let idx = (self.read_pos + i) % PIPE_BUF_BYTES;
+            out[i] = if idx < self.buf.len() { self.buf[idx] } else { 0 };
+            i += 1;
+        }
+        Ok(take)
+    }
+
+    fn consume(&mut self, n: usize) {
+        let take = n.min(self.len);
+        self.read_pos = (self.read_pos + take) % PIPE_BUF_BYTES;
+        self.len -= take;
+    }
+}
+
 /// Process Control Block (`PCB`) stored inside [`ProcessTable`].
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct ProcessEntry {
     /// Monotonically assigned non-zero process ID (`>= 100`).
     pub pid: u32,
+    /// Parent process ID (`0` for kernel-spawned / orphaned processes).
+    pub parent_pid: u32,
     /// Lifecycle state.
     pub state: ProcState,
     /// Optional supervised appliance service role (`svc-http`, `svc-sql`, `svc-sh`).
@@ -698,20 +1311,24 @@ pub struct ProcessEntry {
     pub variant_seed: u64,
     /// Per-process capability bitmask enforced on every syscall.
     pub cap_mask: u64,
+    /// Per-process physical 4 KiB frame quota (`PROC_DEFAULT_FRAME_QUOTA..=PROC_MAX_FRAME_QUOTA`).
+    pub frame_quota: usize,
     /// Saved 18-register Ring-3 context.
     pub trap_frame: UserTrapFrame,
-    /// Per-process isolated KPTI 4-level address space and owned physical frames.
+    /// Per-process isolated KPTI multi-PD 4-level address space and owned physical frames.
     pub vm: ProcAddressSpace,
+    /// Per-process open file descriptors (`0..MAX_PROC_FDS`).
+    pub fd_table: [FdEntry; MAX_PROC_FDS],
     /// Exit status passed to `SYS_EXIT` (when `state == ProcState::Exited`).
     pub exit_code: i32,
     /// Recorded CPU exception telemetry (when `state == ProcState::Faulted`).
     pub last_fault: ProcFaultInfo,
-    /// Hardware SMP core (`0..3`) currently or most recently executing this PID.
+    /// Hardware SMP core (`0..31`) currently or most recently executing this PID.
     pub last_cpu: u8,
-    /// Allowed SMP core bitmask (`0xFF` = any core; `1 << cpu` = pinned to `cpu`).
-    pub cpu_affinity_mask: u8,
-    /// Bitmask of SMP cores (`1 << cpu`) that have executed at least one quantum of this PID.
-    pub cpu_mask_seen: u8,
+    /// Allowed SMP core bitmask (`u32::MAX` = any core `0..32`; `1u32 << cpu` = pinned to `cpu`).
+    pub cpu_affinity_mask: u32,
+    /// Bitmask of SMP cores (`1u32 << cpu`) that have executed at least one quantum of this PID.
+    pub cpu_mask_seen: u32,
     /// Number of hardware timer (`0x50`) or `SYS_YIELD` preemptions survived by this PID.
     pub preemptions: u64,
     /// Number of Ring-3 syscalls (`int 0x80` + `SYSCALL`) executed by this PID.
@@ -724,9 +1341,9 @@ pub struct ProcessEntry {
     pub inbox: [ProcIpcMsg; PROC_IPC_INBOX_CAP],
     /// Number of messages waiting in `inbox`.
     pub inbox_len: usize,
-    /// Snapshot of `PT[103] + 0x270` (`verdict_out`) captured immediately before `SYS_EXIT` scrubs `ipc_page_pa`.
+    /// Snapshot of `PT[PROC_IPC_PAGE_PT] + 0x270` (`verdict_out`) captured immediately before `SYS_EXIT` scrubs `ipc_page_pa`.
     pub last_ipc_status: u32,
-    /// Snapshot of `PT[103] + 0x268` (`fnv_out`) captured immediately before `SYS_EXIT` scrubs `ipc_page_pa`.
+    /// Snapshot of `PT[PROC_IPC_PAGE_PT] + 0x268` (`fnv_out`) captured immediately before `SYS_EXIT` scrubs `ipc_page_pa`.
     pub last_ipc_fnv: u64,
     /// Per-process 512-byte `FXSAVE64` / `FXRSTOR64` x87 + SSE/SIMD register state.
     pub fxsave: FxSaveArea,
@@ -740,13 +1357,17 @@ impl ProcessEntry {
     const fn empty(slot_idx: usize) -> Self {
         let mut vm = ProcAddressSpace::empty();
         vm.slot_idx = slot_idx;
-        vm.base_va = ((PROC_PML4_BASE_SLOT + slot_idx) as u64) << 39;
+        let base = ((PROC_PML4_BASE_SLOT + slot_idx) as u64) << 39;
+        vm.base_va = base;
+        vm.elf_base_va = base;
         Self {
             pid: 0,
+            parent_pid: 0,
             state: ProcState::Unused,
             service_id: None,
             variant_seed: 0,
             cap_mask: 0,
+            frame_quota: PROC_DEFAULT_FRAME_QUOTA,
             trap_frame: UserTrapFrame {
                 rax: 0,
                 rbx: 0,
@@ -768,6 +1389,7 @@ impl ProcessEntry {
                 rflags: 0x202,
             },
             vm,
+            fd_table: default_fd_table(),
             exit_code: 0,
             last_fault: ProcFaultInfo {
                 vector: 0,
@@ -777,7 +1399,7 @@ impl ProcessEntry {
                 cs: 0,
             },
             last_cpu: 0,
-            cpu_affinity_mask: 0xFF,
+            cpu_affinity_mask: u32::MAX,
             cpu_mask_seen: 0,
             preemptions: 0,
             syscalls: 0,
@@ -797,10 +1419,12 @@ impl ProcessEntry {
     /// a multi-kilobyte `ProcessEntry` by value on the stack.
     pub fn reset_in_place(&mut self, slot_idx: usize) {
         self.pid = 0;
+        self.parent_pid = 0;
         self.state = ProcState::Unused;
         self.service_id = None;
         self.variant_seed = 0;
         self.cap_mask = 0;
+        self.frame_quota = PROC_DEFAULT_FRAME_QUOTA;
         self.trap_frame = UserTrapFrame {
             rax: 0,
             rbx: 0,
@@ -822,6 +1446,7 @@ impl ProcessEntry {
             rflags: 0x202,
         };
         self.vm.reset_in_place(slot_idx);
+        self.fd_table = default_fd_table();
         self.exit_code = 0;
         self.last_fault = ProcFaultInfo {
             vector: 0,
@@ -831,7 +1456,7 @@ impl ProcessEntry {
             cs: 0,
         };
         self.last_cpu = 0;
-        self.cpu_affinity_mask = 0xFF;
+        self.cpu_affinity_mask = u32::MAX;
         self.cpu_mask_seen = 0;
         self.preemptions = 0;
         self.syscalls = 0;
@@ -869,12 +1494,14 @@ pub enum SyscallStepOutcome {
     Exited(i32),
 }
 
-/// Multi-core SMP-safe Ring-3 process table and round-robin run-queue.
+/// Multi-core SMP-safe Ring-3 process table, pipe table, and round-robin run-queue.
 pub struct ProcessTable {
     /// Fixed process slot array (`0..MAX_PROCS`).
     pub procs: [ProcessEntry; MAX_PROCS],
+    pipes: [KernelPipe; MAX_PIPES],
     next_pid: u32,
     rr_cursor: usize,
+    min_kernel_free_frames: usize,
     /// Lifetime count of spawned ELF64 processes.
     pub total_spawned: u64,
     /// Lifetime count of cleanly exited ELF64 processes.
@@ -883,6 +1510,12 @@ pub struct ProcessTable {
     pub total_faulted_reaped: u64,
     /// Lifetime count of supervised service auto-respawns with fresh `variant_seed`s.
     pub total_service_respawns: u64,
+}
+
+impl Default for ProcessTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ProcessTable {
@@ -946,23 +1579,53 @@ impl ProcessTable {
         (fx, fs, gs)
     }
 
-    /// Construct an empty `.bss`-friendly process table.
+    /// Construct an empty `.bss`-friendly process table (`const fn`, zero heap allocations).
     pub const fn new() -> Self {
-        let mut procs = [ProcessEntry::empty(0); MAX_PROCS];
+        let mut procs = [const { ProcessEntry::empty(0) }; MAX_PROCS];
         let mut i = 0usize;
         while i < MAX_PROCS {
-            procs[i] = ProcessEntry::empty(i);
+            procs[i].vm.slot_idx = i;
+            let base = ((PROC_PML4_BASE_SLOT + i) as u64) << 39;
+            procs[i].vm.base_va = base;
+            procs[i].vm.elf_base_va = base;
             i += 1;
         }
         Self {
             procs,
+            pipes: [const { KernelPipe::empty() }; MAX_PIPES],
             next_pid: 100,
             rr_cursor: 0,
+            min_kernel_free_frames: MIN_KERNEL_FREE_FRAMES,
             total_spawned: 0,
             total_exited: 0,
             total_faulted_reaped: 0,
             total_service_respawns: 0,
         }
+    }
+
+    /// Configure the per-process physical 4 KiB frame quota (`16..=PROC_MAX_FRAME_QUOTA`).
+    pub fn set_frame_quota(&mut self, slot: usize, quota: usize) {
+        if slot < MAX_PROCS {
+            self.procs[slot].frame_quota = quota.clamp(16, PROC_MAX_FRAME_QUOTA);
+        }
+    }
+
+    /// Configure the global Ring-0 free-frame reservation floor (`MIN_KERNEL_FREE_FRAMES` default).
+    pub fn set_min_kernel_free_frames(&mut self, min_free: usize) {
+        self.min_kernel_free_frames = min_free;
+    }
+
+    /// Count currently open kernel pipes (diagnostic / leak-check helper).
+    pub fn open_pipe_count(&self) -> usize {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < MAX_PIPES {
+            if self.pipes[i].in_use {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
     }
 
     /// Look up process slot index by `pid`.
@@ -998,12 +1661,136 @@ impl ProcessTable {
     pub fn free_reaped_slot(&mut self, slot: usize) {
         if slot < MAX_PROCS && matches!(self.procs[slot].state, ProcState::Exited | ProcState::Faulted)
         {
+            self.close_all_fds(slot);
             self.procs[slot].reset_in_place(slot);
         }
     }
 
+    /// Close a single file descriptor `fd` on `slot`, updating kernel pipe refcounts and
+    /// zero-scrubbing / releasing the pipe buffer when both readers and writers hit `0`.
+    fn close_fd_inner(&mut self, slot: usize, fd: usize) -> Result<(), i64> {
+        if slot >= MAX_PROCS || fd >= MAX_PROC_FDS {
+            return Err(Errno::EBADF as i64);
+        }
+        let entry = self.procs[slot].fd_table[fd];
+        if entry == FdEntry::Closed {
+            return Err(Errno::EBADF as i64);
+        }
+        self.procs[slot].fd_table[fd] = FdEntry::Closed;
+        match entry {
+            FdEntry::PipeRead(pidx) => {
+                let idx = pidx as usize;
+                if idx < MAX_PIPES && self.pipes[idx].in_use {
+                    self.pipes[idx].readers = self.pipes[idx].readers.saturating_sub(1);
+                    if self.pipes[idx].readers == 0 && self.pipes[idx].writers == 0 {
+                        self.pipes[idx].scrub_and_release();
+                    }
+                }
+            }
+            FdEntry::PipeWrite(pidx) => {
+                let idx = pidx as usize;
+                if idx < MAX_PIPES && self.pipes[idx].in_use {
+                    self.pipes[idx].writers = self.pipes[idx].writers.saturating_sub(1);
+                    if self.pipes[idx].readers == 0 && self.pipes[idx].writers == 0 {
+                        self.pipes[idx].scrub_and_release();
+                    }
+                }
+            }
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Closed => {}
+        }
+        Ok(())
+    }
+
+    /// Close every open file descriptor on `slot` (invoked automatically on `SYS_EXIT`,
+    /// `on_user_fault`, and slot reclamation so pipes deliver EOF/`-EPIPE` and never leak).
+    fn close_all_fds(&mut self, slot: usize) {
+        if slot >= MAX_PROCS {
+            return;
+        }
+        let mut fd = 0usize;
+        while fd < MAX_PROC_FDS {
+            if self.procs[slot].fd_table[fd] != FdEntry::Closed {
+                let _ = self.close_fd_inner(slot, fd);
+            }
+            fd += 1;
+        }
+    }
+
+    /// Reparent live or zombie children of terminating `exiting_pid` to `parent_pid = 0` so
+    /// orphaned zombies can always be recycled cleanly.
+    fn orphan_children_of(&mut self, exiting_pid: u32) {
+        if exiting_pid == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < MAX_PROCS {
+            if self.procs[i].state != ProcState::Unused && self.procs[i].parent_pid == exiting_pid {
+                self.procs[i].parent_pid = 0;
+            }
+            i += 1;
+        }
+    }
+
+    /// Reclaim detached (`parent_pid == 0`) finished slots and invoke `source.try_reclaim_on_oom()`.
+    fn reclaim_on_oom<S: PageFrameSource>(&mut self, skip_slot: usize, source: &mut S) -> usize {
+        let mut reclaimed = 0usize;
+        let mut i = 0usize;
+        while i < MAX_PROCS {
+            if i != skip_slot
+                && self.procs[i].parent_pid == 0
+                && matches!(self.procs[i].state, ProcState::Exited | ProcState::Faulted)
+            {
+                self.close_all_fds(i);
+                reclaimed += self.procs[i].vm.release_all_frames(source);
+                self.procs[i].reset_in_place(i);
+            }
+            i += 1;
+        }
+        reclaimed += source.try_reclaim_on_oom();
+        reclaimed
+    }
+
+    /// Allocate one zeroed physical 4 KiB frame for `slot` enforcing both per-process
+    /// `frame_quota` and the global `min_kernel_free_frames` Ring-0 reservation floor,
+    /// attempting OOM reclamation before failing closed.
+    fn alloc_frame_for_slot<S: PageFrameSource>(
+        &mut self,
+        slot: usize,
+        source: &mut S,
+    ) -> Option<u64> {
+        if slot >= MAX_PROCS {
+            return None;
+        }
+        if self.procs[slot].vm.owned_frame_count() >= self.procs[slot].frame_quota {
+            return None;
+        }
+        if let Some(free) = source.free_frames_hint()
+            && free <= self.min_kernel_free_frames
+        {
+            let _ = self.reclaim_on_oom(slot, source);
+            if source
+                .free_frames_hint()
+                .is_some_and(|f| f <= self.min_kernel_free_frames)
+            {
+                return None;
+            }
+        }
+        if let Some(pa) = source.alloc_zeroed_frame() {
+            return Some(pa);
+        }
+        let _ = self.reclaim_on_oom(slot, source);
+        if source
+            .free_frames_hint()
+            .is_some_and(|f| f <= self.min_kernel_free_frames)
+        {
+            return None;
+        }
+        source.alloc_zeroed_frame()
+    }
+
     /// Spawn a new isolated Ring-3 ELF64 process from `elf_image`, allocating its KPTI 4-level
-    /// page tables, multi-page `W^X` `PT_LOAD` segments, 16 KiB guarded user stack, and 4 KiB IPC page.
+    /// page tables, multi-page `W^X` `PT_LOAD` segments (up to `4 MiB`), 16 KiB guarded user stack,
+    /// and 4 KiB IPC page.
     pub fn spawn_elf64<S: PageFrameSource>(
         &mut self,
         elf_image: &[u8],
@@ -1012,7 +1799,30 @@ impl ProcessTable {
         service_id: Option<ServiceId>,
         source: &mut S,
     ) -> Result<(u32, usize), ProcError> {
-        // Find an `Unused` slot (or recycle the oldest `Exited`/`Faulted` slot if all 16 are occupied).
+        self.spawn_elf64_with_parent(
+            elf_image,
+            cap_mask,
+            variant_seed,
+            service_id,
+            0,
+            None,
+            source,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_elf64_with_parent<S: PageFrameSource>(
+        &mut self,
+        elf_image: &[u8],
+        cap_mask: u64,
+        variant_seed: u64,
+        service_id: Option<ServiceId>,
+        parent_pid: u32,
+        inherit_from_slot: Option<usize>,
+        source: &mut S,
+    ) -> Result<(u32, usize), ProcError> {
+        // Find an `Unused` slot; if full, recycle a detached (`parent_pid == 0`) finished slot
+        // first so live parents never lose waitable child exit codes.
         let mut target_slot: Option<usize> = None;
         let mut i = 0usize;
         while i < MAX_PROCS {
@@ -1025,7 +1835,23 @@ impl ProcessTable {
         if target_slot.is_none() {
             let mut j = 0usize;
             while j < MAX_PROCS {
+                if self.procs[j].parent_pid == 0
+                    && matches!(self.procs[j].state, ProcState::Exited | ProcState::Faulted)
+                {
+                    self.close_all_fds(j);
+                    self.procs[j].vm.release_all_frames(source);
+                    self.procs[j].reset_in_place(j);
+                    target_slot = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if target_slot.is_none() {
+            let mut j = 0usize;
+            while j < MAX_PROCS {
                 if matches!(self.procs[j].state, ProcState::Exited | ProcState::Faulted) {
+                    self.close_all_fds(j);
                     self.procs[j].vm.release_all_frames(source);
                     self.procs[j].reset_in_place(j);
                     target_slot = Some(j);
@@ -1054,49 +1880,126 @@ impl ProcessTable {
         }
 
         let slot_base_va = ((PROC_PML4_BASE_SLOT + slot) as u64) << 39;
+        let slot_elf_ext_va = slot_base_va + (PROC_ELF_EXT_FIRST_PD as u64) * 0x0020_0000;
+        let max_elf_bytes = (PROC_MAX_ELF_PAGES as u64) * 4096;
 
         // Determine canonical rebase offset:
-        // - `ET_DYN` (PIE, `vaddr < 0x4_0000`) rebases directly onto `vm.base_va`.
-        // - `ET_EXEC` linked at `[0x40_0000 .. 0x44_0000)` or `[vm.base_va .. vm.base_va + 0x4_0000)`
-        //   maps relative to its lowest `PT_LOAD` page aligned to `0x40_0000` or `vm.base_va`.
+        // - `ET_DYN` (PIE) rebases onto `vm.elf_base_va`.
+        // - `ET_EXEC` linked at `[slot_base_va .. +4 MiB)`, `[slot_elf_ext_va .. +4 MiB)`, or
+        //   `[0x40_0000 .. +4 MiB)` maps relative to its base.
         let load_bias: u64 = if hdr.etype == ELF_ET_DYN {
             0
-        } else if hdr.entry >= slot_base_va
-            && hdr.entry < slot_base_va + (PROC_MAX_ELF_PAGES as u64) * 4096
-        {
+        } else if hdr.entry >= slot_base_va && hdr.entry < slot_base_va + max_elf_bytes {
             slot_base_va
-        } else if hdr.entry >= 0x0040_0000
-            && hdr.entry < 0x0040_0000 + (PROC_MAX_ELF_PAGES as u64) * 4096
-        {
+        } else if hdr.entry >= slot_elf_ext_va && hdr.entry < slot_elf_ext_va + max_elf_bytes {
+            slot_elf_ext_va
+        } else if hdr.entry >= 0x0040_0000 && hdr.entry < 0x0040_0000 + max_elf_bytes {
             0x0040_0000
         } else {
             return Err(ProcError::SegmentOutOfBounds);
         };
 
-        // Initialize the PCB and `ProcAddressSpace` directly in place (`self.procs[slot]`) so
-        // 16 KiB guarded kernel stacks never allocate multi-KiB temporaries!
+        // Pre-validate all segment bounds and determine whether ELF fits in `PD[0]` (`<= 1 MiB`)
+        // or requires the `PD[3..5)` extended `4 MiB` window before allocating any frames.
+        let mut max_rel_end = 0u64;
+        let mut scan = 0usize;
+        while scan < n_loads {
+            let ph = phdrs[scan];
+            if ph.memsz != 0 {
+                if ph.vaddr < load_bias {
+                    return Err(ProcError::SegmentOutOfBounds);
+                }
+                let rel_start = ph.vaddr - load_bias;
+                let rel_end = match rel_start.checked_add(ph.memsz) {
+                    Some(v) if v <= max_elf_bytes => v,
+                    _ => return Err(ProcError::SegmentOutOfBounds),
+                };
+                let file_off = ph.offset as usize;
+                let file_len = ph.filesz as usize;
+                if file_off
+                    .checked_add(file_len)
+                    .is_none_or(|end| end > elf_image.len())
+                {
+                    return Err(ProcError::ElfInvalid(ElfError::Truncated));
+                }
+                if rel_end > max_rel_end {
+                    max_rel_end = rel_end;
+                }
+            }
+            scan += 1;
+        }
+        if hdr.entry < load_bias {
+            return Err(ProcError::EntryNotExecutable);
+        }
+        let use_ext_elf = max_rel_end > (PROC_MAX_ELF_LOW_PAGES as u64) * 4096;
+        let total_elf_pages = max_rel_end.div_ceil(4096) as usize;
+
+        // Initialize the PCB and `ProcAddressSpace` directly in place (`self.procs[slot]`).
         self.procs[slot].reset_in_place(slot);
+        self.procs[slot].vm.elf_base_va = if use_ext_elf {
+            slot_elf_ext_va
+        } else {
+            slot_base_va
+        };
         self.procs[slot].vm.brk_va = self.procs[slot].vm.heap_base_va();
 
-        // Allocate core page tables + stack + IPC + KPTI trampoline frames; on any OOM, roll back cleanly.
-        let alloc_core = |vm_ref: &mut ProcAddressSpace, src: &mut S| -> Result<(), ProcError> {
-            vm_ref.user_pml4_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
-            vm_ref.pdpt_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
-            vm_ref.pd_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
-            vm_ref.pt_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
+        // Pre-reserve sparse backing metadata cleanly before frame allocation.
+        if let Err(e) = self.procs[slot]
+            .vm
+            .ensure_backing()
+            .and_then(|b| b.ensure_elf_len(total_elf_pages))
+        {
+            self.procs[slot].reset_in_place(slot);
+            return Err(e);
+        }
+
+        // Allocate core page tables + stack + IPC + KPTI trampoline frames (+ extended ELF PTs if > 1 MiB);
+        // on any OOM or quota/reserve refusal, roll back cleanly with zero leaked frames.
+        let alloc_core_res: Result<(), ProcError> = (|| {
+            self.procs[slot].vm.user_pml4_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.pdpt_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.pd_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.pt_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            if use_ext_elf {
+                self.procs[slot].vm.pt_elf_ext_pa[0] = self
+                    .alloc_frame_for_slot(slot, source)
+                    .ok_or(ProcError::OutOfPhysicalMemory)?;
+                if total_elf_pages > 512 {
+                    self.procs[slot].vm.pt_elf_ext_pa[1] = self
+                        .alloc_frame_for_slot(slot, source)
+                        .ok_or(ProcError::OutOfPhysicalMemory)?;
+                }
+            }
             let mut s = 0usize;
             while s < PROC_STACK_PAGES {
-                vm_ref.stack_page_pa[s] =
-                    src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
+                self.procs[slot].vm.stack_page_pa[s] = self
+                    .alloc_frame_for_slot(slot, source)
+                    .ok_or(ProcError::OutOfPhysicalMemory)?;
                 s += 1;
             }
-            vm_ref.ipc_page_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
-            vm_ref.tramp_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
-            vm_ref.sup_rw_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
-            vm_ref.sup_idt_pa = src.alloc_zeroed_frame().ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.ipc_page_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.tramp_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.sup_rw_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
+            self.procs[slot].vm.sup_idt_pa = self
+                .alloc_frame_for_slot(slot, source)
+                .ok_or(ProcError::OutOfPhysicalMemory)?;
             Ok(())
-        };
-        if let Err(e) = alloc_core(&mut self.procs[slot].vm, source) {
+        })();
+        if let Err(e) = alloc_core_res {
             self.procs[slot].vm.release_all_frames(source);
             self.procs[slot].reset_in_place(slot);
             return Err(e);
@@ -1111,27 +2014,10 @@ impl ProcessTable {
                 p_idx += 1;
                 continue;
             }
-            if ph.vaddr < load_bias {
-                self.procs[slot].vm.release_all_frames(source);
-                self.procs[slot].reset_in_place(slot);
-                return Err(ProcError::SegmentOutOfBounds);
-            }
             let rel_start = ph.vaddr - load_bias;
-            let rel_end = match rel_start.checked_add(ph.memsz) {
-                Some(v) if v <= (PROC_MAX_ELF_PAGES as u64) * 4096 => v,
-                _ => {
-                    self.procs[slot].vm.release_all_frames(source);
-                    self.procs[slot].reset_in_place(slot);
-                    return Err(ProcError::SegmentOutOfBounds);
-                }
-            };
+            let rel_end = rel_start + ph.memsz;
             let file_off = ph.offset as usize;
             let file_len = ph.filesz as usize;
-            if file_off.checked_add(file_len).map_or(true, |end| end > elf_image.len()) {
-                self.procs[slot].vm.release_all_frames(source);
-                self.procs[slot].reset_in_place(slot);
-                return Err(ProcError::ElfInvalid(ElfError::Truncated));
-            }
 
             let perm = if (ph.flags & 0x1) != 0 {
                 UserPagePerm::ReadExec
@@ -1142,18 +2028,22 @@ impl ProcessTable {
             };
 
             let first_pt = (rel_start / 4096) as usize;
-            let last_pt = ((rel_end + 4095) / 4096) as usize;
+            let last_pt = rel_end.div_ceil(4096) as usize;
             let mut pt_i = first_pt;
             while pt_i < last_pt {
-                if self.procs[slot].vm.elf_page_pa[pt_i] == 0 {
-                    let Some(pa) = source.alloc_zeroed_frame() else {
+                let cur_pa = self.procs[slot].vm.elf_page_pa(pt_i);
+                if cur_pa == 0 {
+                    let Some(pa) = self.alloc_frame_for_slot(slot, source) else {
                         self.procs[slot].vm.release_all_frames(source);
                         self.procs[slot].reset_in_place(slot);
                         return Err(ProcError::OutOfPhysicalMemory);
                     };
-                    self.procs[slot].vm.elf_page_pa[pt_i] = pa;
-                    self.procs[slot].vm.elf_page_perm[pt_i] = perm;
-                } else if self.procs[slot].vm.elf_page_perm[pt_i] != perm {
+                    if let Some(ref mut b) = self.procs[slot].vm.backing
+                        && pt_i < b.elf_pages.len()
+                    {
+                        b.elf_pages[pt_i] = (pa, perm);
+                    }
+                } else if self.procs[slot].vm.elf_page_perm(pt_i) != perm {
                     // Refuse mixing e.g. `RX` and `RW` on the same 4 KiB page (`W^X`).
                     self.procs[slot].vm.release_all_frames(source);
                     self.procs[slot].reset_in_place(slot);
@@ -1162,7 +2052,7 @@ impl ProcessTable {
                 pt_i += 1;
             }
 
-            // Copy `filesz` initialized bytes into the allocated physical frames (remaining `memsz - filesz`
+            // Copy `filesz` initialized bytes into the allocated physical frames (remaining
             // `.bss` bytes are already zeroed by `alloc_zeroed_frame`!).
             let mut copied = 0usize;
             while copied < file_len {
@@ -1170,7 +2060,7 @@ impl ProcessTable {
                 let pt_slot = cur_rel / 4096;
                 let page_off = cur_rel & 0xFFF;
                 let chunk = (4096 - page_off).min(file_len - copied);
-                let dst_pa = self.procs[slot].vm.elf_page_pa[pt_slot];
+                let dst_pa = self.procs[slot].vm.elf_page_pa(pt_slot);
                 source.write_frame_bytes(
                     dst_pa,
                     page_off,
@@ -1182,24 +2072,69 @@ impl ProcessTable {
         }
 
         // Validate that `hdr.entry` lands inside a mapped `ReadExec` page!
-        if hdr.entry < load_bias {
-            self.procs[slot].vm.release_all_frames(source);
-            self.procs[slot].reset_in_place(slot);
-            return Err(ProcError::EntryNotExecutable);
-        }
         let entry_rel = hdr.entry - load_bias;
         let entry_pt = (entry_rel / 4096) as usize;
         if entry_pt >= PROC_MAX_ELF_PAGES
-            || self.procs[slot].vm.elf_page_perm[entry_pt] != UserPagePerm::ReadExec
+            || self.procs[slot].vm.elf_page_perm(entry_pt) != UserPagePerm::ReadExec
         {
             self.procs[slot].vm.release_all_frames(source);
             self.procs[slot].reset_in_place(slot);
             return Err(ProcError::EntryNotExecutable);
         }
-        let user_entry_va = slot_base_va + entry_rel;
+        let user_entry_va = self.procs[slot].vm.elf_base_va + entry_rel;
 
-        // Materialize the 4-level KPTI isolated page tables directly into `user_pml4_pa..pt_pa`
-        // without allocating `[u64; 512]` arrays on the stack.
+        // Optionally inherit parent's file descriptors (bumping pipe refcounts atomically).
+        if let Some(parent_slot) = inherit_from_slot
+            && parent_slot < MAX_PROCS
+        {
+            let parent_fds = self.procs[parent_slot].fd_table;
+            let mut fd = 0usize;
+            let mut ok = true;
+            while fd < MAX_PROC_FDS {
+                self.procs[slot].fd_table[fd] = parent_fds[fd];
+                match parent_fds[fd] {
+                    FdEntry::PipeRead(pidx) => {
+                        let idx = pidx as usize;
+                        if idx < MAX_PIPES && self.pipes[idx].in_use {
+                            if let Some(nr) = self.pipes[idx].readers.checked_add(1) {
+                                self.pipes[idx].readers = nr;
+                            } else {
+                                self.procs[slot].fd_table[fd] = FdEntry::Closed;
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    FdEntry::PipeWrite(pidx) => {
+                        let idx = pidx as usize;
+                        if idx < MAX_PIPES && self.pipes[idx].in_use {
+                            if let Some(nw) = self.pipes[idx].writers.checked_add(1) {
+                                self.pipes[idx].writers = nw;
+                            } else {
+                                self.procs[slot].fd_table[fd] = FdEntry::Closed;
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                fd += 1;
+            }
+            if !ok {
+                // Roll back refcounts on any FDs we already bumped.
+                let mut rb = 0usize;
+                while rb < fd {
+                    let _ = self.close_fd_inner(slot, rb);
+                    rb += 1;
+                }
+                self.procs[slot].vm.release_all_frames(source);
+                self.procs[slot].reset_in_place(slot);
+                return Err(ProcError::OutOfPhysicalMemory);
+            }
+        }
+
+        // Materialize the multi-PD 4-level KPTI isolated page tables directly into physical frames.
         self.procs[slot].vm.write_4level_tables_to_source(source);
 
         let pid = self.next_pid;
@@ -1210,6 +2145,7 @@ impl ProcessTable {
         let ipc_va = self.procs[slot].vm.ipc_page_va();
         let entry = &mut self.procs[slot];
         entry.pid = pid;
+        entry.parent_pid = parent_pid;
         entry.state = ProcState::Ready;
         entry.service_id = service_id;
         entry.variant_seed = variant_seed;
@@ -1223,10 +2159,13 @@ impl ProcessTable {
         Ok((pid, slot))
     }
 
-    /// Claim the next `Ready` process eligible for `cpu_id` (`cpu_affinity_mask`) in round-robin
-    /// order, transitioning it to `Running`.
+    /// Claim the next `Ready` process eligible for `cpu_id` (`0..32`, `cpu_affinity_mask`)
+    /// in round-robin order, transitioning it to `Running`.
     pub fn claim_next_ready(&mut self, cpu_id: u8) -> Option<usize> {
-        let cpu_bit = 1u8 << (cpu_id & 7);
+        if (cpu_id as usize) >= 32 {
+            return None;
+        }
+        let cpu_bit = 1u32 << (cpu_id as u32);
         let mut scanned = 0usize;
         while scanned < MAX_PROCS {
             let idx = (self.rr_cursor + scanned) % MAX_PROCS;
@@ -1255,18 +2194,19 @@ impl ProcessTable {
         }
     }
 
-    /// Isolate and reap a faulting `CPL=3` process: records `fault`, releases **100%** of its
-    /// physical 4 KiB frames via `source`, transitions ONLY this process to `Faulted`, and returns
-    /// the number of reclaimed physical frames (plus `Some(svc)` if a supervised service needs morphed respawn).
+    /// Isolate and reap a faulting `CPL=3` process: records `fault`, closes all open FDs/pipes,
+    /// releases **100%** of its physical 4 KiB frames via `source`, transitions ONLY this process
+    /// to `Faulted`, and returns `(reclaimed_frames, respawn_metadata)`.
     pub fn on_user_fault<S: PageFrameSource>(
         &mut self,
         slot: usize,
         fault: ProcFaultInfo,
         source: &mut S,
-    ) -> (usize, Option<(ServiceId, u64, u64, u8)>) {
+    ) -> (usize, Option<(ServiceId, u64, u64, u32)>) {
         if slot >= MAX_PROCS || self.procs[slot].state == ProcState::Unused {
             return (0, None);
         }
+        let faulted_pid = self.procs[slot].pid;
         let svc_respawn = self.procs[slot].service_id.map(|svc| {
             let next_seed = self.procs[slot]
                 .variant_seed
@@ -1279,6 +2219,8 @@ impl ProcessTable {
                 self.procs[slot].cpu_affinity_mask,
             )
         });
+        self.close_all_fds(slot);
+        self.orphan_children_of(faulted_pid);
         let freed = self.procs[slot].vm.release_all_frames(source);
         self.procs[slot].last_fault = fault;
         self.procs[slot].state = ProcState::Faulted;
@@ -1356,9 +2298,670 @@ impl ProcessTable {
         Ok(())
     }
 
-    /// Dispatch a Ring-3 syscall (`int 0x80` or `SYSCALL` `0F 05`) for `slot` with full capability
-    /// checking, `SYS_WRITE`/`SYS_READ` user-pointer validation, `PROC_SYS_BRK` demand paging,
-    /// and `PROC_SYS_IPC_SEND`/`RECV` message passing.
+    fn handle_brk<S: PageFrameSource>(&mut self, slot: usize, new_brk: u64, source: &mut S) -> u64 {
+        let heap_base = self.procs[slot].vm.heap_base_va();
+        let heap_max = self.procs[slot].vm.heap_max_va();
+        if new_brk == 0 {
+            return self.procs[slot].vm.brk_va;
+        }
+        if new_brk < heap_base || new_brk > heap_max {
+            return (-PROC_ENOMEM) as u64;
+        }
+        let needed_pages = (new_brk - heap_base).div_ceil(4096) as usize;
+        let cur_pages = self.procs[slot].vm.heap_pages_mapped;
+
+        if needed_pages > cur_pages {
+            if self.procs[slot]
+                .vm
+                .ensure_backing()
+                .and_then(|b| b.ensure_heap_len(needed_pages))
+                .is_err()
+            {
+                return (-PROC_ENOMEM) as u64;
+            }
+            let mut created_ext_pt = [false; 2];
+            let mut oom = false;
+            let mut p = cur_pages;
+            while p < needed_pages {
+                if p >= PROC_HEAP_PD0_PAGES {
+                    let ext_idx = (p - PROC_HEAP_PD0_PAGES) / 512;
+                    if ext_idx < 2 && self.procs[slot].vm.pt_heap_ext_pa[ext_idx] == 0 {
+                        if let Some(pt_pa) = self.alloc_frame_for_slot(slot, source) {
+                            self.procs[slot].vm.pt_heap_ext_pa[ext_idx] = pt_pa;
+                            created_ext_pt[ext_idx] = true;
+                            source.write_frame_u64_at(
+                                self.procs[slot].vm.pd_pa,
+                                1 + ext_idx,
+                                pt_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+                            );
+                        } else {
+                            oom = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(pa) = self.alloc_frame_for_slot(slot, source) {
+                    if let Some(ref mut b) = self.procs[slot].vm.backing
+                        && p < b.heap_pages.len()
+                    {
+                        b.heap_pages[p] = pa;
+                    }
+                    let pte = pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
+                    if let Some((pt_frame, pt_idx)) = self.procs[slot].vm.heap_pt_loc(p) {
+                        source.write_frame_u64_at(pt_frame, pt_idx, pte);
+                    }
+                    self.procs[slot].vm.heap_pages_mapped = p + 1;
+                } else {
+                    oom = true;
+                    break;
+                }
+                p += 1;
+            }
+            if oom {
+                // Roll back every page & ext PT allocated during this failed `PROC_SYS_BRK`!
+                let mut r = cur_pages;
+                while r < p {
+                    let r_pa = self.procs[slot].vm.heap_page_pa(r);
+                    if let Some(ref mut b) = self.procs[slot].vm.backing
+                        && r < b.heap_pages.len()
+                    {
+                        b.heap_pages[r] = 0;
+                    }
+                    if let Some((pt_frame, pt_idx)) = self.procs[slot].vm.heap_pt_loc(r) {
+                        source.write_frame_u64_at(pt_frame, pt_idx, 0);
+                    }
+                    if r_pa != 0 {
+                        source.free_zeroed_frame(r_pa);
+                    }
+                    r += 1;
+                }
+                for (ext_idx, &created) in created_ext_pt.iter().enumerate() {
+                    if created {
+                        let pt_pa = self.procs[slot].vm.pt_heap_ext_pa[ext_idx];
+                        self.procs[slot].vm.pt_heap_ext_pa[ext_idx] = 0;
+                        source.write_frame_u64_at(self.procs[slot].vm.pd_pa, 1 + ext_idx, 0);
+                        if pt_pa != 0 {
+                            source.free_zeroed_frame(pt_pa);
+                        }
+                    }
+                }
+                self.procs[slot].vm.heap_pages_mapped = cur_pages;
+                return (-PROC_ENOMEM) as u64;
+            }
+        } else if needed_pages < cur_pages {
+            let mut p = needed_pages;
+            while p < cur_pages {
+                let old_pa = self.procs[slot].vm.heap_page_pa(p);
+                if let Some(ref mut b) = self.procs[slot].vm.backing
+                    && p < b.heap_pages.len()
+                {
+                    b.heap_pages[p] = 0;
+                }
+                if let Some((pt_frame, pt_idx)) = self.procs[slot].vm.heap_pt_loc(p) {
+                    source.write_frame_u64_at(pt_frame, pt_idx, 0);
+                }
+                if old_pa != 0 {
+                    source.free_zeroed_frame(old_pa);
+                }
+                p += 1;
+            }
+            self.procs[slot].vm.heap_pages_mapped = needed_pages;
+            // Reclaim now-empty extended heap PTs so shrink leaks zero page-table frames.
+            if needed_pages <= PROC_HEAP_PD0_PAGES + 512 && self.procs[slot].vm.pt_heap_ext_pa[1] != 0
+            {
+                let pt_pa = self.procs[slot].vm.pt_heap_ext_pa[1];
+                self.procs[slot].vm.pt_heap_ext_pa[1] = 0;
+                source.write_frame_u64_at(self.procs[slot].vm.pd_pa, 2, 0);
+                source.free_zeroed_frame(pt_pa);
+            }
+            if needed_pages <= PROC_HEAP_PD0_PAGES && self.procs[slot].vm.pt_heap_ext_pa[0] != 0 {
+                let pt_pa = self.procs[slot].vm.pt_heap_ext_pa[0];
+                self.procs[slot].vm.pt_heap_ext_pa[0] = 0;
+                source.write_frame_u64_at(self.procs[slot].vm.pd_pa, 1, 0);
+                source.free_zeroed_frame(pt_pa);
+            }
+        }
+        self.procs[slot].vm.brk_va = new_brk;
+        new_brk
+    }
+
+    fn handle_mmap<S: PageFrameSource>(
+        &mut self,
+        slot: usize,
+        hint_va: u64,
+        len: u64,
+        prot: u64,
+        flags: u64,
+        source: &mut S,
+    ) -> u64 {
+        let valid_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+        let valid_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+        if len == 0
+            || (flags & !valid_flags) != 0
+            || (flags & (MAP_PRIVATE | MAP_ANONYMOUS)) != (MAP_PRIVATE | MAP_ANONYMOUS)
+            || (prot & !valid_prot) != 0
+            || prot == PROT_NONE
+        {
+            return (-(Errno::EINVAL as i64)) as u64;
+        }
+        // Strict hardware W^X enforcement: never allow writable + executable anonymous mappings.
+        if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
+            return (-(Errno::EPERM as i64)) as u64;
+        }
+        let perm = if (prot & PROT_EXEC) != 0 {
+            UserPagePerm::ReadExec
+        } else if (prot & PROT_WRITE) != 0 {
+            UserPagePerm::ReadWrite
+        } else {
+            UserPagePerm::ReadOnly
+        };
+
+        let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095u64) else {
+            return (-PROC_ENOMEM) as u64;
+        };
+        let num_pages = (aligned_len / 4096) as usize;
+        if num_pages == 0 || num_pages > PROC_MAX_MMAP_PAGES {
+            return (-PROC_ENOMEM) as u64;
+        }
+
+        let mmap_base = self.procs[slot].vm.mmap_base_va();
+        let mmap_max = self.procs[slot].vm.mmap_max_va();
+        let mut chosen_start: Option<usize> = None;
+
+        if hint_va != 0 {
+            if (hint_va & 0xFFF) != 0 || hint_va < mmap_base || hint_va >= mmap_max {
+                if (flags & MAP_FIXED) != 0 {
+                    return (-(Errno::EINVAL as i64)) as u64;
+                }
+            } else {
+                let start_idx = ((hint_va - mmap_base) / 4096) as usize;
+                if start_idx + num_pages <= PROC_MAX_MMAP_PAGES {
+                    let mut free_run = true;
+                    let mut k = 0usize;
+                    while k < num_pages {
+                        if self.procs[slot].vm.mmap_page_pa(start_idx + k) != 0 {
+                            free_run = false;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if free_run {
+                        chosen_start = Some(start_idx);
+                    } else if (flags & MAP_FIXED) != 0 {
+                        return (-PROC_ENOMEM) as u64;
+                    }
+                } else if (flags & MAP_FIXED) != 0 {
+                    return (-PROC_ENOMEM) as u64;
+                }
+            }
+        } else if (flags & MAP_FIXED) != 0 {
+            return (-(Errno::EINVAL as i64)) as u64;
+        }
+
+        if chosen_start.is_none() {
+            let mut run = 0usize;
+            let mut idx = 0usize;
+            while idx < PROC_MAX_MMAP_PAGES {
+                if self.procs[slot].vm.mmap_page_pa(idx) == 0 {
+                    run += 1;
+                    if run == num_pages {
+                        chosen_start = Some(idx + 1 - num_pages);
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+                idx += 1;
+            }
+        }
+        let Some(start_page) = chosen_start else {
+            return (-PROC_ENOMEM) as u64;
+        };
+        let end_page = start_page + num_pages;
+
+        if self.procs[slot]
+            .vm
+            .ensure_backing()
+            .and_then(|b| b.ensure_mmap_len(end_page))
+            .is_err()
+        {
+            return (-PROC_ENOMEM) as u64;
+        }
+
+        let mut created_pt = [false; 2];
+        let mut oom = false;
+        let mut mapped = 0usize;
+        while mapped < num_pages {
+            let m_idx = start_page + mapped;
+            let pd_off = m_idx / 512;
+            if pd_off < 2 && self.procs[slot].vm.pt_mmap_pa[pd_off] == 0 {
+                if let Some(pt_pa) = self.alloc_frame_for_slot(slot, source) {
+                    self.procs[slot].vm.pt_mmap_pa[pd_off] = pt_pa;
+                    created_pt[pd_off] = true;
+                    source.write_frame_u64_at(
+                        self.procs[slot].vm.pd_pa,
+                        PROC_MMAP_FIRST_PD + pd_off,
+                        pt_pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+                    );
+                } else {
+                    oom = true;
+                    break;
+                }
+            }
+            if let Some(pa) = self.alloc_frame_for_slot(slot, source) {
+                if let Some(ref mut b) = self.procs[slot].vm.backing
+                    && m_idx < b.mmap_pages.len()
+                {
+                    b.mmap_pages[m_idx] = (pa, perm);
+                }
+                if let Some((pt_frame, pt_idx)) = self.procs[slot].vm.mmap_pt_loc(m_idx) {
+                    source.write_frame_u64_at(pt_frame, pt_idx, pa | perm.pte_flags());
+                }
+                self.procs[slot].vm.mmap_pages_mapped += 1;
+            } else {
+                oom = true;
+                break;
+            }
+            mapped += 1;
+        }
+
+        if oom {
+            let mut r = 0usize;
+            while r < mapped {
+                let m_idx = start_page + r;
+                let pa = self.procs[slot].vm.mmap_page_pa(m_idx);
+                if let Some(ref mut b) = self.procs[slot].vm.backing
+                    && m_idx < b.mmap_pages.len()
+                {
+                    b.mmap_pages[m_idx] = (0, UserPagePerm::Unmapped);
+                }
+                if let Some((pt_frame, pt_idx)) = self.procs[slot].vm.mmap_pt_loc(m_idx) {
+                    source.write_frame_u64_at(pt_frame, pt_idx, 0);
+                }
+                if pa != 0 {
+                    source.free_zeroed_frame(pa);
+                    self.procs[slot].vm.mmap_pages_mapped =
+                        self.procs[slot].vm.mmap_pages_mapped.saturating_sub(1);
+                }
+                r += 1;
+            }
+            for (pd_off, &created) in created_pt.iter().enumerate() {
+                if created {
+                    let pt_pa = self.procs[slot].vm.pt_mmap_pa[pd_off];
+                    self.procs[slot].vm.pt_mmap_pa[pd_off] = 0;
+                    source.write_frame_u64_at(
+                        self.procs[slot].vm.pd_pa,
+                        PROC_MMAP_FIRST_PD + pd_off,
+                        0,
+                    );
+                    if pt_pa != 0 {
+                        source.free_zeroed_frame(pt_pa);
+                    }
+                }
+            }
+            return (-PROC_ENOMEM) as u64;
+        }
+
+        mmap_base + (start_page as u64) * 4096
+    }
+
+    fn handle_munmap<S: PageFrameSource>(
+        &mut self,
+        slot: usize,
+        va: u64,
+        len: u64,
+        source: &mut S,
+    ) -> u64 {
+        if len == 0 || (va & 0xFFF) != 0 {
+            return (-(Errno::EINVAL as i64)) as u64;
+        }
+        let Some(aligned_len) = len.checked_add(4095).map(|v| v & !4095u64) else {
+            return (-(Errno::EINVAL as i64)) as u64;
+        };
+        let mmap_base = self.procs[slot].vm.mmap_base_va();
+        let mmap_max = self.procs[slot].vm.mmap_max_va();
+        let Some(end_va) = va.checked_add(aligned_len) else {
+            return (-(Errno::EINVAL as i64)) as u64;
+        };
+        if va < mmap_base || end_va > mmap_max {
+            // Strictly forbid unmapping ELF, heap, stack, IPC, or KPTI pages!
+            return (-(Errno::EINVAL as i64)) as u64;
+        }
+        let start_page = ((va - mmap_base) / 4096) as usize;
+        let end_page = ((end_va - mmap_base) / 4096) as usize;
+
+        let mut m_idx = start_page;
+        while m_idx < end_page {
+            let pa = self.procs[slot].vm.mmap_page_pa(m_idx);
+            if pa != 0 {
+                if let Some(ref mut b) = self.procs[slot].vm.backing
+                    && m_idx < b.mmap_pages.len()
+                {
+                    b.mmap_pages[m_idx] = (0, UserPagePerm::Unmapped);
+                }
+                if let Some((pt_frame, pt_idx)) = self.procs[slot].vm.mmap_pt_loc(m_idx) {
+                    source.write_frame_u64_at(pt_frame, pt_idx, 0);
+                }
+                source.free_zeroed_frame(pa);
+                self.procs[slot].vm.mmap_pages_mapped =
+                    self.procs[slot].vm.mmap_pages_mapped.saturating_sub(1);
+            }
+            m_idx += 1;
+        }
+
+        // Reclaim any completely empty `pt_mmap_pa[0..2]` page-table frame.
+        for pd_off in 0..2 {
+            if self.procs[slot].vm.pt_mmap_pa[pd_off] != 0 {
+                let base_i = pd_off * 512;
+                let mut any = false;
+                let mut j = 0usize;
+                while j < 512 {
+                    if self.procs[slot].vm.mmap_page_pa(base_i + j) != 0 {
+                        any = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if !any {
+                    let pt_pa = self.procs[slot].vm.pt_mmap_pa[pd_off];
+                    self.procs[slot].vm.pt_mmap_pa[pd_off] = 0;
+                    source.write_frame_u64_at(
+                        self.procs[slot].vm.pd_pa,
+                        PROC_MMAP_FIRST_PD + pd_off,
+                        0,
+                    );
+                    source.free_zeroed_frame(pt_pa);
+                }
+            }
+        }
+        0
+    }
+
+    fn handle_pipe<S: PageFrameSource>(
+        &mut self,
+        slot: usize,
+        fds_out_va: u64,
+        source: &mut S,
+    ) -> u64 {
+        if self.validate_user_writable(slot, fds_out_va, 8).is_err() {
+            return (-(Errno::EFAULT as i64)) as u64;
+        }
+        // Find two free FD slots in `slot`.
+        let mut rd_fd: Option<usize> = None;
+        let mut wr_fd: Option<usize> = None;
+        let mut fd = 0usize;
+        while fd < MAX_PROC_FDS {
+            if self.procs[slot].fd_table[fd] == FdEntry::Closed {
+                if rd_fd.is_none() {
+                    rd_fd = Some(fd);
+                } else {
+                    wr_fd = Some(fd);
+                    break;
+                }
+            }
+            fd += 1;
+        }
+        let (Some(rfd), Some(wfd)) = (rd_fd, wr_fd) else {
+            return (-PROC_EMFILE) as u64;
+        };
+        let mut pipe_slot: Option<usize> = None;
+        let mut p = 0usize;
+        while p < MAX_PIPES {
+            if !self.pipes[p].in_use {
+                pipe_slot = Some(p);
+                break;
+            }
+            p += 1;
+        }
+        let Some(pidx) = pipe_slot else {
+            return (-PROC_EMFILE) as u64;
+        };
+        if let Err(err) = self.pipes[pidx].alloc() {
+            return (-err) as u64;
+        }
+        let mut out_bytes = [0u8; 8];
+        out_bytes[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
+        out_bytes[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
+        if self.write_user_bytes(slot, fds_out_va, &out_bytes, source).is_err() {
+            self.pipes[pidx].scrub_and_release();
+            return (-(Errno::EFAULT as i64)) as u64;
+        }
+        self.procs[slot].fd_table[rfd] = FdEntry::PipeRead(pidx as u16);
+        self.procs[slot].fd_table[wfd] = FdEntry::PipeWrite(pidx as u16);
+        0
+    }
+
+    fn handle_dup2(&mut self, slot: usize, old_fd_u64: u64, new_fd_u64: u64) -> u64 {
+        let Ok(old_fd) = usize::try_from(old_fd_u64) else {
+            return (-(Errno::EBADF as i64)) as u64;
+        };
+        let Ok(new_fd) = usize::try_from(new_fd_u64) else {
+            return (-(Errno::EBADF as i64)) as u64;
+        };
+        if old_fd >= MAX_PROC_FDS || new_fd >= MAX_PROC_FDS {
+            return (-(Errno::EBADF as i64)) as u64;
+        }
+        let src_entry = self.procs[slot].fd_table[old_fd];
+        if src_entry == FdEntry::Closed {
+            return (-(Errno::EBADF as i64)) as u64;
+        }
+        if old_fd == new_fd {
+            return new_fd as u64;
+        }
+        // Increment pipe refcount BEFORE closing `new_fd` so `dup2` onto the sole other copy
+        // of the same pipe never drops refcount to 0 prematurely!
+        match src_entry {
+            FdEntry::PipeRead(pidx) => {
+                let idx = pidx as usize;
+                if idx >= MAX_PIPES || !self.pipes[idx].in_use {
+                    return (-(Errno::EBADF as i64)) as u64;
+                }
+                let Some(nr) = self.pipes[idx].readers.checked_add(1) else {
+                    return (-PROC_EMFILE) as u64;
+                };
+                self.pipes[idx].readers = nr;
+            }
+            FdEntry::PipeWrite(pidx) => {
+                let idx = pidx as usize;
+                if idx >= MAX_PIPES || !self.pipes[idx].in_use {
+                    return (-(Errno::EBADF as i64)) as u64;
+                }
+                let Some(nw) = self.pipes[idx].writers.checked_add(1) else {
+                    return (-PROC_EMFILE) as u64;
+                };
+                self.pipes[idx].writers = nw;
+            }
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Closed => {}
+        }
+        if self.procs[slot].fd_table[new_fd] != FdEntry::Closed {
+            let _ = self.close_fd_inner(slot, new_fd);
+        }
+        self.procs[slot].fd_table[new_fd] = src_entry;
+        new_fd as u64
+    }
+
+    // Private syscall handler forwarding ABI arguments plus caller slot, PID, cap mask, and frame source.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_spawn<S: PageFrameSource>(
+        &mut self,
+        slot: usize,
+        pid: u32,
+        cap_mask: u64,
+        elf_ptr: u64,
+        elf_len_u64: u64,
+        child_cap_mask: u64,
+        flags: u64,
+        source: &mut S,
+    ) -> u64 {
+        if (cap_mask & SVC_CAP_EXEC) == 0 {
+            return (-(Errno::EPERM as i64)) as u64;
+        }
+        // Strict monotonic capability attenuation: child may NEVER receive bits caller lacks!
+        if (child_cap_mask & !cap_mask) != 0 {
+            return (-(Errno::EPERM as i64)) as u64;
+        }
+        if (flags & !SPAWN_INHERIT_FDS) != 0 {
+            return (-(Errno::EINVAL as i64)) as u64;
+        }
+        if elf_len_u64 == 0 {
+            return (-(Errno::EINVAL as i64)) as u64;
+        }
+        if elf_len_u64 > PROC_MAX_SPAWN_ELF_BYTES as u64 {
+            return (-PROC_E2BIG) as u64;
+        }
+        let elf_len = elf_len_u64 as usize;
+        let mut elf_buf = Vec::new();
+        if elf_buf.try_reserve_exact(elf_len).is_err() {
+            return (-PROC_ENOMEM) as u64;
+        }
+        elf_buf.resize(elf_len, 0u8);
+        if self.read_user_bytes(slot, elf_ptr, &mut elf_buf, source).is_err() {
+            return (-(Errno::EFAULT as i64)) as u64;
+        }
+        let child_seed = self.procs[slot]
+            .variant_seed
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            ^ (self.total_spawned.wrapping_add(1));
+        let inherit = if (flags & SPAWN_INHERIT_FDS) != 0 {
+            Some(slot)
+        } else {
+            None
+        };
+        match self.spawn_elf64_with_parent(
+            &elf_buf,
+            child_cap_mask,
+            child_seed,
+            None,
+            pid,
+            inherit,
+            source,
+        ) {
+            Ok((child_pid, child_slot)) => {
+                // Inherit caller's CPU affinity mask so pinned tests stay deterministic.
+                self.procs[child_slot].cpu_affinity_mask = self.procs[slot].cpu_affinity_mask;
+                child_pid as u64
+            }
+            Err(ProcError::OutOfPhysicalMemory | ProcError::ProcessTableFull) => {
+                (-PROC_ENOMEM) as u64
+            }
+            Err(ProcError::SegmentOutOfBounds) => (-PROC_E2BIG) as u64,
+            Err(ProcError::CapabilityDenied) => (-(Errno::EPERM as i64)) as u64,
+            Err(_) => (-(Errno::EINVAL as i64)) as u64,
+        }
+    }
+
+    // Private syscall handler forwarding ABI arguments plus caller slot, PID, trap frame, and frame source.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_waitpid<S: PageFrameSource>(
+        &mut self,
+        slot: usize,
+        caller_pid: u32,
+        mut tf: UserTrapFrame,
+        target_arg: u64,
+        status_out_va: u64,
+        flags: u64,
+        source: &mut S,
+    ) -> SyscallStepOutcome {
+        if (flags & !WNOHANG) != 0 {
+            tf.rax = (-(Errno::EINVAL as i64)) as u64;
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
+        let target_i64 = target_arg as i64;
+        if target_i64 < -1 {
+            tf.rax = (-(Errno::EINVAL as i64)) as u64;
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
+        if status_out_va != 0 && self.validate_user_writable(slot, status_out_va, 4).is_err() {
+            tf.rax = (-(Errno::EFAULT as i64)) as u64;
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
+        let want_pid: Option<u32> = if target_i64 <= 0 {
+            None
+        } else {
+            u32::try_from(target_i64).ok()
+        };
+
+        let mut found_matching = false;
+        let mut reapable: Option<usize> = None;
+        let mut i = 0usize;
+        while i < MAX_PROCS {
+            if self.procs[i].state != ProcState::Unused && self.procs[i].parent_pid == caller_pid {
+                let matches_pid = match want_pid {
+                    Some(wp) => self.procs[i].pid == wp,
+                    None => true,
+                };
+                if matches_pid {
+                    found_matching = true;
+                    if matches!(self.procs[i].state, ProcState::Exited | ProcState::Faulted) {
+                        reapable = Some(i);
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        if let Some(cslot) = reapable {
+            let child_pid = self.procs[cslot].pid;
+            let status: i32 = match self.procs[cslot].state {
+                ProcState::Exited => (self.procs[cslot].exit_code & 0xFF) << 8,
+                ProcState::Faulted => ((self.procs[cslot].last_fault.vector as i32) & 0x7F).max(1),
+                _ => 0,
+            };
+            if status_out_va != 0
+                && self
+                    .write_user_bytes(slot, status_out_va, &status.to_le_bytes(), source)
+                    .is_err()
+            {
+                tf.rax = (-(Errno::EFAULT as i64)) as u64;
+                self.procs[slot].trap_frame = tf;
+                return SyscallStepOutcome::Continue;
+            }
+            self.free_reaped_slot(cslot);
+            tf.rax = child_pid as u64;
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
+
+        if !found_matching {
+            tf.rax = (-PROC_ECHILD) as u64;
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
+
+        if (flags & WNOHANG) != 0 {
+            tf.rax = 0;
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
+
+        // Blocking wait while matching child is still alive: if the 2 bytes before `tf.rip` are
+        // hardware `SYSCALL` (`0F 05`) or `int 0x80` (`CD 80`), rewind `tf.rip -= 2` and yield so
+        // the process cleanly retries `waitpid` on its next quantum until the child terminates!
+        let mut insn = [0u8; 2];
+        if tf.rip >= 2
+            && self.read_user_bytes(slot, tf.rip - 2, &mut insn, source).is_ok()
+            && (insn == [0x0F, 0x05] || insn == [0xCD, 0x80])
+        {
+            tf.rip -= 2;
+            tf.rax = PROC_SYS_WAITPID;
+        } else {
+            tf.rax = (-(Errno::EAGAIN as i64)) as u64;
+        }
+        self.procs[slot].trap_frame = tf;
+        self.procs[slot].preemptions = self.procs[slot].preemptions.wrapping_add(1);
+        self.procs[slot].state = ProcState::Ready;
+        SyscallStepOutcome::Yielded
+    }
+
+    /// Dispatch a Ring-3 syscall (`int 0x80` or `SYSCALL` `0F 05`) for `slot` with stateless
+    /// explicit-capability checking (zero reads/writes to shared `RUNTIME_CAP_TABLE`),
+    /// FD-backed `SYS_READ`/`SYS_WRITE`/`SYS_CLOSE`, `PROC_SYS_BRK` multi-PD demand paging,
+    /// `PROC_SYS_SPAWN`/`WAITPID`, `PROC_SYS_PIPE`/`DUP2`, `W^X` `PROC_SYS_MMAP`/`MUNMAP`,
+    /// `PROC_SYS_CAP_DROP`/`GET`, and `PROC_SYS_IPC_SEND`/`RECV`.
     pub fn handle_syscall<S: PageFrameSource>(
         &mut self,
         slot: usize,
@@ -1382,16 +2985,11 @@ impl ProcessTable {
         self.procs[slot].syscalls = self.procs[slot].syscalls.wrapping_add(1);
         let pid = self.procs[slot].pid;
         let cap_mask = self.procs[slot].cap_mask;
-        let cap_task_slot = (slot % crate::syscall::CAP_TABLE_TASKS) as u64;
 
-        // 1. Standard Cuttle contract syscalls (`0..SYS_MAX`), gated via `CapProof` in `dispatch_syscall`.
-        //    Save and restore `RUNTIME_CAP_TABLE[cap_task_slot]` on every exit path!
+        // 1. Standard Cuttle contract syscalls (`0..SYS_MAX`), gated via stateless `ExplicitCapTable`
+        //    (`dispatch_syscall_with_explicit_cap`) — ZERO reads or writes to `RUNTIME_CAP_TABLE`!
         if nr < SYS_MAX {
-            // `cap_task_slot` is always in range, so the read cannot fail. If it
-            // ever could, the value put back must be "no capabilities", not all.
-            let prev_cap = crate::syscall::get_task_cap_mask(cap_task_slot).unwrap_or(0);
-            let _ = crate::syscall::set_task_cap_mask(cap_task_slot, cap_mask);
-            let outcome = self.handle_std_syscall(
+            return self.handle_std_syscall(
                 slot,
                 nr,
                 a0,
@@ -1403,85 +3001,15 @@ impl ProcessTable {
                 tf,
                 pid,
                 cap_mask,
-                cap_task_slot,
                 monotonic_ns,
                 source,
             );
-            let _ = crate::syscall::set_task_cap_mask(cap_task_slot, prev_cap);
-            return outcome;
         }
 
-        // 2. Process-runtime extended syscalls (`64..=69`).
+        // 2. Process-runtime extended syscalls (`64..=77`).
         match nr {
             PROC_SYS_BRK => {
-                let heap_base = self.procs[slot].vm.heap_base_va();
-                let heap_max = self.procs[slot].vm.heap_max_va();
-                if a0 == 0 {
-                    tf.rax = self.procs[slot].vm.brk_va;
-                } else if a0 < heap_base || a0 > heap_max {
-                    tf.rax = (-PROC_ENOMEM) as u64;
-                } else {
-                    let needed_pages = ((a0 - heap_base + 4095) / 4096) as usize;
-                    let cur_pages = self.procs[slot].vm.heap_pages_mapped;
-                    let mut oom = false;
-                    if needed_pages > cur_pages {
-                        let mut p = cur_pages;
-                        while p < needed_pages {
-                            if let Some(pa) = source.alloc_zeroed_frame() {
-                                self.procs[slot].vm.heap_page_pa[p] = pa;
-                                let pte = pa | PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_NX;
-                                source.write_frame_u64_at(
-                                    self.procs[slot].vm.pt_pa,
-                                    PROC_HEAP_FIRST_PT + p,
-                                    pte,
-                                );
-                                self.procs[slot].vm.heap_pages_mapped = p + 1;
-                            } else {
-                                // Roll back every page mapped during this failed `PROC_SYS_BRK` call!
-                                let mut r = cur_pages;
-                                while r < p {
-                                    let r_pa = self.procs[slot].vm.heap_page_pa[r];
-                                    self.procs[slot].vm.heap_page_pa[r] = 0;
-                                    source.write_frame_u64_at(
-                                        self.procs[slot].vm.pt_pa,
-                                        PROC_HEAP_FIRST_PT + r,
-                                        0,
-                                    );
-                                    if r_pa != 0 {
-                                        source.free_zeroed_frame(r_pa);
-                                    }
-                                    r += 1;
-                                }
-                                self.procs[slot].vm.heap_pages_mapped = cur_pages;
-                                oom = true;
-                                break;
-                            }
-                            p += 1;
-                        }
-                    } else if needed_pages < cur_pages {
-                        let mut p = needed_pages;
-                        while p < cur_pages {
-                            let old_pa = self.procs[slot].vm.heap_page_pa[p];
-                            self.procs[slot].vm.heap_page_pa[p] = 0;
-                            source.write_frame_u64_at(
-                                self.procs[slot].vm.pt_pa,
-                                PROC_HEAP_FIRST_PT + p,
-                                0,
-                            );
-                            if old_pa != 0 {
-                                source.free_zeroed_frame(old_pa);
-                            }
-                            p += 1;
-                        }
-                        self.procs[slot].vm.heap_pages_mapped = needed_pages;
-                    }
-                    if oom {
-                        tf.rax = (-PROC_ENOMEM) as u64;
-                    } else {
-                        self.procs[slot].vm.brk_va = a0;
-                        tf.rax = a0;
-                    }
-                }
+                tf.rax = self.handle_brk(slot, a0, source);
             }
             PROC_SYS_IPC_SEND => {
                 if (cap_mask & SVC_CAP_IPC) == 0 {
@@ -1498,7 +3026,10 @@ impl ProcessTable {
                             tf.rax = (-11i64) as u64; // -EAGAIN
                         } else {
                             let mut payload = [0u8; PROC_IPC_MSG_MAX];
-                            if self.read_user_bytes(slot, ptr_va, &mut payload[..len], source).is_ok() {
+                            if self
+                                .read_user_bytes(slot, ptr_va, &mut payload[..len], source)
+                                .is_ok()
+                            {
                                 let q_idx = self.procs[dst_slot].inbox_len;
                                 self.procs[dst_slot].inbox[q_idx] = ProcIpcMsg {
                                     sender_pid: pid,
@@ -1592,6 +3123,36 @@ impl ProcessTable {
                     tf.rax = (-(Errno::EINVAL as i64)) as u64;
                 }
             }
+            PROC_SYS_SPAWN => {
+                tf.rax = self.handle_spawn(slot, pid, cap_mask, a0, a1, a2, a3, source);
+            }
+            PROC_SYS_WAITPID => {
+                return self.handle_waitpid(slot, pid, tf, a0, a1, a2, source);
+            }
+            PROC_SYS_PIPE => {
+                tf.rax = self.handle_pipe(slot, a0, source);
+            }
+            PROC_SYS_MMAP => {
+                tf.rax = self.handle_mmap(slot, a0, a1, a2, a3, source);
+            }
+            PROC_SYS_MUNMAP => {
+                tf.rax = self.handle_munmap(slot, a0, a1, source);
+            }
+            PROC_SYS_CAP_DROP => {
+                // Fail closed if caller attempts to add any bit it does not currently hold.
+                if (a0 & !self.procs[slot].cap_mask) != 0 {
+                    tf.rax = (-(Errno::EPERM as i64)) as u64;
+                } else {
+                    self.procs[slot].cap_mask = a0;
+                    tf.rax = 0;
+                }
+            }
+            PROC_SYS_CAP_GET => {
+                tf.rax = self.procs[slot].cap_mask;
+            }
+            PROC_SYS_DUP2 => {
+                tf.rax = self.handle_dup2(slot, a0, a1);
+            }
             _ => {
                 tf.rax = (-(Errno::ENOSYS as i64)) as u64;
             }
@@ -1614,7 +3175,6 @@ impl ProcessTable {
         mut tf: UserTrapFrame,
         pid: u32,
         cap_mask: u64,
-        cap_task_slot: u64,
         monotonic_ns: u64,
         source: &mut S,
     ) -> SyscallStepOutcome {
@@ -1637,6 +3197,8 @@ impl ProcessTable {
                 self.procs[slot].last_ipc_status =
                     u32::from_le_bytes([ipc_snap[8], ipc_snap[9], ipc_snap[10], ipc_snap[11]]);
             }
+            self.close_all_fds(slot);
+            self.orphan_children_of(pid);
             self.procs[slot].vm.release_all_frames(source);
             self.procs[slot].exit_code = code;
             self.procs[slot].state = ProcState::Exited;
@@ -1660,51 +3222,110 @@ impl ProcessTable {
             self.procs[slot].state = ProcState::Ready;
             return SyscallStepOutcome::Yielded;
         }
+        if nr == SYS_CLOSE {
+            match crate::syscall::check_explicit_cap(SYS_CLOSE, cap_mask) {
+                Ok(proof) => {
+                    proof.consume();
+                    crate::syscall::SYSCALL_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let res = usize::try_from(a0)
+                        .map_err(|_| Errno::EBADF as i64)
+                        .and_then(|fd| self.close_fd_inner(slot, fd));
+                    tf.rax = match res {
+                        Ok(()) => 0,
+                        Err(e) => (-e) as u64,
+                    };
+                }
+                Err(e) => tf.rax = (-(e as i64)) as u64,
+            }
+            self.procs[slot].trap_frame = tf;
+            return SyscallStepOutcome::Continue;
+        }
         if nr == SYS_WRITE {
-            match dispatch_syscall(cap_task_slot, cap_mask, SYS_WRITE, a0, 0, 0, a3, a4, a5) {
-                Ok(_) => {
-                    let fd = a0;
-                    if (fd == 1 || fd == 2) && a2 <= 4096 {
-                        let req_len = a2 as usize;
-                        let mut first_chunk = [0u8; PROC_STDOUT_CAP];
-                        let mut ptr_ok = true;
-                        let mut off = 0usize;
-                        let mut chk = [0u8; PROC_STDOUT_CAP];
-                        while off < req_len {
-                            let step = (req_len - off).min(PROC_STDOUT_CAP);
-                            let Some(va) = a1.checked_add(off as u64) else {
-                                ptr_ok = false;
-                                break;
-                            };
-                            if self.read_user_bytes(slot, va, &mut chk[..step], source).is_err() {
-                                ptr_ok = false;
-                                break;
-                            }
-                            if off == 0 {
-                                first_chunk[..step].copy_from_slice(&chk[..step]);
-                            }
-                            off += step;
-                        }
-                        if !ptr_ok {
-                            tf.rax = (-14i64) as u64; // -EFAULT
-                        } else if req_len == 0 {
-                            tf.rax = 0;
-                        } else {
-                            let avail =
-                                PROC_STDOUT_CAP.saturating_sub(self.procs[slot].stdout_len);
-                            if avail == 0 {
-                                tf.rax = (-28i64) as u64; // -ENOSPC (never silently discard!)
+            match crate::syscall::check_explicit_cap(SYS_WRITE, cap_mask) {
+                Ok(proof) => {
+                    proof.consume();
+                    crate::syscall::SYSCALL_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    crate::syscall::SYS_WRITE_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let fd_opt = usize::try_from(a0).ok().filter(|&f| f < MAX_PROC_FDS);
+                    match fd_opt.map(|f| self.procs[slot].fd_table[f]) {
+                        Some(FdEntry::Stdout) => {
+                            if a2 <= 4096 {
+                                let req_len = a2 as usize;
+                                let mut first_chunk = [0u8; PROC_STDOUT_CAP];
+                                let mut ptr_ok = true;
+                                let mut off = 0usize;
+                                let mut chk = [0u8; PROC_STDOUT_CAP];
+                                while off < req_len {
+                                    let step = (req_len - off).min(PROC_STDOUT_CAP);
+                                    let Some(va) = a1.checked_add(off as u64) else {
+                                        ptr_ok = false;
+                                        break;
+                                    };
+                                    if self
+                                        .read_user_bytes(slot, va, &mut chk[..step], source)
+                                        .is_err()
+                                    {
+                                        ptr_ok = false;
+                                        break;
+                                    }
+                                    if off == 0 {
+                                        first_chunk[..step].copy_from_slice(&chk[..step]);
+                                    }
+                                    off += step;
+                                }
+                                if !ptr_ok {
+                                    tf.rax = (-14i64) as u64; // -EFAULT
+                                } else if req_len == 0 {
+                                    tf.rax = 0;
+                                } else {
+                                    let avail = PROC_STDOUT_CAP
+                                        .saturating_sub(self.procs[slot].stdout_len);
+                                    if avail == 0 {
+                                        tf.rax = (-28i64) as u64; // -ENOSPC (never silently discard!)
+                                    } else {
+                                        let copy_n = req_len.min(avail);
+                                        let cur = self.procs[slot].stdout_len;
+                                        self.procs[slot].stdout_buf[cur..cur + copy_n]
+                                            .copy_from_slice(&first_chunk[..copy_n]);
+                                        self.procs[slot].stdout_len += copy_n;
+                                        tf.rax = copy_n as u64;
+                                    }
+                                }
                             } else {
-                                let copy_n = req_len.min(avail);
-                                let cur = self.procs[slot].stdout_len;
-                                self.procs[slot].stdout_buf[cur..cur + copy_n]
-                                    .copy_from_slice(&first_chunk[..copy_n]);
-                                self.procs[slot].stdout_len += copy_n;
-                                tf.rax = copy_n as u64;
+                                tf.rax = (-(Errno::EINVAL as i64)) as u64;
                             }
                         }
-                    } else {
-                        tf.rax = (-(Errno::EINVAL as i64)) as u64;
+                        Some(FdEntry::PipeWrite(pidx)) => {
+                            let idx = pidx as usize;
+                            if a2 > PIPE_BUF_BYTES as u64 {
+                                tf.rax = (-(Errno::EINVAL as i64)) as u64;
+                            } else if idx >= MAX_PIPES || !self.pipes[idx].in_use {
+                                tf.rax = (-(Errno::EBADF as i64)) as u64;
+                            } else {
+                                let req_len = a2 as usize;
+                                // Validate full user read range first without allocating a 4 KiB stack array.
+                                let mut tmp = Vec::new();
+                                if tmp.try_reserve_exact(req_len).is_err() {
+                                    tf.rax = (-PROC_ENOMEM) as u64;
+                                } else {
+                                    tmp.resize(req_len, 0u8);
+                                    if self.read_user_bytes(slot, a1, &mut tmp, source).is_err() {
+                                        tf.rax = (-(Errno::EFAULT as i64)) as u64;
+                                    } else {
+                                        match self.pipes[idx].write_bytes(&tmp) {
+                                            Ok(n) => tf.rax = n as u64,
+                                            Err(e) => tf.rax = (-e) as u64,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            tf.rax = (-(Errno::EBADF as i64)) as u64;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1715,30 +3336,71 @@ impl ProcessTable {
             return SyscallStepOutcome::Continue;
         }
         if nr == SYS_READ {
-            match dispatch_syscall(cap_task_slot, cap_mask, SYS_READ, a0, 0, 0, a3, a4, a5) {
-                Ok(_) => {
-                    if a0 == 0 && self.procs[slot].inbox_len > 0 {
-                        let msg = self.procs[slot].inbox[0];
-                        if (a2 as usize) < msg.len {
-                            tf.rax = (-90i64) as u64; // -EMSGSIZE (never silently truncate!)
-                        } else if self
-                            .write_user_bytes(slot, a1, &msg.data[..msg.len], source)
-                            .is_ok()
-                        {
-                            let rem = self.procs[slot].inbox_len - 1;
-                            let mut m = 0usize;
-                            while m < rem {
-                                self.procs[slot].inbox[m] = self.procs[slot].inbox[m + 1];
-                                m += 1;
+            match crate::syscall::check_explicit_cap(SYS_READ, cap_mask) {
+                Ok(proof) => {
+                    proof.consume();
+                    crate::syscall::SYSCALL_COUNT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let fd_opt = usize::try_from(a0).ok().filter(|&f| f < MAX_PROC_FDS);
+                    match fd_opt.map(|f| self.procs[slot].fd_table[f]) {
+                        Some(FdEntry::Stdin) => {
+                            if self.procs[slot].inbox_len > 0 {
+                                let msg = self.procs[slot].inbox[0];
+                                if (a2 as usize) < msg.len {
+                                    tf.rax = (-90i64) as u64; // -EMSGSIZE (never silently truncate!)
+                                } else if self
+                                    .write_user_bytes(slot, a1, &msg.data[..msg.len], source)
+                                    .is_ok()
+                                {
+                                    let rem = self.procs[slot].inbox_len - 1;
+                                    let mut m = 0usize;
+                                    while m < rem {
+                                        self.procs[slot].inbox[m] = self.procs[slot].inbox[m + 1];
+                                        m += 1;
+                                    }
+                                    self.procs[slot].inbox[rem] = ProcIpcMsg::empty();
+                                    self.procs[slot].inbox_len = rem;
+                                    tf.rax = msg.len as u64;
+                                } else {
+                                    tf.rax = (-14i64) as u64; // -EFAULT
+                                }
+                            } else {
+                                tf.rax = 0;
                             }
-                            self.procs[slot].inbox[rem] = ProcIpcMsg::empty();
-                            self.procs[slot].inbox_len = rem;
-                            tf.rax = msg.len as u64;
-                        } else {
-                            tf.rax = (-14i64) as u64; // -EFAULT
                         }
-                    } else {
-                        tf.rax = 0;
+                        Some(FdEntry::PipeRead(pidx)) => {
+                            let idx = pidx as usize;
+                            if idx >= MAX_PIPES || !self.pipes[idx].in_use {
+                                tf.rax = (-(Errno::EBADF as i64)) as u64;
+                            } else {
+                                let req_len = (a2 as usize).min(PIPE_BUF_BYTES);
+                                let mut tmp = Vec::new();
+                                if tmp.try_reserve_exact(req_len).is_err() {
+                                    tf.rax = (-PROC_ENOMEM) as u64;
+                                } else {
+                                    tmp.resize(req_len, 0u8);
+                                    match self.pipes[idx].peek_bytes(&mut tmp) {
+                                        Ok(0) => tf.rax = 0, // EOF or 0-byte read
+                                        Ok(n) => {
+                                            if self
+                                                .write_user_bytes(slot, a1, &tmp[..n], source)
+                                                .is_ok()
+                                            {
+                                                self.pipes[idx].consume(n);
+                                                tf.rax = n as u64;
+                                            } else {
+                                                // Leave pipe bytes unconsumed on `-EFAULT`!
+                                                tf.rax = (-(Errno::EFAULT as i64)) as u64;
+                                            }
+                                        }
+                                        Err(e) => tf.rax = (-e) as u64,
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            tf.rax = (-(Errno::EBADF as i64)) as u64;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1749,7 +3411,7 @@ impl ProcessTable {
             return SyscallStepOutcome::Continue;
         }
 
-        match dispatch_syscall(cap_task_slot, cap_mask, nr, a0, a1, a2, a3, a4, a5) {
+        match dispatch_syscall_with_explicit_cap(cap_mask, nr, a0, a1, a2, a3, a4, a5) {
             Ok(v) => tf.rax = v,
             Err(e) => tf.rax = (-(e as i64)) as u64,
         }
@@ -1790,6 +3452,15 @@ pub enum ElfProgramKind {
         /// Unique 64-bit canary loaded into `XMM0` and `[fs:0]` (`.data` TLS slot) before yielding.
         token: u64,
     },
+    /// Ring-3 child worker spawned by [`ElfProgramKind::EnterpriseParentSuite`]: reads `"CTTL"`
+    /// from inherited pipe `fd 0`, writes `"OK64"` to inherited pipe `fd 1`, verifies
+    /// `PROC_SYS_CAP_GET == 0`, and exits with code `37`.
+    EnterpriseChildWorker,
+    /// Ring-3 enterprise syscall integration test exercising `PROC_SYS_MMAP` (`W^X` refusal + RW
+    /// map/read/write + `PROC_SYS_MUNMAP`), `PROC_SYS_PIPE` + `PROC_SYS_DUP2` + `PROC_SYS_SPAWN`
+    /// (with attenuated caps and `SPAWN_INHERIT_FDS`), blocking `PROC_SYS_WAITPID`, pipe EOF after
+    /// child exit, `PROC_SYS_CAP_DROP`/`GET` + escalation refusal, exiting with code `88`.
+    EnterpriseParentSuite,
 }
 
 /// Synthesize a valid 64-bit x86-64 multi-segment `ET_DYN` ELF64 image (`<= 2048` file bytes,
@@ -2074,6 +3745,410 @@ pub fn build_elf64_program(
                 text[br + 1] = ((fail_pos as isize) - ((br + 2) as isize)) as i8 as u8;
             }
         }
+        ElfProgramKind::EnterpriseChildWorker => {
+            // 1. `r12 = 0x3020` (`.data` scratch buffer).
+            let disp_buf = (0x2020i32 - ((c + 7) as i32)).to_le_bytes();
+            text[c..c + 7].copy_from_slice(&[
+                0x4C, 0x8D, 0x25, disp_buf[0], disp_buf[1], disp_buf[2], disp_buf[3],
+            ]);
+            c += 7;
+
+            let mut fail_jmps = [0usize; 4];
+            let mut n_fails = 0usize;
+
+            // 2. Read 4 bytes from inherited pipe `fd 0` (`SYS_READ = 6`), yielding on `-EAGAIN (-11)`.
+            let retry_pos = c;
+            text[c..c + 20].copy_from_slice(&[
+                0x31, 0xFF,                   // xor edi, edi (fd 0)
+                0x4C, 0x89, 0xE6,             // mov rsi, r12
+                0xBA, 0x04, 0x00, 0x00, 0x00, // mov edx, 4
+                0xB8, 0x06, 0x00, 0x00, 0x00, // mov eax, 6 (SYS_READ)
+                0x0F, 0x05,                   // syscall
+                0x48, 0x83, 0xF8,             // cmp rax, -11 (imm8 follows)
+            ]);
+            c += 20;
+            text[c] = 0xF5; // -11i8
+            c += 1;
+            let rel_back = (retry_pos as isize - (c + 11) as isize) as i8;
+            text[c..c + 11].copy_from_slice(&[
+                0x75, 0x09,                   // jne +9 (check_read)
+                0xB8, 0x0A, 0x00, 0x00, 0x00, // mov eax, 10 (SYS_YIELD)
+                0x0F, 0x05,                   // syscall
+                0xEB, rel_back as u8,         // jmp retry_pos
+            ]);
+            c += 11;
+
+            // 3. Verify `rax == 4` and `[r12] == "CTTL"`.
+            text[c..c + 16].copy_from_slice(&[
+                0x48, 0x83, 0xF8, 0x04, // cmp rax, 4
+                0x74, 0x0A,             // je +10
+                0xBF, 121, 0, 0, 0,     // mov edi, 121
+                0xE9, 0, 0, 0, 0,       // jmp fail_exit (patched)
+            ]);
+            fail_jmps[n_fails] = c + 12;
+            n_fails += 1;
+            c += 16;
+
+            text[c..c + 20].copy_from_slice(&[
+                0x41, 0x81, 0x3C, 0x24, b'C', b'T', b'T', b'L', // cmp dword ptr [r12], "CTTL"
+                0x74, 0x0A,                                     // je +10
+                0xBF, 122, 0, 0, 0,                             // mov edi, 122
+                0xE9, 0, 0, 0, 0,                               // jmp fail_exit
+            ]);
+            fail_jmps[n_fails] = c + 16;
+            n_fails += 1;
+            c += 20;
+
+            // 4. Write `"OK64"` to inherited pipe `fd 1` (`SYS_WRITE = 1`).
+            text[c..c + 31].copy_from_slice(&[
+                0x41, 0xC7, 0x44, 0x24, 0x04, b'O', b'K', b'6', b'4', // mov dword [r12+4], "OK64"
+                0xBF, 0x01, 0x00, 0x00, 0x00,                         // mov edi, 1 (fd 1)
+                0x49, 0x8D, 0x74, 0x24, 0x04,                         // lea rsi, [r12+4]
+                0xBA, 0x04, 0x00, 0x00, 0x00,                         // mov edx, 4
+                0xB8, 0x01, 0x00, 0x00, 0x00,                         // mov eax, 1 (SYS_WRITE)
+                0x0F, 0x05,                                           // syscall
+            ]);
+            c += 31;
+            text[c..c + 16].copy_from_slice(&[
+                0x48, 0x83, 0xF8, 0x04, // cmp rax, 4
+                0x74, 0x0A,             // je +10
+                0xBF, 123, 0, 0, 0,     // mov edi, 123
+                0xE9, 0, 0, 0, 0,       // jmp fail_exit
+            ]);
+            fail_jmps[n_fails] = c + 12;
+            n_fails += 1;
+            c += 16;
+
+            // 5. Verify attenuated `PROC_SYS_CAP_GET (76) == 0`.
+            text[c..c + 22].copy_from_slice(&[
+                0xB8, 76, 0, 0, 0,  // mov eax, 76 (PROC_SYS_CAP_GET)
+                0x0F, 0x05,         // syscall
+                0x48, 0x85, 0xC0,   // test rax, rax
+                0x74, 0x0A,         // je +10
+                0xBF, 124, 0, 0, 0, // mov edi, 124
+                0xE9, 0, 0, 0, 0,   // jmp fail_exit
+            ]);
+            fail_jmps[n_fails] = c + 18;
+            n_fails += 1;
+            c += 22;
+
+            // 6. Success: `SYS_EXIT(37)`.
+            text[c..c + 5].copy_from_slice(&[0xBF, 37, 0, 0, 0]);
+            c += 5;
+            let fail_exit = c;
+            text[c..c + 4].copy_from_slice(&[0x31, 0xC0, 0x0F, 0x05]); // xor eax, eax; syscall
+
+            let mut k = 0usize;
+            while k < n_fails {
+                let p = fail_jmps[k];
+                let disp = ((fail_exit as isize) - ((p + 4) as isize)) as i32;
+                text[p..p + 4].copy_from_slice(&disp.to_le_bytes());
+                k += 1;
+            }
+        }
+        ElfProgramKind::EnterpriseParentSuite => {
+            let mut fail_jmps = [0usize; 24];
+            let mut n_fails = 0usize;
+            let emit = |buf: &mut [u8], pos: &mut usize, bytes: &[u8]| {
+                if *pos + bytes.len() <= buf.len() {
+                    buf[*pos..*pos + bytes.len()].copy_from_slice(bytes);
+                    *pos += bytes.len();
+                }
+            };
+            let mut emit_fail_unless =
+                |buf: &mut [u8], pos: &mut usize, ok_jcc: u8, code: u8| {
+                    if *pos + 12 <= buf.len() && n_fails < fail_jmps.len() {
+                        buf[*pos] = ok_jcc;
+                        buf[*pos + 1] = 0x0A; // skip mov edi (5B) + jmp rel32 (5B)
+                        buf[*pos + 2..*pos + 7].copy_from_slice(&[0xBF, code, 0, 0, 0]);
+                        buf[*pos + 7..*pos + 12].copy_from_slice(&[0xE9, 0, 0, 0, 0]);
+                        fail_jmps[n_fails] = *pos + 8;
+                        n_fails += 1;
+                        *pos += 12;
+                    }
+                };
+
+            // Prologue: `r12 = rdi` (child ELF at `ipc_page_va`), `rbx = 0x3020` (`.data` scratch).
+            emit(text, &mut c, &[0x49, 0x89, 0xFC]); // mov r12, rdi
+            let disp_scratch = (0x2020i32 - ((c + 7) as i32)).to_le_bytes();
+            emit(
+                text,
+                &mut c,
+                &[0x48, 0x8D, 0x1D, disp_scratch[0], disp_scratch[1], disp_scratch[2], disp_scratch[3]],
+            ); // lea rbx, [rip -> 0x3020]
+
+            // Step 1: `mmap(0, 4096, PROT_READ|PROT_WRITE|PROT_EXEC=7, MAP_PRIVATE|MAP_ANONYMOUS=0x22)` -> `-EPERM (-1)`.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x31, 0xFF,                         // xor edi, edi
+                    0xBE, 0x00, 0x10, 0x00, 0x00,       // mov esi, 4096
+                    0xBA, 0x07, 0x00, 0x00, 0x00,       // mov edx, 7 (R|W|X)
+                    0x41, 0xBA, 0x22, 0x00, 0x00, 0x00, // mov r10d, 0x22 (PRIVATE|ANON)
+                    0xB8, 73, 0, 0, 0,                  // mov eax, 73 (PROC_SYS_MMAP)
+                    0x0F, 0x05,                         // syscall
+                    0x48, 0x83, 0xF8, 0xFF,             // cmp rax, -1
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 101); // je ok
+
+            // Step 2: `mmap(0, 8192, PROT_READ|PROT_WRITE=3, 0x22)` -> valid VA; write+read both pages; `munmap`.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x31, 0xFF,                         // xor edi, edi
+                    0xBE, 0x00, 0x20, 0x00, 0x00,       // mov esi, 8192
+                    0xBA, 0x03, 0x00, 0x00, 0x00,       // mov edx, 3 (R|W)
+                    0x41, 0xBA, 0x22, 0x00, 0x00, 0x00, // mov r10d, 0x22
+                    0xB8, 73, 0, 0, 0,                  // mov eax, 73
+                    0x0F, 0x05,                         // syscall
+                    0x48, 0x85, 0xC0,                   // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x7F, 102); // jg ok (> 0)
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x49, 0x89, 0xC5,                                                 // mov r13, rax
+                    0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0xFE, 0xCA,       // movabs rax, 0xCAFE_BEEF_1234_5678
+                    0x49, 0x89, 0x45, 0x00,                                           // mov [r13+0], rax
+                    0x49, 0x89, 0x85, 0x00, 0x10, 0x00, 0x00,                         // mov [r13+0x1000], rax
+                    0x49, 0x39, 0x45, 0x00,                                           // cmp [r13+0], rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 103); // je ok
+            emit(text, &mut c, &[0x49, 0x39, 0x85, 0x00, 0x10, 0x00, 0x00]); // cmp [r13+0x1000], rax
+            emit_fail_unless(text, &mut c, 0x74, 103); // je ok
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x4C, 0x89, 0xEF,                   // mov rdi, r13
+                    0xBE, 0x00, 0x20, 0x00, 0x00,       // mov esi, 8192
+                    0xB8, 74, 0, 0, 0,                  // mov eax, 74 (PROC_SYS_MUNMAP)
+                    0x0F, 0x05,                         // syscall
+                    0x48, 0x85, 0xC0,                   // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 104); // je ok
+
+            // Step 3: `pipe(rbx)` (pipe A) + `pipe(rbx+8)` (pipe B) + `dup2` + write `"CTTL"` + `spawn`.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x48, 0x89, 0xDF,       // mov rdi, rbx
+                    0xB8, 72, 0, 0, 0,      // mov eax, 72 (PROC_SYS_PIPE)
+                    0x0F, 0x05,             // syscall
+                    0x48, 0x85, 0xC0,       // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 105);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x44, 0x8B, 0x2B,             // mov r13d, [rbx]   (rdA)
+                    0x44, 0x8B, 0x73, 0x04,       // mov r14d, [rbx+4] (wrA)
+                    0x48, 0x8D, 0x7B, 0x08,       // lea rdi, [rbx+8]
+                    0xB8, 72, 0, 0, 0,            // mov eax, 72 (PROC_SYS_PIPE)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x85, 0xC0,             // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 106);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x44, 0x8B, 0x7B, 0x08,       // mov r15d, [rbx+8] (rdB; wrB stays at [rbx+0x0C])
+                    0x44, 0x89, 0xEF,             // mov edi, r13d (rdA)
+                    0x31, 0xF6,                   // xor esi, esi  (fd 0)
+                    0xB8, 77, 0, 0, 0,            // mov eax, 77 (PROC_SYS_DUP2)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x85, 0xC0,             // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 107);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x8B, 0x7B, 0x0C,             // mov edi, [rbx+0x0C] (wrB)
+                    0xBE, 0x01, 0x00, 0x00, 0x00, // mov esi, 1          (fd 1)
+                    0xB8, 77, 0, 0, 0,            // mov eax, 77 (PROC_SYS_DUP2)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x83, 0xF8, 0x01,       // cmp rax, 1
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 108);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0xC7, 0x43, 0x14, b'C', b'T', b'T', b'L', // mov dword [rbx+0x14], "CTTL"
+                    0x44, 0x89, 0xF7,                         // mov edi, r14d (wrA)
+                    0x48, 0x8D, 0x73, 0x14,                   // lea rsi, [rbx+0x14]
+                    0xBA, 0x04, 0x00, 0x00, 0x00,             // mov edx, 4
+                    0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1 (SYS_WRITE)
+                    0x0F, 0x05,                               // syscall
+                    0x48, 0x83, 0xF8, 0x04,                   // cmp rax, 4
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 109);
+
+            // `PROC_SYS_SPAWN(r12, 0x680, 0, SPAWN_INHERIT_FDS=1)` -> `child_pid >= 100`.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x4C, 0x89, 0xE7,                   // mov rdi, r12
+                    0xBE, 0x80, 0x06, 0x00, 0x00,       // mov esi, 0x680
+                    0x31, 0xD2,                         // xor edx, edx (attenuated child caps = 0!)
+                    0x41, 0xBA, 0x01, 0x00, 0x00, 0x00, // mov r10d, 1 (SPAWN_INHERIT_FDS)
+                    0xB8, 70, 0, 0, 0,                  // mov eax, 70 (PROC_SYS_SPAWN)
+                    0x0F, 0x05,                         // syscall
+                    0x48, 0x83, 0xF8, 100,              // cmp rax, 100
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x7D, 110); // jge ok (signed!)
+            emit(text, &mut c, &[0x48, 0x89, 0xC5]); // mov rbp, rax (child_pid)
+
+            // Close parent's pipe ends except `r15d` (`rdB`): wrA, wrB, fd1, rdA, fd0.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x44, 0x89, 0xF7, 0xB8, 7, 0, 0, 0, 0x0F, 0x05, // close(r14d)
+                    0x8B, 0x7B, 0x0C, 0xB8, 7, 0, 0, 0, 0x0F, 0x05, // close([rbx+0x0C])
+                    0xBF, 1, 0, 0, 0, 0xB8, 7, 0, 0, 0, 0x0F, 0x05, // close(1)
+                    0x44, 0x89, 0xEF, 0xB8, 7, 0, 0, 0, 0x0F, 0x05, // close(r13d)
+                    0x31, 0xFF, 0xB8, 7, 0, 0, 0, 0x0F, 0x05,       // close(0)
+                ],
+            );
+
+            // Step 4: blocking `PROC_SYS_WAITPID(rbp, rbx+0x10, 0)` -> reaps child & verifies exit 37 (`0x2500`).
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x48, 0x89, 0xEF,       // mov rdi, rbp
+                    0x48, 0x8D, 0x73, 0x10, // lea rsi, [rbx+0x10]
+                    0x31, 0xD2,             // xor edx, edx (blocking wait!)
+                    0xB8, 71, 0, 0, 0,      // mov eax, 71 (PROC_SYS_WAITPID)
+                    0x0F, 0x05,             // syscall
+                    0x48, 0x39, 0xE8,       // cmp rax, rbp
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 111);
+            emit(text, &mut c, &[0x81, 0x7B, 0x10, 0x00, 0x25, 0x00, 0x00]); // cmp dword [rbx+0x10], 37<<8
+            emit_fail_unless(text, &mut c, 0x74, 112);
+
+            // Step 5: read `"OK64"` from `rdB`, verify EOF (`0`), and close `rdB`.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x44, 0x89, 0xFF,             // mov edi, r15d (rdB)
+                    0x48, 0x8D, 0x73, 0x18,       // lea rsi, [rbx+0x18]
+                    0xBA, 0x04, 0x00, 0x00, 0x00, // mov edx, 4
+                    0xB8, 0x06, 0x00, 0x00, 0x00, // mov eax, 6 (SYS_READ)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x83, 0xF8, 0x04,       // cmp rax, 4
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 113);
+            emit(text, &mut c, &[0x81, 0x7B, 0x18, b'O', b'K', b'6', b'4']); // cmp dword [rbx+0x18], "OK64"
+            emit_fail_unless(text, &mut c, 0x74, 114);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x44, 0x89, 0xFF,             // mov edi, r15d
+                    0x48, 0x8D, 0x73, 0x18,       // lea rsi, [rbx+0x18]
+                    0xBA, 0x04, 0x00, 0x00, 0x00, // mov edx, 4
+                    0xB8, 0x06, 0x00, 0x00, 0x00, // mov eax, 6 (SYS_READ -> EOF)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x85, 0xC0,             // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 115);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x44, 0x89, 0xFF,  // mov edi, r15d
+                    0xB8, 7, 0, 0, 0,  // mov eax, 7 (SYS_CLOSE)
+                    0x0F, 0x05,        // syscall
+                    0x48, 0x85, 0xC0,  // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 116);
+
+            // Step 6: `cap_drop(0)` -> `cap_get() == 0` -> escalation `cap_drop(SVC_CAP_EXEC)` `-EPERM` -> post-drop `spawn` `-EPERM`.
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x31, 0xFF,         // xor edi, edi
+                    0xB8, 75, 0, 0, 0,  // mov eax, 75 (PROC_SYS_CAP_DROP)
+                    0x0F, 0x05,         // syscall
+                    0x48, 0x85, 0xC0,   // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 117);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0xB8, 76, 0, 0, 0, // mov eax, 76 (PROC_SYS_CAP_GET)
+                    0x0F, 0x05,        // syscall
+                    0x48, 0x85, 0xC0,  // test rax, rax
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 118);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0xBF, 0x00, 0x02, 0x00, 0x00, // mov edi, 0x200 (SVC_CAP_EXEC)
+                    0xB8, 75, 0, 0, 0,            // mov eax, 75 (PROC_SYS_CAP_DROP escalation)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x83, 0xF8, 0xFF,       // cmp rax, -1 (-EPERM)
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 119);
+            emit(
+                text,
+                &mut c,
+                &[
+                    0x4C, 0x89, 0xE7,             // mov rdi, r12
+                    0xBE, 0x80, 0x06, 0x00, 0x00, // mov esi, 0x680
+                    0x31, 0xD2,                   // xor edx, edx
+                    0x45, 0x31, 0xD2,             // xor r10d, r10d
+                    0xB8, 70, 0, 0, 0,            // mov eax, 70 (PROC_SYS_SPAWN after drop!)
+                    0x0F, 0x05,                   // syscall
+                    0x48, 0x83, 0xF8, 0xFF,       // cmp rax, -1 (-EPERM)
+                ],
+            );
+            emit_fail_unless(text, &mut c, 0x74, 120);
+
+            // Step 7: Success -> `SYS_EXIT(88)`.
+            emit(text, &mut c, &[0xBF, 88, 0, 0, 0]);
+            let fail_exit = c;
+            emit(text, &mut c, &[0x31, 0xC0, 0x0F, 0x05]); // xor eax, eax; syscall
+
+            let mut k = 0usize;
+            while k < n_fails {
+                let p = fail_jmps[k];
+                let disp = ((fail_exit as isize) - ((p + 4) as isize)) as i32;
+                text[p..p + 4].copy_from_slice(&disp.to_le_bytes());
+                k += 1;
+            }
+        }
     }
 
     0x680
@@ -2217,6 +4292,8 @@ mod tests {
     struct HostFrameArena {
         pmm: PhysFrameManager<64>,
         mem: BTreeMap<u64, [u8; 4096]>,
+        track_reserve: bool,
+        reclaim_calls: usize,
     }
 
     impl HostFrameArena {
@@ -2234,7 +4311,15 @@ mod tests {
             Self {
                 pmm,
                 mem: BTreeMap::new(),
+                track_reserve: false,
+                reclaim_calls: 0,
             }
+        }
+
+        fn new_with_reserve(frames: usize) -> Self {
+            let mut a = Self::new(frames);
+            a.track_reserve = true;
+            a
         }
 
         fn allocated_count(&self) -> usize {
@@ -2267,6 +4352,19 @@ mod tests {
         fn write_frame_bytes(&mut self, pa: u64, offset: usize, data: &[u8]) {
             let page = self.mem.get_mut(&pa).expect("write to unallocated frame");
             page[offset..offset + data.len()].copy_from_slice(data);
+        }
+
+        fn free_frames_hint(&self) -> Option<usize> {
+            if self.track_reserve {
+                Some(self.pmm.stats().free_frames)
+            } else {
+                None
+            }
+        }
+
+        fn try_reclaim_on_oom(&mut self) -> usize {
+            self.reclaim_calls += 1;
+            0
         }
     }
 
@@ -2509,7 +4607,7 @@ mod tests {
         assert_eq!(svc, ServiceId::Http);
         assert_eq!(caps, CAP_ALL | SVC_CAP_IPC);
         assert_ne!(next_seed, 0x1111);
-        assert_eq!(aff, 0xFF);
+        assert_eq!(aff, u32::MAX);
 
         // 5. Clean `SYS_EXIT(42)` on process B reclaims remaining 16 frames -> 0 leaked frames!
         tf_b = table.procs[slot_b].trap_frame;
@@ -2797,7 +4895,7 @@ mod tests {
             used_before_brk,
             "failed PROC_SYS_BRK leaked physical frames"
         );
-        assert_eq!(table.procs[slot_a].vm.heap_page_pa[0], 0);
+        assert_eq!(table.procs[slot_a].vm.heap_page_pa(0), 0);
         assert_eq!(
             arena.read_frame_u64_at(table.procs[slot_a].vm.pt_pa, PROC_HEAP_FIRST_PT),
             0,
@@ -2847,6 +4945,518 @@ mod tests {
 
         // 3. Out-of-bounds `slot` passed to `handle_syscall` must not panic.
         let _ = table.handle_syscall(999, tf_recv, 0, 2_003, &mut arena);
+    }
+
+    #[test]
+    fn low2_handle_syscall_ignores_poisoned_runtime_cap_table_across_colliding_64_proc_slots() {
+        extern crate std;
+        use crate::syscall::{get_task_cap_mask, set_task_cap_mask, SYS_OPEN};
+
+        // Dedicated slot 31 (`31 % 32 == 31` and `63 % 32 == 31` collide in the old 32-slot table!).
+        let cap_slot = 31u64;
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = set_task_cap_mask(self.0, u64::MAX);
+            }
+        }
+        let _restore = Restore(cap_slot);
+
+        let mut arena = HostFrameArena::new(2048);
+        let mut table = ProcessTable::new();
+        let mut elf = [0u8; 2048];
+        let n = build_elf64_program(ElfProgramKind::CpuBoundWorker { iterations: 2 }, 1, &mut elf);
+
+        // Fill all 64 slots so slot 31 gets `FS_BYPASS` and colliding slot 63 gets `0`!
+        for s in 0..MAX_PROCS {
+            let caps = if s == 31 {
+                cuttle_contracts::caps::FS_BYPASS
+            } else {
+                0
+            };
+            let (_pid, got_slot) = table
+                .spawn_elf64(&elf[..n], caps, s as u64, None, &mut arena)
+                .expect("spawn 64 procs");
+            assert_eq!(got_slot, s);
+        }
+
+        // Poison RUNTIME_CAP_TABLE[31] = 0: slot 31 (with FS_BYPASS) MUST still pass cap gate -> ENOENT!
+        set_task_cap_mask(cap_slot, 0).unwrap();
+        let mut tf31 = table.procs[31].trap_frame;
+        tf31.rax = SYS_OPEN;
+        tf31.rdi = 0x1000;
+        tf31.rsi = 4;
+        let _ = table.handle_syscall(31, tf31, 0, 100, &mut arena);
+        assert_eq!(
+            table.procs[31].trap_frame.rax,
+            (-(Errno::ENOENT as i64)) as u64,
+            "slot 31 with FS_BYPASS must not be blocked by RUNTIME_CAP_TABLE[31] == 0"
+        );
+        assert_eq!(get_task_cap_mask(cap_slot), Ok(0));
+
+        // Poison RUNTIME_CAP_TABLE[31] = u64::MAX: colliding slot 63 (with cap=0) MUST fail with -EPERM!
+        set_task_cap_mask(cap_slot, u64::MAX).unwrap();
+        let mut tf63 = table.procs[63].trap_frame;
+        tf63.rax = SYS_OPEN;
+        tf63.rdi = 0x1000;
+        tf63.rsi = 4;
+        let _ = table.handle_syscall(63, tf63, 15, 101, &mut arena);
+        assert_eq!(
+            table.procs[63].trap_frame.rax,
+            (-(Errno::EPERM as i64)) as u64,
+            "colliding slot 63 with cap=0 must be refused even when RUNTIME_CAP_TABLE[31] == u64::MAX"
+        );
+        assert_eq!(get_task_cap_mask(cap_slot), Ok(u64::MAX));
+
+        // Multi-threaded cross-CPU stress on colliding slots 0 & 32 across independent ProcessTables:
+        set_task_cap_mask(cap_slot, 0x1357_9BDF_2468_ACE0).unwrap();
+        let mut handles = std::vec::Vec::new();
+        for t in 0..4usize {
+            let elf_copy = elf;
+            handles.push(std::thread::spawn(move || {
+                let mut local_arena = HostFrameArena::new(128);
+                let mut local_table = ProcessTable::new();
+                let caps = if (t % 2) == 0 {
+                    cuttle_contracts::caps::FS_BYPASS
+                } else {
+                    0
+                };
+                let (_pid, slot) = local_table
+                    .spawn_elf64(&elf_copy[..n], caps, t as u64, None, &mut local_arena)
+                    .unwrap();
+                for iter in 0..500u64 {
+                    let mut tf = local_table.procs[slot].trap_frame;
+                    tf.rax = SYS_OPEN;
+                    tf.rdi = 0x1000;
+                    tf.rsi = 4;
+                    let _ = local_table.handle_syscall(slot, tf, (t as u8) + 8, iter, &mut local_arena);
+                    let expected = if (t % 2) == 0 {
+                        (-(Errno::ENOENT as i64)) as u64
+                    } else {
+                        (-(Errno::EPERM as i64)) as u64
+                    };
+                    assert_eq!(local_table.procs[slot].trap_frame.rax, expected);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+        assert_eq!(
+            get_task_cap_mask(cap_slot),
+            Ok(0x1357_9BDF_2468_ACE0),
+            "concurrent handle_syscall calls must never touch RUNTIME_CAP_TABLE"
+        );
+    }
+
+    #[test]
+    fn scale_64_concurrent_processes_and_32_cpu_affinity_masks() {
+        let mut arena = HostFrameArena::new(2048);
+        let mut table = ProcessTable::new();
+        let mut elf = [0u8; 2048];
+        let n = build_elf64_program(ElfProgramKind::CpuBoundWorker { iterations: 2 }, 5, &mut elf);
+
+        // Spawn all 64 simultaneous Ring-3 processes (PML4 slots 96..160).
+        let mut slots = alloc::vec::Vec::new();
+        for i in 0..MAX_PROCS {
+            let (_pid, slot) = table
+                .spawn_elf64(&elf[..n], CAP_ALL, i as u64, None, &mut arena)
+                .expect("64 concurrent processes must spawn");
+            assert_eq!(table.procs[slot].vm.pml4_slot(), PROC_PML4_BASE_SLOT + i);
+            assert!(table.procs[slot].vm.pml4_slot() < 256);
+            slots.push(slot);
+        }
+        assert_eq!(
+            table.spawn_elf64(&elf[..n], CAP_ALL, 99, None, &mut arena),
+            Err(ProcError::ProcessTableFull)
+        );
+
+        // Verify 32-CPU affinity masks (CPU 0, CPU 15, CPU 31) and reject cpu_id >= 32!
+        table.procs[slots[0]].cpu_affinity_mask = 1u32 << 31;
+        table.procs[slots[1]].cpu_affinity_mask = 1u32 << 15;
+        for &s in &slots[2..] {
+            table.procs[s].cpu_affinity_mask = 1u32 << 0;
+        }
+        assert_eq!(table.claim_next_ready(32), None, "cpu_id >= 32 must fail closed");
+        assert_eq!(table.claim_next_ready(31), Some(slots[0]));
+        assert_eq!(table.procs[slots[0]].cpu_mask_seen, 1u32 << 31);
+        assert_eq!(table.claim_next_ready(15), Some(slots[1]));
+        assert_eq!(table.procs[slots[1]].cpu_mask_seen, 1u32 << 15);
+        assert_eq!(table.claim_next_ready(31), None);
+
+        // Clean exit of all 64 processes frees 100% of frames.
+        for &s in &slots {
+            let mut tf = table.procs[s].trap_frame;
+            tf.rax = SYS_EXIT;
+            tf.rdi = 0;
+            assert_eq!(
+                table.handle_syscall(s, tf, 0, 10, &mut arena),
+                SyscallStepOutcome::Exited(0)
+            );
+        }
+        assert_eq!(arena.allocated_count(), 0);
+    }
+
+    #[test]
+    fn large_2mib_elf_4mib_brk_heap_quota_and_kernel_reserve_oom_rollback() {
+        // 1. Synthesize a valid 2 MiB multi-segment ELF64 image (> 1 MiB -> uses `PD[3..5)` extended window!).
+        let mut big_elf = alloc::vec![0u8; 0x1000];
+        let mut small = [0u8; 2048];
+        let _ = build_elf64_program(ElfProgramKind::CpuBoundWorker { iterations: 2 }, 1, &mut small);
+        big_elf[..2048].copy_from_slice(&small);
+        // Stretch PT_LOAD[2] (`.data/.bss` at vaddr `0x3000`) to `memsz = 0x20_0000` (2 MiB -> total rel_end = 0x20_3000 > 1 MiB!).
+        let ph2_memsz_off = ELF_EHDR_LEN + 2 * ELF_PHDR_LEN + 40;
+        big_elf[ph2_memsz_off..ph2_memsz_off + 8].copy_from_slice(&(0x0020_0000u64).to_le_bytes());
+
+        let mut arena = HostFrameArena::new(4096);
+        let mut table = ProcessTable::new();
+        let (_pid, slot) = table
+            .spawn_elf64(&big_elf, CAP_ALL, 1, None, &mut arena)
+            .expect("2 MiB ELF64 image must load via PD[3..5) extended ELF window");
+        assert_eq!(table.procs[slot].vm.elf_base_va, table.procs[slot].vm.elf_ext_base_va());
+        assert_ne!(table.procs[slot].vm.pt_elf_ext_pa[0], 0);
+        assert_ne!(table.procs[slot].vm.pt_elf_ext_pa[1], 0);
+
+        // Read/write near the top of the 2 MiB `.bss` segment!
+        let high_bss_va = table.procs[slot].vm.elf_base_va + 0x20_2000;
+        table
+            .write_user_bytes(slot, high_bss_va, b"2MIB-ELF", &mut arena)
+            .expect("write near top of 2 MiB ELF .bss");
+        let mut rb = [0u8; 8];
+        table
+            .read_user_bytes(slot, high_bss_va, &mut rb, &arena)
+            .unwrap();
+        assert_eq!(&rb, b"2MIB-ELF");
+
+        // Clean exit frees 100% of frames (including `pt_elf_ext_pa[0..2]`).
+        let mut tf = table.procs[slot].trap_frame;
+        tf.rax = SYS_EXIT;
+        tf.rdi = 0;
+        assert_eq!(
+            table.handle_syscall(slot, tf, 0, 1, &mut arena),
+            SyscallStepOutcome::Exited(0)
+        );
+        assert_eq!(arena.allocated_count(), 0);
+
+        // 2. Grow `PROC_SYS_BRK` across `PD[0]` (240 pages) -> `PD[1]` (512) -> `PD[2]` (272) = full 4 MiB heap!
+        let mut elf = [0u8; 2048];
+        let n = build_elf64_program(ElfProgramKind::CpuBoundWorker { iterations: 2 }, 2, &mut elf);
+        let (_pid_h, hslot) = table
+            .spawn_elf64(&elf[..n], CAP_ALL, 2, None, &mut arena)
+            .unwrap();
+        let heap_base = table.procs[hslot].vm.heap_base_va();
+        let full_4mib = heap_base + (PROC_MAX_HEAP_PAGES as u64) * 4096;
+        let mut tf_h = table.procs[hslot].trap_frame;
+        tf_h.rax = PROC_SYS_BRK;
+        tf_h.rdi = full_4mib;
+        let _ = table.handle_syscall(hslot, tf_h, 0, 2, &mut arena);
+        assert_eq!(table.procs[hslot].trap_frame.rax, full_4mib);
+        assert_eq!(table.procs[hslot].vm.heap_pages_mapped, PROC_MAX_HEAP_PAGES);
+        assert_ne!(table.procs[hslot].vm.pt_heap_ext_pa[0], 0);
+        assert_ne!(table.procs[hslot].vm.pt_heap_ext_pa[1], 0);
+
+        // Write & read across PD[0], PD[1], and PD[2] heap boundaries!
+        for &pg in &[0usize, PROC_HEAP_PD0_PAGES, PROC_HEAP_PD0_PAGES + 512, PROC_MAX_HEAP_PAGES - 1] {
+            let va = heap_base + (pg as u64) * 4096;
+            let tag = (pg as u64).to_le_bytes();
+            table.write_user_bytes(hslot, va, &tag, &mut arena).unwrap();
+            let mut got = [0u8; 8];
+            table.read_user_bytes(hslot, va, &mut got, &arena).unwrap();
+            assert_eq!(got, tag);
+        }
+
+        // Shrink back to `heap_base` -> reclaims both `pt_heap_ext_pa[0..2]` cleanly!
+        tf_h = table.procs[hslot].trap_frame;
+        tf_h.rax = PROC_SYS_BRK;
+        tf_h.rdi = heap_base;
+        let _ = table.handle_syscall(hslot, tf_h, 0, 3, &mut arena);
+        assert_eq!(table.procs[hslot].vm.heap_pages_mapped, 0);
+        assert_eq!(table.procs[hslot].vm.pt_heap_ext_pa, [0, 0]);
+        assert_eq!(arena.allocated_count(), 16);
+
+        // 3. Enforce per-process `frame_quota` strictly with 0 leaked frames on rollback!
+        table.set_frame_quota(hslot, 20); // 16 core + max 4 extra frames!
+        tf_h = table.procs[hslot].trap_frame;
+        tf_h.rax = PROC_SYS_BRK;
+        tf_h.rdi = heap_base + 5 * 4096; // needs 5 > 4 remaining quota!
+        let _ = table.handle_syscall(hslot, tf_h, 0, 4, &mut arena);
+        assert_eq!(table.procs[hslot].trap_frame.rax, (-PROC_ENOMEM) as u64);
+        assert_eq!(arena.allocated_count(), 16, "quota OOM must roll back all partial frames");
+
+        // 4. Enforce global `MIN_KERNEL_FREE_FRAMES` Ring-0 reservation floor + `try_reclaim_on_oom()`!
+        let mut res_arena = HostFrameArena::new_with_reserve(MIN_KERNEL_FREE_FRAMES + 24);
+        let mut res_table = ProcessTable::new();
+        let (_rp, rslot) = res_table
+            .spawn_elf64(&elf[..n], CAP_ALL, 3, None, &mut res_arena)
+            .expect("spawn leaving 8 frames above reserve must succeed");
+        let rheap = res_table.procs[rslot].vm.heap_base_va();
+        let mut tf_r = res_table.procs[rslot].trap_frame;
+        tf_r.rax = PROC_SYS_BRK;
+        tf_r.rdi = rheap + 12 * 4096; // would dip below MIN_KERNEL_FREE_FRAMES!
+        let _ = res_table.handle_syscall(rslot, tf_r, 0, 5, &mut res_arena);
+        assert_eq!(res_table.procs[rslot].trap_frame.rax, (-PROC_ENOMEM) as u64);
+        assert!(
+            res_arena.pmm.stats().free_frames >= MIN_KERNEL_FREE_FRAMES,
+            "Ring-3 growth must never breach MIN_KERNEL_FREE_FRAMES reserve"
+        );
+        assert!(res_arena.reclaim_calls > 0, "OOM path must invoke try_reclaim_on_oom()");
+    }
+
+    #[test]
+    fn enterprise_syscalls_spawn_waitpid_pipe_dup2_mmap_wx_and_cap_drop() {
+        let mut arena = HostFrameArena::new(2048);
+        let mut table = ProcessTable::new();
+        let mut parent_elf = [0u8; 2048];
+        let mut child_elf = [0u8; 2048];
+        let p_len = build_elf64_program(ElfProgramKind::EnterpriseParentSuite, 11, &mut parent_elf);
+        let c_len = build_elf64_program(ElfProgramKind::EnterpriseChildWorker, 12, &mut child_elf);
+
+        let (parent_pid, pslot) = table
+            .spawn_elf64(
+                &parent_elf[..p_len],
+                SVC_CAP_EXEC | SVC_CAP_IPC,
+                11,
+                None,
+                &mut arena,
+            )
+            .expect("EnterpriseParentSuite ELF must validate & spawn");
+        let ipc_va = table.procs[pslot].vm.ipc_page_va();
+        table
+            .write_user_bytes(pslot, ipc_va, &child_elf[..c_len], &mut arena)
+            .unwrap();
+
+        // 1. `PROC_SYS_MMAP` strict `W^X` refusal (`PROT_WRITE | PROT_EXEC -> -EPERM`), RW map, read/write, `munmap`!
+        let mut tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_MMAP;
+        tf.rdi = 0;
+        tf.rsi = 4096;
+        tf.rdx = PROT_READ | PROT_WRITE | PROT_EXEC;
+        tf.r10 = MAP_PRIVATE | MAP_ANONYMOUS;
+        let _ = table.handle_syscall(pslot, tf, 0, 1, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EPERM as i64)) as u64);
+
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_MMAP;
+        tf.rdi = 0;
+        tf.rsi = 8192;
+        tf.rdx = PROT_READ | PROT_WRITE;
+        tf.r10 = MAP_PRIVATE | MAP_ANONYMOUS;
+        let _ = table.handle_syscall(pslot, tf, 0, 2, &mut arena);
+        let map_va = table.procs[pslot].trap_frame.rax;
+        assert_eq!(map_va, table.procs[pslot].vm.mmap_base_va());
+        table
+            .write_user_bytes(pslot, map_va + 4096, b"MMAP-OK!", &mut arena)
+            .unwrap();
+        let mut mb = [0u8; 8];
+        table.read_user_bytes(pslot, map_va + 4096, &mut mb, &arena).unwrap();
+        assert_eq!(&mb, b"MMAP-OK!");
+
+        // `munmap` targeting ELF/stack/KPTI outside `PD[5..7)` MUST fail with `-EINVAL`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_MUNMAP;
+        tf.rdi = table.procs[pslot].vm.base_va + 0x1000;
+        tf.rsi = 4096;
+        let _ = table.handle_syscall(pslot, tf, 0, 3, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EINVAL as i64)) as u64);
+
+        // Valid `munmap` frees frames AND empty `pt_mmap_pa[0]`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_MUNMAP;
+        tf.rdi = map_va;
+        tf.rsi = 8192;
+        let _ = table.handle_syscall(pslot, tf, 0, 4, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, 0);
+        assert_eq!(table.procs[pslot].vm.pt_mmap_pa, [0, 0]);
+        assert_eq!(table.procs[pslot].vm.mmap_pages_mapped, 0);
+        assert_eq!(arena.allocated_count(), 16);
+
+        // 2. `PROC_SYS_PIPE` + `PROC_SYS_DUP2` + `SYS_WRITE`/`SYS_READ` + `-EAGAIN`/`-EPIPE`/EOF!
+        let scratch = table.procs[pslot].vm.base_va + 0x3020;
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_PIPE;
+        tf.rdi = scratch;
+        let _ = table.handle_syscall(pslot, tf, 0, 5, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, 0);
+        assert_eq!(table.open_pipe_count(), 1);
+        let mut fds_b = [0u8; 8];
+        table.read_user_bytes(pslot, scratch, &mut fds_b, &arena).unwrap();
+        let rd_fd = i32::from_le_bytes([fds_b[0], fds_b[1], fds_b[2], fds_b[3]]) as u64;
+        let wr_fd = i32::from_le_bytes([fds_b[4], fds_b[5], fds_b[6], fds_b[7]]) as u64;
+
+        // Reading empty open pipe returns `-EAGAIN (-11)`.
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = SYS_READ;
+        tf.rdi = rd_fd;
+        tf.rsi = scratch + 16;
+        tf.rdx = 4;
+        let _ = table.handle_syscall(pslot, tf, 0, 6, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EAGAIN as i64)) as u64);
+
+        // `dup2(rd_fd, 0)` + write `"CTTL"` -> child inherits pipe via `SPAWN_INHERIT_FDS`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_DUP2;
+        tf.rdi = rd_fd;
+        tf.rsi = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 7, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, 0);
+
+        table.write_user_bytes(pslot, scratch + 16, b"CTTL", &mut arena).unwrap();
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = SYS_WRITE;
+        tf.rdi = wr_fd;
+        tf.rsi = scratch + 16;
+        tf.rdx = 4;
+        let _ = table.handle_syscall(pslot, tf, 0, 8, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, 4);
+
+        // 3. `PROC_SYS_SPAWN`: reject escalation (`CAP_ALL` > parent caps) -> `-EPERM`, oversized -> `-E2BIG`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_SPAWN;
+        tf.rdi = ipc_va;
+        tf.rsi = c_len as u64;
+        tf.rdx = u64::MAX; // escalation attempt!
+        tf.r10 = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 9, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EPERM as i64)) as u64);
+
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_SPAWN;
+        tf.rdi = ipc_va;
+        tf.rsi = (PROC_MAX_SPAWN_ELF_BYTES as u64) + 1; // oversized!
+        tf.rdx = 0;
+        tf.r10 = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 10, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-PROC_E2BIG) as u64);
+
+        // Valid attenuated `PROC_SYS_SPAWN` with `child_cap_mask = 0` and `SPAWN_INHERIT_FDS`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_SPAWN;
+        tf.rdi = ipc_va;
+        tf.rsi = c_len as u64;
+        tf.rdx = 0;
+        tf.r10 = SPAWN_INHERIT_FDS;
+        let _ = table.handle_syscall(pslot, tf, 0, 11, &mut arena);
+        let child_pid = table.procs[pslot].trap_frame.rax as u32;
+        assert!(child_pid >= 100 && child_pid != parent_pid);
+        let cslot = table.slot_by_pid(child_pid).expect("child must exist");
+        assert_eq!(table.procs[cslot].parent_pid, parent_pid);
+        assert_eq!(table.procs[cslot].cap_mask, 0);
+
+        // 4. `PROC_SYS_WAITPID(WNOHANG)` returns `0` while child alive; child reads pipe `"CTTL"` & exits `37`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_WAITPID;
+        tf.rdi = child_pid as u64;
+        tf.rsi = scratch + 24;
+        tf.rdx = WNOHANG;
+        let _ = table.handle_syscall(pslot, tf, 0, 12, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, 0);
+
+        let c_scratch = table.procs[cslot].vm.base_va + 0x3020;
+        let mut ctf = table.procs[cslot].trap_frame;
+        ctf.rax = SYS_READ;
+        ctf.rdi = 0;
+        ctf.rsi = c_scratch;
+        ctf.rdx = 4;
+        let _ = table.handle_syscall(cslot, ctf, 1, 13, &mut arena);
+        assert_eq!(table.procs[cslot].trap_frame.rax, 4);
+        let mut cgot = [0u8; 4];
+        table.read_user_bytes(cslot, c_scratch, &mut cgot, &arena).unwrap();
+        assert_eq!(&cgot, b"CTTL");
+
+        ctf = table.procs[cslot].trap_frame;
+        ctf.rax = SYS_EXIT;
+        ctf.rdi = 37;
+        assert_eq!(
+            table.handle_syscall(cslot, ctf, 1, 14, &mut arena),
+            SyscallStepOutcome::Exited(37)
+        );
+
+        // Bad `status_out_va` on `waitpid` must fail `-EFAULT` WITHOUT losing the zombie child!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_WAITPID;
+        tf.rdi = child_pid as u64;
+        tf.rsi = 0xDEAD_0000_0000;
+        tf.rdx = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 15, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EFAULT as i64)) as u64);
+        assert!(table.slot_by_pid(child_pid).is_some());
+
+        // Valid `waitpid` reaps child & delivers `(37 << 8)`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_WAITPID;
+        tf.rdi = child_pid as u64;
+        tf.rsi = scratch + 24;
+        tf.rdx = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 16, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, child_pid as u64);
+        let mut st_b = [0u8; 4];
+        table.read_user_bytes(pslot, scratch + 24, &mut st_b, &arena).unwrap();
+        assert_eq!(i32::from_le_bytes(st_b), 37 << 8);
+        assert!(table.slot_by_pid(child_pid).is_none());
+
+        // Second `waitpid` returns `-ECHILD (-10)`.
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_WAITPID;
+        tf.rdi = (-1i64) as u64;
+        tf.rsi = scratch + 24;
+        tf.rdx = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 17, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-PROC_ECHILD) as u64);
+
+        // Close both reader FDs (`0` and `rd_fd`), then writing to `wr_fd` returns `-EPIPE (-32)`!
+        for fd in [0u64, rd_fd] {
+            tf = table.procs[pslot].trap_frame;
+            tf.rax = SYS_CLOSE;
+            tf.rdi = fd;
+            let _ = table.handle_syscall(pslot, tf, 0, 18, &mut arena);
+            assert_eq!(table.procs[pslot].trap_frame.rax, 0);
+        }
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = SYS_WRITE;
+        tf.rdi = wr_fd;
+        tf.rsi = scratch + 16;
+        tf.rdx = 4;
+        let _ = table.handle_syscall(pslot, tf, 0, 19, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-PROC_EPIPE) as u64);
+
+        // 5. `PROC_SYS_CAP_DROP` monotonic attenuation & escalation refusal!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_CAP_DROP;
+        tf.rdi = SVC_CAP_IPC; // drop SVC_CAP_EXEC, keep SVC_CAP_IPC
+        let _ = table.handle_syscall(pslot, tf, 0, 20, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, 0);
+
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_CAP_GET;
+        let _ = table.handle_syscall(pslot, tf, 0, 21, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, SVC_CAP_IPC);
+
+        // Re-adding dropped `SVC_CAP_EXEC` fails `-EPERM`, and `PROC_SYS_SPAWN` fails `-EPERM`!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_CAP_DROP;
+        tf.rdi = SVC_CAP_IPC | SVC_CAP_EXEC;
+        let _ = table.handle_syscall(pslot, tf, 0, 22, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EPERM as i64)) as u64);
+
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_SPAWN;
+        tf.rdi = ipc_va;
+        tf.rsi = c_len as u64;
+        tf.rdx = 0;
+        tf.r10 = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 23, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, (-(Errno::EPERM as i64)) as u64);
+
+        // Parent exit auto-closes `wr_fd` -> 0 open pipes & 0 leaked frames!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = SYS_EXIT;
+        tf.rdi = 88;
+        assert_eq!(
+            table.handle_syscall(pslot, tf, 0, 24, &mut arena),
+            SyscallStepOutcome::Exited(88)
+        );
+        assert_eq!(table.open_pipe_count(), 0, "exit must auto-close all pipe FDs");
+        assert_eq!(arena.allocated_count(), 0, "exit must reclaim 100% of frames");
     }
 }
 

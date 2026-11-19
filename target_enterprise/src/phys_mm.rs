@@ -877,6 +877,22 @@ pub trait PageFrameSource {
         self.read_frame_bytes(pa, index * 8, &mut b);
         u64::from_le_bytes(b)
     }
+
+    /// Return the currently available free 4 KiB physical frame count, if known.
+    ///
+    /// Kernel and reserve-aware frame allocators return `Some(free)` so Ring-3
+    /// process allocations preserve the global Ring-0 reservation floor
+    /// (`MIN_KERNEL_FREE_FRAMES`). Default returns `None`.
+    fn free_frames_hint(&self) -> Option<usize> {
+        None
+    }
+
+    /// Optional OOM reclamation hook invoked before rejecting a Ring-3 frame
+    /// allocation (e.g. calling `heap::reclaim_empty_slabs()` on bare metal).
+    /// Returns the number of reclaimed physical frames.
+    fn try_reclaim_on_oom(&mut self) -> usize {
+        0
+    }
 }
 
 #[inline]

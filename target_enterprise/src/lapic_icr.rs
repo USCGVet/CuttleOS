@@ -43,6 +43,31 @@ pub fn init_deassert(apic_id: u8) -> IcrCommand {
     IcrCommand { low, high }
 }
 
+/// Build a 64-bit `IA32_X2APIC_ICR` (MSR `0x830`) value for INIT assert to a 32-bit x2APIC ID.
+pub const fn x2apic_icr_init(apic_id: u32) -> u64 {
+    let low = ICR_DELIVERY_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL | ICR_DEST_NONE;
+    ((apic_id as u64) << 32) | (low as u64)
+}
+
+/// Build a 64-bit `IA32_X2APIC_ICR` (MSR `0x830`) value for INIT deassert to a 32-bit x2APIC ID.
+pub const fn x2apic_icr_init_deassert(apic_id: u32) -> u64 {
+    let low = ICR_DELIVERY_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL | ICR_DEST_NONE;
+    ((apic_id as u64) << 32) | (low as u64)
+}
+
+/// Build a 64-bit `IA32_X2APIC_ICR` (MSR `0x830`) value for SIPI (`startup_vec`) to a 32-bit x2APIC ID.
+pub const fn x2apic_icr_sipi(apic_id: u32, startup_vec: u8) -> u64 {
+    let low = ICR_DELIVERY_SIPI | ICR_DEST_NONE | (startup_vec as u32);
+    ((apic_id as u64) << 32) | (low as u64)
+}
+
+/// Build a 64-bit `IA32_X2APIC_ICR` (MSR `0x830`) value for a fixed-delivery IPI (`vector`)
+/// targeting a 32-bit x2APIC ID.
+pub const fn x2apic_icr_fixed_ipi(apic_id: u32, vector: u8) -> u64 {
+    let low = ICR_LEVEL_ASSERT | ICR_DEST_NONE | (vector as u32);
+    ((apic_id as u64) << 32) | (low as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +225,27 @@ mod tests {
     fn deassert_trigger() {
         let c = init_deassert(0);
         assert_ne!(c.low & ICR_TRIGGER_LEVEL, 0);
+    }
+
+    #[test]
+    fn x2apic_icr_encodes_full_32bit_dest_in_high_dword() {
+        let init = x2apic_icr_init(0x0102_0304);
+        assert_eq!((init >> 32) as u32, 0x0102_0304);
+        assert_eq!(LapicIcrImpl::delivery_of(init as u32), ICR_DELIVERY_INIT);
+        assert_ne!((init as u32) & ICR_LEVEL_ASSERT, 0);
+
+        let deassert = x2apic_icr_init_deassert(256);
+        assert_eq!((deassert >> 32) as u32, 256);
+        assert_eq!((deassert as u32) & ICR_LEVEL_ASSERT, 0);
+
+        let sipi = x2apic_icr_sipi(512, 0x08);
+        assert_eq!((sipi >> 32) as u32, 512);
+        assert_eq!(LapicIcrImpl::delivery_of(sipi as u32), ICR_DELIVERY_SIPI);
+        assert_eq!((sipi as u32) & 0xFF, 0x08);
+
+        let ipi = x2apic_icr_fixed_ipi(1024, 0xFE);
+        assert_eq!((ipi >> 32) as u32, 1024);
+        assert_eq!((ipi as u32) & 0xFF, 0xFE);
+        assert_eq!(LapicIcrImpl::delivery_of(ipi as u32), ICR_DELIVERY_FIXED);
     }
 }

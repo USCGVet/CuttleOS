@@ -15,12 +15,12 @@ use target_enterprise::interrupts::{
 use target_enterprise::phys_mm::PageFrameSource;
 use target_enterprise::proc_vm::{
     build_elf64_from_mailbox_worker, build_elf64_program, expected_cpu_worker_exit_code,
-    ElfProgramKind, FxSaveArea, ProcAddressSpace, ProcError, ProcFaultInfo, ProcState,
-    ProcessTable, SyscallStepOutcome, UserTrapFrame, MAX_PROCS,
+    ElfProgramKind, FxSaveArea, ProcError, ProcFaultInfo, ProcState, ProcessTable,
+    QuantumVmHandles, SyscallStepOutcome, UserTrapFrame, MAX_PROCS,
 };
 use target_enterprise::svc_runtime::{Ring3MailboxHwVerdict, ServiceId, SVC_CAP_IPC};
 
-/// Global IRQ-safe Ring-3 ELF64 process table shared across `CPU 0..3`.
+/// Global IRQ-safe Ring-3 ELF64 process table shared across `CPU 0..31` (up to `MAX_PROCS = 64`).
 static KERNEL_PROC_TABLE: spin::Mutex<ProcessTable> = spin::Mutex::new(ProcessTable::new());
 
 /// Fast lock-free hint of `Ready` Ring-3 processes so idle SMP cores avoid locking `KERNEL_PROC_TABLE`.
@@ -118,6 +118,14 @@ impl PageFrameSource for KernelPageFrameSource {
             let dst = crate::pa_to_va(pa).add(offset);
             core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
         }
+    }
+
+    fn free_frames_hint(&self) -> Option<usize> {
+        Some(crate::phys_mm_stats().free_frames)
+    }
+
+    fn try_reclaim_on_oom(&mut self) -> usize {
+        crate::heap::reclaim_empty_slabs()
     }
 }
 
@@ -518,7 +526,7 @@ pub(crate) enum QuantumResult {
 }
 
 /// Claim and execute one hardware Ring-3 (`CPL=3`) quantum for the next `Ready` ELF64 process
-/// on `cpu_id` (`0..3`), arming this CPU's Local APIC one-shot preemption timer (`0x50`).
+/// on `cpu_id` (`0..31`), arming this CPU's Local APIC one-shot preemption timer (`0x50`).
 #[inline(never)]
 pub(crate) fn run_next_ready_process_quantum(
     cpu_id: u8,
@@ -528,32 +536,35 @@ pub(crate) fn run_next_ready_process_quantum(
         return None;
     }
 
-    // 1. Claim next `Ready` process slot and snapshot its per-process `FXSAVE64` + `FS_BASE`/`GS_BASE`
-    //    state under `KERNEL_PROC_TABLE` (no nested locks!).
+    // 1. Claim next `Ready` process slot and snapshot its compact 72-byte `QuantumVmHandles`
+    //    plus per-process `FXSAVE64` + `FS_BASE`/`GS_BASE` state under `KERNEL_PROC_TABLE`.
     let mut proc_fx = FxSaveArea::clean_user_default();
     let mut kern_fx = FxSaveArea::clean_user_default();
-    let claimed: Option<(usize, u32, ProcAddressSpace, UserTrapFrame, u64, u64)> =
+    let claimed: Option<(usize, u32, QuantumVmHandles, UserTrapFrame, u64, u64)> =
         with_proc_table_lock(|table| {
             let slot = table.claim_next_ready(cpu_id)?;
             let pid = table.procs[slot].pid;
-            let vm = table.procs[slot].vm;
+            let vm = table.procs[slot].vm.quantum_handles();
             let tf = table.procs[slot].trap_frame;
             let (user_fs, user_gs) = table.load_arch_ext_state_into(slot, &mut proc_fx);
             Some((slot, pid, vm, tf, user_fs, user_gs))
         });
     let (slot, pid, vm, initial_tf, user_fs_base, user_gs_base) = claimed?;
 
-    // SAFETY: Running at CPL=0; ensure CPU protections and Local APIC MMIO page are mapped.
+    // SAFETY: Running at CPL=0; ensure CPU protections and Local APIC MMIO page (in xAPIC mode) are mapped.
     unsafe {
         crate::banners_arch_platform::enable_cpu_memory_protections();
-        let _ = crate::ensure_mmio_page(LAPIC_BASE);
+        if !crate::smp_hw::is_x2apic_active() {
+            let _ = crate::ensure_mmio_page(LAPIC_BASE);
+        }
     }
 
-    // 2. Populate `PT[508]` (`tramp_pa`), `PT[509]` (`sup_rw_pa`), and `PT[510]` (`sup_idt_pa`)
-    //    inside this process's private physical frames (zero shared mutable bridge state across CPUs!).
-    let tramp_va = vm.tramp_va();
-    let sup_rw_va = vm.sup_rw_va();
-    let sup_idt_va = vm.sup_idt_va();
+    // 2. Populate `PT[PROC_TRAMP_PT]` (`tramp_pa`), `PT[PROC_SUP_RW_PT]` (`sup_rw_pa`), and
+    //    `PT[PROC_SUP_IDT_PT]` (`sup_idt_pa`) inside this process's private physical frames
+    //    (zero shared mutable bridge state across CPUs!).
+    let tramp_va = vm.tramp_va;
+    let sup_rw_va = vm.sup_rw_va;
+    let sup_idt_va = vm.sup_idt_va;
     let state_va = sup_rw_va + 0x200;
     let gdtr_new_va = sup_rw_va + 0x040;
     let idtr_new_va = sup_rw_va + 0x050;
@@ -693,9 +704,9 @@ pub(crate) fn run_next_ready_process_quantum(
     }
 
     // 3. Install per-process disjoint `PML4[96 + slot] -> vm.pdpt_pa` in `kernel_cr3` under `PT_MOD_LOCK`.
-    let pml4_slot = vm.pml4_slot();
+    let pml4_slot = vm.pml4_slot;
     crate::with_pt_lock(|| {
-        // SAFETY: Under `PT_MOD_LOCK` at CPL=0; `pml4_slot` (`96..112`) is dedicated exclusively to `slot`.
+        // SAFETY: Under `PT_MOD_LOCK` at CPL=0; `pml4_slot` (`96..160`) is dedicated exclusively to `slot`.
         unsafe {
             let kernel_cr3 = crate::read_cr3() & PTE_ADDR_MASK;
             let kpml4 = crate::pa_to_va(kernel_cr3).cast::<u64>();
@@ -767,19 +778,16 @@ pub(crate) fn run_next_ready_process_quantum(
             options(nostack, preserves_flags),
         );
 
-        saved_tpr = crate::mmio_read32(LAPIC_BASE + LAPIC_TPR_OFF);
-        saved_lvt_timer = crate::mmio_read32(LAPIC_BASE + LAPIC_LVT_TIMER_OFF);
-        saved_timer_init = crate::mmio_read32(LAPIC_BASE + LAPIC_TIMER_INIT_OFF);
-        let svr = crate::mmio_read32(LAPIC_BASE + LAPIC_SVR_OFF);
-        crate::mmio_write32(LAPIC_BASE + LAPIC_SVR_OFF, svr | 0x1FF);
+        saved_tpr = crate::smp_hw::lapic_read32(LAPIC_TPR_OFF);
+        saved_lvt_timer = crate::smp_hw::lapic_read32(LAPIC_LVT_TIMER_OFF);
+        saved_timer_init = crate::smp_hw::lapic_read32(LAPIC_TIMER_INIT_OFF);
+        let svr = crate::smp_hw::lapic_read32(LAPIC_SVR_OFF);
+        crate::smp_hw::lapic_write32(LAPIC_SVR_OFF, svr | 0x1FF);
         // Hold class-4 (`0x40..0x44`) vectors in IRR while class-5 (`0x50`) preemption timer runs.
-        crate::mmio_write32(LAPIC_BASE + LAPIC_TPR_OFF, 0x40);
-        crate::mmio_write32(LAPIC_BASE + LAPIC_TIMER_DIV_OFF, 0x03);
-        crate::mmio_write32(LAPIC_BASE + LAPIC_LVT_TIMER_OFF, PREEMPT_TIMER_VEC as u32);
-        crate::mmio_write32(
-            LAPIC_BASE + LAPIC_TIMER_INIT_OFF,
-            preempt_timer_ticks.max(128),
-        );
+        crate::smp_hw::lapic_write32(LAPIC_TPR_OFF, 0x40);
+        crate::smp_hw::lapic_write32(LAPIC_TIMER_DIV_OFF, 0x03);
+        crate::smp_hw::lapic_write32(LAPIC_LVT_TIMER_OFF, PREEMPT_TIMER_VEC as u32);
+        crate::smp_hw::lapic_write32(LAPIC_TIMER_INIT_OFF, preempt_timer_ticks.max(128));
 
         asm!(
             "sgdt [r9]",
@@ -860,29 +868,29 @@ pub(crate) fn run_next_ready_process_quantum(
         post_user_gs = rdmsr(MSR_IA32_GS_BASE);
 
         // Disarm `0x50` preemption timer, drain/EOI any in-service APIC ISR vector (`0x20..=0xFF`),
-        // and restore Local APIC + per-CPU runtime TSS + MSRs!
-        crate::mmio_write32(
-            LAPIC_BASE + LAPIC_LVT_TIMER_OFF,
+        // and restore Local APIC (xAPIC or x2APIC) + per-CPU runtime TSS + MSRs!
+        crate::smp_hw::lapic_write32(
+            LAPIC_LVT_TIMER_OFF,
             0x0001_0000 | (PREEMPT_TIMER_VEC as u32),
         );
-        crate::mmio_write32(LAPIC_BASE + LAPIC_TIMER_INIT_OFF, 0);
+        crate::smp_hw::lapic_write32(LAPIC_TIMER_INIT_OFF, 0);
         let mut isr_idx = 7usize;
         while isr_idx >= 1 {
-            let mut isr_word = crate::mmio_read32(LAPIC_BASE + 0x0100 + (isr_idx as u64) * 0x10);
+            let mut isr_word = crate::smp_hw::lapic_read32(0x0100 + (isr_idx as u64) * 0x10);
             while isr_word != 0 {
                 let bit = 31 - isr_word.leading_zeros();
                 let vec = (isr_idx as u32) * 32 + bit;
-                crate::smp_hw::account_ring3_intercepted_apic_irq(vec);
-                crate::mmio_write32(LAPIC_BASE + LAPIC_EOI_OFF, 0);
+                crate::smp_hw::account_ring3_intercepted_apic_irq_on_cpu(vec, cpu_id);
+                crate::smp_hw::lapic_write32(LAPIC_EOI_OFF, 0);
                 isr_word &= !(1u32 << bit);
             }
             isr_idx -= 1;
         }
         let _ = (LAPIC_ISR_PREEMPT_OFF, LAPIC_ISR_PREEMPT_BIT);
-        crate::mmio_write32(LAPIC_BASE + LAPIC_TPR_OFF, saved_tpr);
+        crate::smp_hw::lapic_write32(LAPIC_TPR_OFF, saved_tpr);
         if (saved_lvt_timer & 0x0002_0000) != 0 && saved_timer_init != 0 {
-            crate::mmio_write32(LAPIC_BASE + LAPIC_LVT_TIMER_OFF, saved_lvt_timer);
-            crate::mmio_write32(LAPIC_BASE + LAPIC_TIMER_INIT_OFF, saved_timer_init);
+            crate::smp_hw::lapic_write32(LAPIC_LVT_TIMER_OFF, saved_lvt_timer);
+            crate::smp_hw::lapic_write32(LAPIC_TIMER_INIT_OFF, saved_timer_init);
         }
 
         crate::smp_hw::restore_cpu_runtime_tss_if_active(cpu_id as usize);
@@ -1295,7 +1303,7 @@ pub(crate) fn banner_ring3_elf_multiprocess() {
 
     let (total_preempts, cpu_union) = with_proc_table_lock(|t| {
         let mut pr = 0u64;
-        let mut cpus = 0u8;
+        let mut cpus = 0u32;
         for (idx, &s) in worker_slots.iter().enumerate() {
             let p = &t.procs[s];
             if p.pid != worker_pids[idx] || p.state != ProcState::Exited {
@@ -1559,6 +1567,63 @@ pub(crate) fn banner_ring3_elf_multiprocess() {
         }
     }
 
+    // ---- Phase 3c: Live Ring-3 Enterprise Syscalls (`mmap` W^X + `munmap`, `pipe` + `dup2`,
+    //                `spawn` with capability attenuation, blocking `waitpid`, `cap_drop`/`cap_get`) ----
+    {
+        use target_enterprise::svc_runtime::SVC_CAP_EXEC;
+
+        let mut parent_elf = [0u8; 2048];
+        let mut child_elf = [0u8; 2048];
+        let p_len = build_elf64_program(ElfProgramKind::EnterpriseParentSuite, 0xE101, &mut parent_elf);
+        let c_len = build_elf64_program(ElfProgramKind::EnterpriseChildWorker, 0xE102, &mut child_elf);
+        let pslot = with_proc_table_lock(|t| {
+            let mut src = KernelPageFrameSource;
+            let Ok((_, ps)) = t.spawn_elf64(
+                &parent_elf[..p_len],
+                SVC_CAP_EXEC | SVC_CAP_IPC,
+                0xE101,
+                None,
+                &mut src,
+            ) else {
+                panic!("RING3_ENTERPRISE: failed to spawn EnterpriseParentSuite");
+            };
+            let ipc_va = t.procs[ps].vm.ipc_page_va();
+            if t.write_user_bytes(ps, ipc_va, &child_elf[..c_len], &mut src)
+                .is_err()
+            {
+                panic!("RING3_ENTERPRISE: failed to stage child ELF into parent IPC page");
+            }
+            ps
+        });
+
+        crate::smp_hw::ring_smp_doorbell();
+        let mut ent_loops = 0u32;
+        let mut ent_idle = 0u32;
+        while ent_loops < 2_000_000 {
+            let done = with_proc_table_lock(|t| t.procs[pslot].state == ProcState::Exited);
+            if done {
+                break;
+            }
+            if run_next_ready_process_quantum(0, 20_000_000).is_none() {
+                if (ent_idle & 0xFF) == 0 {
+                    crate::smp_hw::ring_smp_doorbell();
+                }
+                ent_idle = ent_idle.wrapping_add(1);
+                core::hint::spin_loop();
+            }
+            ent_loops += 1;
+        }
+        with_proc_table_lock(|t| {
+            if t.procs[pslot].state != ProcState::Exited
+                || t.procs[pslot].exit_code != 88
+                || t.open_pipe_count() != 0
+            {
+                panic!("RING3_ENTERPRISE: live Ring-3 pipe/spawn/mmap/cap_drop/waitpid self-check failed");
+            }
+            t.free_reaped_slot(pslot);
+        });
+    }
+
     // ---- Phase 4: Verify 100% physical frame conservation (0 leaked frames across all processes!) ----
     crate::heap::reclaim_empty_slabs();
     let after = crate::phys_mm_stats();
@@ -1585,4 +1650,5 @@ pub(crate) fn banner_ring3_elf_multiprocess() {
     line[pos..pos + p3.len()].copy_from_slice(p3);
     pos += p3.len();
     crate::serial_write_bytes(&line[..pos]);
+    crate::serial_write_str("RING3_ENTERPRISE OK spawn=1 pipe=1 mmap_wx=1 cap_drop=1 waitpid=1 leak=0\n");
 }

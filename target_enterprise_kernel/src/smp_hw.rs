@@ -1,15 +1,8 @@
-//! Hardware Multi-Core SMP (`INIT`/`SIPI` AP bringup via Local APIC MMIO) and
-//! Hardware Multi-Stack Kernel Thread Context Switching (`cuttle_switch_context`).
-//!
-//! - Wakes secondary x86-64 hardware cores (`AP 1..=3`) from `Wait-for-SIPI` at
-//!   physical page `0x8000` (16-bit Real Mode -> 32-bit Protected Mode -> 64-bit
-//!   Long Mode) onto dedicated 16 KiB per-CPU stacks (`AP_STACKS`).
-//! - Secondary cores execute `cuttle_ap_entry` concurrently in 64-bit Long Mode,
-//!   pulling parallel work items from a lock-free atomic ring buffer (`SMP_WORK_RING`).
-//! - Implements true hardware `%rsp` context switching (`0x8200`) across 4 dedicated
-//!   16 KiB kernel thread stacks (`KTHREAD_STACKS`) for `init`, `kthreadd-net`,
-//!   `kthreadd-wal`, and `cuttle-sh`/`worker`.
+//! Hardware Multi-Core SMP (`INIT`/`SIPI` AP bringup via dual-mode xAPIC MMIO / x2APIC MSRs)
+//! scaling up to 32 CPUs, multi-PD guarded per-CPU stacks/ISTs, relocated GDT/TSS pages,
+//! per-CPU TLB shootdown ACK bitmasks, and Hardware Multi-Stack Kernel Thread Context Switching.
 
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -22,8 +15,8 @@ use crate::{
     PTE_ADDR_MASK, PTE_P, PTE_PS, PTE_W,
 };
 
-/// Maximum number of hardware SMP cores supported (`BSP + 3 APs`).
-pub(crate) const MAX_SMP_CPUS: usize = 4;
+/// Maximum number of hardware SMP cores supported (`BSP + up to 31 APs = 32 CPUs`).
+pub(crate) const MAX_SMP_CPUS: usize = 32;
 /// Number of dedicated hardware-context-switched kernel worker threads.
 pub(crate) const NUM_KTHREADS: usize = 4;
 /// Number of `u64` words per 16 KiB hardware stack (`2048 * 8 = 16384` bytes).
@@ -31,8 +24,19 @@ const STACK_WORDS: usize = 2048;
 /// Number of `u64` words per 4 KiB hardware IST stack (`512 * 8 = 4096` bytes).
 const IST_WORDS: usize = 512;
 
-/// Local APIC MMIO physical base address.
+/// Local APIC MMIO physical base address (xAPIC mode).
 const LAPIC_PHYS_BASE: u64 = 0xFEE0_0000;
+/// `IA32_APIC_BASE` MSR number.
+const MSR_IA32_APIC_BASE: u32 = 0x0000_001B;
+/// `IA32_APIC_BASE` global Local APIC enable bit (`bit 11`).
+const APIC_BASE_ENABLE: u64 = 1 << 11;
+/// `IA32_APIC_BASE` x2APIC mode enable bit (`bit 10`).
+const APIC_BASE_X2APIC: u64 = 1 << 10;
+/// Base MSR number for x2APIC registers (`0x800 + (mmio_off >> 4)`).
+const MSR_X2APIC_BASE: u32 = 0x0000_0800;
+/// 64-bit x2APIC Interrupt Command Register MSR (`0x830`).
+const MSR_X2APIC_ICR: u32 = 0x0000_0830;
+
 /// Local APIC ID Register offset.
 const LAPIC_ID: u64 = 0x0020;
 /// Local APIC Task Priority Register offset.
@@ -79,7 +83,7 @@ const SWITCH_CONTEXT_VA: u64 = 0x8200;
 const RUNTIME_GDTR_PHYS: u64 = 0x8280;
 /// Physical address of the 10-byte Runtime `IDTR` descriptor.
 const RUNTIME_IDTR_PHYS: u64 = 0x8290;
-/// Physical address of `ISR_LAPIC_EOI` (28 bytes, handles Local APIC Timer vector `0x40`).
+/// Physical address of `ISR_LAPIC_EOI` (up to 32 bytes, handles Local APIC Timer vector `0x40`).
 const ISR_LAPIC_EOI_PHYS: u64 = 0x8300;
 /// Physical address of `ISR_PIC_EOI` (10 bytes, handles legacy vectors `0x20..0x2F`).
 const ISR_PIC_EOI_PHYS: u64 = 0x8320;
@@ -93,10 +97,12 @@ const PULSE_IRQ_PHYS: u64 = 0x8378;
 const IRQ_WAKEUPS_PTR_PHYS: u64 = 0x8380;
 /// Physical address storing `pa_to_va(LAPIC_PHYS_BASE + LAPIC_EOI) as u64`.
 const LAPIC_EOI_PTR_PHYS: u64 = 0x8388;
-/// Physical address of `ISR_LAPIC_DOORBELL` (17 bytes, handles Doorbell IPI `0x41`).
+/// Physical address of `ISR_LAPIC_DOORBELL` (up to 32 bytes, handles Doorbell IPI `0x41`).
 const ISR_LAPIC_DOORBELL_PHYS: u64 = 0x8390;
 /// Physical address of `ISR_CPU_FAULT_DIAG` (23 bytes, diagnostic `COM1` + halt for Ring-0 CPU faults).
 const ISR_CPU_FAULT_DIAG_PHYS: u64 = 0x83B0;
+/// Physical address storing `&HW_TLB_ACK_MASK` (`.bss` `RW+NX` atomic `AtomicU32` pointer).
+const TLB_ACK_MASK_PTR_PHYS: u64 = 0x83C8;
 /// Physical address storing `&HW_TLB_SHOOTDOWN_ACKS` (`.bss` `RW+NX` atomic pointer).
 const TLB_ACKS_PTR_PHYS: u64 = 0x83D0;
 /// Physical address storing `&HW_NMI_COUNT` (`.bss` `RW+NX` atomic pointer).
@@ -109,30 +115,50 @@ const CPU_EXC_HANDLER_PTR_PHYS: u64 = 0x83E8;
 const MSI_BLK_IRQ_COUNT_PTR_PHYS: u64 = 0x83F0;
 /// Physical address storing `&HW_MSI_NET_IRQS` (`.bss` `RW+NX` atomic pointer).
 const MSI_NET_IRQ_COUNT_PTR_PHYS: u64 = 0x83F8;
-/// Physical address of the Runtime 64-bit GDT (`5 * 8 + 4 * 16 = 104` bytes: `0x08..0x20` + 4 per-CPU TSS).
-const RUNTIME_GDT_PHYS: u64 = 0x8400;
-/// Physical base of the 4 per-CPU 104-byte `Tss64` structures (`0x80` byte stride -> `0x8500..0x8700`).
-const RUNTIME_TSS_BASE_PHYS: u64 = 0x8500;
-/// Physical address of `ISR_TLB_SHOOTDOWN` (34 bytes, vector `0x42`).
-const ISR_TLB_SHOOTDOWN_PHYS: u64 = 0x8700;
+/// Physical address of `ISR_TLB_SHOOTDOWN` (up to 128 bytes at `0x8400`, vector `0x42`,
+/// placed in the space freed after relocating `RUNTIME_GDT` and `32 * Tss64` to `.bss` pages).
+const ISR_TLB_SHOOTDOWN_PHYS: u64 = 0x8400;
 /// Physical address of `ISR_PANIC_HALT` (4 bytes, vector `0x43`).
 const ISR_PANIC_HALT_PHYS: u64 = 0x8740;
 /// Physical address of `ISR_NMI_WATCHDOG` (15 bytes, vector `2` on `IST2`).
 const ISR_NMI_WATCHDOG_PHYS: u64 = 0x8760;
 /// Physical address of `LOAD_GDT_IDT_TSS_CODE` (33 bytes: `lgdt`, `lidt`, segment reload, `ltr dx`).
 const LOAD_GDT_IDT_TSS_PHYS: u64 = 0x8780;
-/// Physical address of `ISR_IO_WAKE` (37 bytes, IOAPIC `COM1` vector `0x44`).
+/// Physical address of `ISR_IO_WAKE` (up to 64 bytes, IOAPIC `COM1` vector `0x44`).
 const ISR_IO_WAKE_PHYS: u64 = 0x87B0;
 /// Physical base of 32 16-byte per-vector Ring-0 CPU exception entry stubs (`0x8800..0x8A00`).
 const ISR_CPU_EXC_STUBS_PHYS: u64 = 0x8800;
 /// Physical address of the 35-byte System V AMD64 CPU exception bridge (`0x8A00..0x8A23`).
 const ISR_CPU_EXC_BRIDGE_PHYS: u64 = 0x8A00;
-/// Physical address of `ISR_MSI_BLK` (28 bytes, PCI MSI/MSI-X block vector `0x45`, `0x8A30..0x8A4C`).
+/// Physical address of `ISR_MSI_BLK` (up to 32 bytes, PCI MSI/MSI-X block vector `0x45`, `0x8A30..0x8A50`).
 const ISR_MSI_BLK_PHYS: u64 = 0x8A30;
-/// Physical address of `ISR_MSI_NET` (28 bytes, PCI MSI/MSI-X network vector `0x46`, `0x8A50..0x8A6C`).
+/// Physical address of `ISR_MSI_NET` (up to 32 bytes, PCI MSI/MSI-X network vector `0x46`, `0x8A50..0x8A70`).
 const ISR_MSI_NET_PHYS: u64 = 0x8A50;
 /// Physical page holding the 256-entry Runtime 64-bit IDT (`4096` bytes).
 const RUNTIME_IDT_PHYS: u64 = 0x9000;
+
+/// 4 KiB-aligned `.bss` `RW+NX` page backed by atomic bytes (zero `static mut`).
+#[repr(C, align(4096))]
+struct AlignedPage4K([AtomicU8; 4096]);
+
+impl AlignedPage4K {
+    const fn new() -> Self {
+        Self([const { AtomicU8::new(0) }; 4096])
+    }
+
+    #[inline(always)]
+    fn base_ptr(&self) -> *mut u8 {
+        self.0.as_ptr() as *mut u8
+    }
+}
+
+/// Dedicated 4 KiB-aligned `RW+NX` `.bss` page holding the shared 64-bit Runtime GDT
+/// (`5 * 8 + 32 * 16 = 552` bytes, limit = `551`), relocated off low-memory `0x8400`.
+static RUNTIME_GDT_PAGE: AlignedPage4K = AlignedPage4K::new();
+
+/// Dedicated 4 KiB-aligned `RW+NX` `.bss` page holding all `32` per-CPU 104-byte `Tss64`
+/// structures at `0x80`-byte stride (`32 * 128 = 4096` bytes), relocated off `0x8500`.
+static RUNTIME_TSS_PAGE: AlignedPage4K = AlignedPage4K::new();
 
 /// 4 KiB-aligned 16 KiB hardware stack backed by atomic words (zero `static mut`).
 #[repr(C, align(4096))]
@@ -140,9 +166,7 @@ pub(crate) struct HardwareStack([AtomicU64; STACK_WORDS]);
 
 impl HardwareStack {
     const fn new() -> Self {
-        #[allow(clippy::declare_interior_mutable_const)]
-        const ZERO: AtomicU64 = AtomicU64::new(0);
-        Self([ZERO; STACK_WORDS])
+        Self([const { AtomicU64::new(0) }; STACK_WORDS])
     }
 
     #[inline(always)]
@@ -157,9 +181,7 @@ struct HardwareIstPage([AtomicU64; IST_WORDS]);
 
 impl HardwareIstPage {
     const fn new() -> Self {
-        #[allow(clippy::declare_interior_mutable_const)]
-        const ZERO: AtomicU64 = AtomicU64::new(0);
-        Self([ZERO; IST_WORDS])
+        Self([const { AtomicU64::new(0) }; IST_WORDS])
     }
 
     #[inline(always)]
@@ -168,137 +190,96 @@ impl HardwareIstPage {
     }
 }
 
-/// Physical backing frames for per-CPU runtime stacks (`CPU 0..4`, mapped with unmapped guard pages).
-static AP_STACKS: [HardwareStack; MAX_SMP_CPUS] = [
-    HardwareStack::new(),
-    HardwareStack::new(),
-    HardwareStack::new(),
-    HardwareStack::new(),
-];
+/// Static `.bss` backing frames for BSP (`CPU 0`) stack, `IST1`, `IST2`, and 4 kernel threads.
+/// Secondary APs (`CPU 1..MAX_SMP_CPUS`) dynamically allocate their 6 physical frames each from
+/// `KERNEL_PHYS_MM` once ACPI MADT reports the hardware topology (zero wasted RAM on unused CPUs).
+static BSP_STACK_0: HardwareStack = HardwareStack::new();
+static BSP_IST1_0: HardwareIstPage = HardwareIstPage::new();
+static BSP_IST2_0: HardwareIstPage = HardwareIstPage::new();
+static KTHREAD_STACKS: [HardwareStack; NUM_KTHREADS] = [const { HardwareStack::new() }; NUM_KTHREADS];
 
-/// Physical backing frames for context-switched kernel thread stacks (`0..4`, mapped with guard pages).
-static KTHREAD_STACKS: [HardwareStack; NUM_KTHREADS] = [
-    HardwareStack::new(),
-    HardwareStack::new(),
-    HardwareStack::new(),
-    HardwareStack::new(),
-];
+/// Physical backing frames (`4` per 16 KiB stack, `1` per `IST1`, `1` per `IST2`) for `CPU 0..32`.
+static CPU_STACK_FRAME_PAS: [[AtomicU64; 4]; MAX_SMP_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 4] }; MAX_SMP_CPUS];
+static CPU_IST1_FRAME_PAS: [AtomicU64; MAX_SMP_CPUS] = [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
+static CPU_IST2_FRAME_PAS: [AtomicU64; MAX_SMP_CPUS] = [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
 
-/// Per-CPU dedicated `IST1` (`#DF` Double Fault) 4 KiB physical backing pages (`CPU 0..4`).
-static CPU_IST1_PAGES: [HardwareIstPage; MAX_SMP_CPUS] = [
-    HardwareIstPage::new(),
-    HardwareIstPage::new(),
-    HardwareIstPage::new(),
-    HardwareIstPage::new(),
-];
-
-/// Per-CPU dedicated `IST2` (`#NMI` / `#MC`) 4 KiB physical backing pages (`CPU 0..4`).
-static CPU_IST2_PAGES: [HardwareIstPage; MAX_SMP_CPUS] = [
-    HardwareIstPage::new(),
-    HardwareIstPage::new(),
-    HardwareIstPage::new(),
-    HardwareIstPage::new(),
-];
+/// Physical addresses of the `MAX_GUARDED_STACK_PTS` (`4`) contiguous L1 page tables (`PD[1..5]`)
+/// backing `SMP_GUARDED_STACKS_VA` (`8 MiB` / `2048` guarded pages).
+static SMP_GUARDED_STACK_PT_PAS: [AtomicU64;
+    target_enterprise::memory::kernel_guards::MAX_GUARDED_STACK_PTS] =
+    [const { AtomicU64::new(0) }; target_enterprise::memory::kernel_guards::MAX_GUARDED_STACK_PTS];
+/// Number of CPUs currently mapped into `SMP_GUARDED_STACKS_VA` (`1` early, `target_cpus` in SMP).
+static SMP_MAPPED_CPUS: AtomicUsize = AtomicUsize::new(1);
 
 /// Per-AP boot completion flags set by `cuttle_ap_entry` once in 64-bit Long Mode.
-static AP_BOOT_READY: [AtomicBool; MAX_SMP_CPUS] = [
-    AtomicBool::new(true),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-];
+static AP_BOOT_READY: [AtomicBool; MAX_SMP_CPUS] = [const { AtomicBool::new(false) }; MAX_SMP_CPUS];
 
-/// Hardware Local APIC IDs observed on each core (`CPU 0..4`) via `0xFEE0_0020`.
-static HW_APIC_IDS: [AtomicU32; MAX_SMP_CPUS] = [
-    AtomicU32::new(0),
-    AtomicU32::new(u32::MAX),
-    AtomicU32::new(u32::MAX),
-    AtomicU32::new(u32::MAX),
-];
+/// Hardware Local APIC / x2APIC IDs observed on each core (`CPU 0..32`).
+static HW_APIC_IDS: [AtomicU32; MAX_SMP_CPUS] =
+    [const { AtomicU32::new(u32::MAX) }; MAX_SMP_CPUS];
 
-/// Count of online hardware CPUs (`1` = BSP only, `4` = BSP + 3 APs).
+/// Count of online hardware CPUs (`1` = BSP only, up to `MAX_SMP_CPUS = 32`).
 pub(crate) static HW_ONLINE_CPUS: AtomicUsize = AtomicUsize::new(1);
 
-/// Live hardware tick counters incremented directly by each CPU core (`0..4`).
-pub(crate) static HW_CPU_TICKS: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(1),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// Live hardware tick counters incremented directly by each CPU core (`0..32`).
+pub(crate) static HW_CPU_TICKS: [AtomicU64; MAX_SMP_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
 
-/// Live parallel job completion counters incremented by each CPU core (`0..4`).
-pub(crate) static HW_CPU_JOBS: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(1),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// Live parallel job completion counters incremented by each CPU core (`0..32`).
+pub(crate) static HW_CPU_JOBS: [AtomicU64; MAX_SMP_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
 
-/// Last parallel integrity digest computed by each CPU core (`0..4`).
-pub(crate) static HW_CPU_DIGEST: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// Last parallel integrity digest computed by each CPU core (`0..32`).
+pub(crate) static HW_CPU_DIGEST: [AtomicU64; MAX_SMP_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
 
-/// Per-CPU pending job counts (`CPU 0..4`) drained by sleeping AP cores upon Doorbell IPI wakeup.
-static CPU_PENDING_JOBS: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-/// Latest work seed assigned to each CPU (`CPU 0..4`).
-static CPU_WORK_SEED: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// Per-CPU pending job counts (`CPU 0..32`) drained by sleeping AP cores upon Doorbell IPI wakeup.
+static CPU_PENDING_JOBS: [AtomicU64; MAX_SMP_CPUS] = [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
+/// Latest work seed assigned to each CPU (`CPU 0..32`).
+static CPU_WORK_SEED: [AtomicU64; MAX_SMP_CPUS] = [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
 /// Round-robin dispatch cursor for assigning parallel work across online APs.
 static SMP_WORK_HEAD: AtomicUsize = AtomicUsize::new(0);
-/// Total Doorbell IPIs (`vector 0x41`) transmitted via Local APIC `ICR_LO`.
+/// Total Doorbell IPIs (`vector 0x41`) transmitted via Local APIC ICR.
 pub(crate) static HW_IPI_DOORBELLS: AtomicU64 = AtomicU64::new(0);
 /// Hardware Local APIC Timer (`vector 0x40`) wakeup counter in `.bss` (`RW+NX`, strict `W^X`).
 static HW_IRQ_WAKEUP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Dedicated 4 KiB Supervisor `RX`-only higher-half virtual address mapping physical page `0x8000`.
 static SMP_RX_TRAMPOLINE_VA: AtomicU64 = AtomicU64::new(0);
-/// Base virtual address (`PD[1]`, 2 MiB-aligned) of the guarded hardware stack & IST L1 page table.
+/// Base virtual address (`PD[1..5]`, 2 MiB-aligned) of the guarded hardware stack & IST L1 page tables.
 static SMP_GUARDED_STACKS_VA: AtomicU64 = AtomicU64::new(0);
 /// Cross-CPU TLB shootdown IPI (`vector 0x42`) acknowledgement counter in `.bss` (`RW+NX`).
 static HW_TLB_SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
+/// Bitmask of online CPUs (`bit c = 1` for online CPU `c`, `0..32`) participating in TLB shootdowns.
+static HW_TLB_ONLINE_MASK: AtomicU32 = AtomicU32::new(1);
+/// Per-CPU TLB shootdown ACK bitmask (`bit c = 1` set atomically by `ISR_TLB_SHOOTDOWN` on CPU `c`).
+static HW_TLB_ACK_MASK: AtomicU32 = AtomicU32::new(0);
+/// Serialization mutex around `smp_shootdown_mask` so `HW_TLB_ACK_MASK` tracks one round at a time.
+static TLB_SHOOTDOWN_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 /// Non-Maskable Interrupt (`vector 2` on `IST2`) counter in `.bss` (`RW+NX`).
 static HW_NMI_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Hardware `STR` Task Register selector observed on each online CPU (`0x28 + cpu * 0x10`).
-static HW_CPU_TR_SEL: [AtomicU16; MAX_SMP_CPUS] = [
-    AtomicU16::new(0),
-    AtomicU16::new(0),
-    AtomicU16::new(0),
-    AtomicU16::new(0),
-];
+static HW_CPU_TR_SEL: [AtomicU16; MAX_SMP_CPUS] = [const { AtomicU16::new(0) }; MAX_SMP_CPUS];
 /// Hardware CPU security feature bitmask (`NXE | WP | SMEP | SMAP | UMIP | FSGSBASE`) observed per CPU.
-static HW_AP_SEC_BITS: [AtomicU32; MAX_SMP_CPUS] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
-/// Expected Local APIC IDs resolved from firmware ACPI `MADT` (or architectural fallback) per slot.
-static EXPECTED_APIC_IDS: [AtomicU32; MAX_SMP_CPUS] = [
-    AtomicU32::new(0),
-    AtomicU32::new(u32::MAX),
-    AtomicU32::new(u32::MAX),
-    AtomicU32::new(u32::MAX),
-];
+static HW_AP_SEC_BITS: [AtomicU32; MAX_SMP_CPUS] = [const { AtomicU32::new(0) }; MAX_SMP_CPUS];
+/// Expected Local APIC / x2APIC IDs resolved from firmware ACPI `MADT` (or architectural fallback).
+static EXPECTED_APIC_IDS: [AtomicU32; MAX_SMP_CPUS] =
+    [const { AtomicU32::new(u32::MAX) }; MAX_SMP_CPUS];
+/// Number of CPUs discovered from ACPI MADT (or fallback target count).
+static EXPECTED_CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
+/// True if firmware ACPI MADT reported any x2APIC ID `> 0xFE`.
+static ACPI_MADT_REQUIRES_X2APIC: AtomicBool = AtomicBool::new(false);
+/// True if CPUID.01H:ECX[bit 21] advertises x2APIC support.
+static X2APIC_CAPABLE: AtomicBool = AtomicBool::new(false);
+/// True once BSP (and every brought-up AP) operates in x2APIC MSR mode (`IA32_APIC_BASE.EXTD = 1`).
+static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True once `LAPIC_PHYS_BASE` (`0xFEE0_0000`) has been mapped into `PHYS_MAP_OFFSET`.
 static LAPIC_MMIO_READY: AtomicBool = AtomicBool::new(false);
 /// True if a valid firmware ACPI `MADT` (`"APIC"`) table was discovered via `RSDP -> XSDT/RSDT`.
 static ACPI_MADT_FOUND: AtomicBool = AtomicBool::new(false);
 /// Firmware HPET MMIO base physical address discovered via ACPI `"HPET"` table (`0` if absent).
 static ACPI_HPET_PHYS: AtomicU64 = AtomicU64::new(0);
-///Firmware Intel VT-d `"DMAR"` table discovery flag and primary `DRHD` MMIO base (`0` if absent).
+/// Firmware Intel VT-d `"DMAR"` table discovery flag and primary `DRHD` MMIO base (`0` if absent).
 static ACPI_DMAR_FOUND: AtomicBool = AtomicBool::new(false);
 static ACPI_DMAR_DRHD0_PHYS: AtomicU64 = AtomicU64::new(0);
 /// Firmware IOAPIC MMIO base (`default 0xFEC0_0000`) and `COM1` Global System Interrupt (`default 4`).
@@ -323,57 +304,24 @@ struct ApCryptoScratch([AtomicU8; AP_CRYPTO_BUF_CAP]);
 
 impl ApCryptoScratch {
     const fn new() -> Self {
-        #[allow(clippy::declare_interior_mutable_const)]
-        const ZERO: AtomicU8 = AtomicU8::new(0);
-        Self([ZERO; AP_CRYPTO_BUF_CAP])
+        Self([const { AtomicU8::new(0) }; AP_CRYPTO_BUF_CAP])
     }
 }
 
-/// Lock-free per-AP (`CPU 1..3`) cryptographic digest work slots tagged with monotonic 64-bit job IDs
+/// Lock-free per-AP (`CPU 1..31`) cryptographic digest work slots tagged with monotonic 64-bit job IDs
 /// and backed by static `.bss` buffers so timed-out jobs can never return stale digests or read popped stacks.
-static AP_CRYPTO_BUF: [ApCryptoScratch; MAX_SMP_CPUS] = [
-    ApCryptoScratch::new(),
-    ApCryptoScratch::new(),
-    ApCryptoScratch::new(),
-    ApCryptoScratch::new(),
-];
-static AP_CRYPTO_LEN: [core::sync::atomic::AtomicUsize; MAX_SMP_CPUS] = [
-    core::sync::atomic::AtomicUsize::new(0),
-    core::sync::atomic::AtomicUsize::new(0),
-    core::sync::atomic::AtomicUsize::new(0),
-    core::sync::atomic::AtomicUsize::new(0),
-];
-static AP_CRYPTO_OUT: [[AtomicU64; 4]; MAX_SMP_CPUS] = [
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-];
+static AP_CRYPTO_BUF: [ApCryptoScratch; MAX_SMP_CPUS] =
+    [const { ApCryptoScratch::new() }; MAX_SMP_CPUS];
+static AP_CRYPTO_LEN: [AtomicUsize; MAX_SMP_CPUS] = [const { AtomicUsize::new(0) }; MAX_SMP_CPUS];
+static AP_CRYPTO_OUT: [[AtomicU64; 4]; MAX_SMP_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 4] }; MAX_SMP_CPUS];
 static NEXT_AP_CRYPTO_JOB_ID: AtomicU64 = AtomicU64::new(1);
-static AP_CRYPTO_REQ_JOB: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static AP_CRYPTO_DONE_JOB: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static AP_CRYPTO_LAST_SEEN: [AtomicU64; MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
-static AP_CRYPTO_BUSY: [AtomicBool; MAX_SMP_CPUS] = [
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-];
+static AP_CRYPTO_REQ_JOB: [AtomicU64; MAX_SMP_CPUS] = [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
+static AP_CRYPTO_DONE_JOB: [AtomicU64; MAX_SMP_CPUS] = [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
+static AP_CRYPTO_LAST_SEEN: [AtomicU64; MAX_SMP_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_SMP_CPUS];
+static AP_CRYPTO_BUSY: [AtomicBool; MAX_SMP_CPUS] =
+    [const { AtomicBool::new(false) }; MAX_SMP_CPUS];
 static HW_AP_CRYPTO_JOBS: AtomicU64 = AtomicU64::new(0);
 /// True once `init_early_bsp_gdt_idt_tss` installed `RUNTIME_GDT`, `RUNTIME_TSS` (`0x28`), and `RUNTIME_IDT` on `CPU 0`.
 static BSP_EARLY_IDT_READY: AtomicBool = AtomicBool::new(false);
@@ -392,32 +340,138 @@ static SMP_WATCHDOG: spin::Mutex<target_enterprise::smp::SmpLockupWatchdog<MAX_S
 /// Saved scheduler `%rsp` when switching from the BSP into a worker thread stack.
 static BSP_SCHED_RSP: AtomicU64 = AtomicU64::new(0);
 /// Saved `%rsp` per hardware-context-switched kernel thread (`0..4`).
-static KTHREAD_RSP: [AtomicU64; NUM_KTHREADS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static KTHREAD_RSP: [AtomicU64; NUM_KTHREADS] = [const { AtomicU64::new(0) }; NUM_KTHREADS];
 /// Hardware `%rsp` observed inside each kernel thread during its execution quantum.
-pub(crate) static KTHREAD_OBSERVED_RSP: [AtomicU64; NUM_KTHREADS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+pub(crate) static KTHREAD_OBSERVED_RSP: [AtomicU64; NUM_KTHREADS] =
+    [const { AtomicU64::new(0) }; NUM_KTHREADS];
 /// Per-thread hardware stack context-switch counter (`0..4`).
-pub(crate) static HW_THREAD_SWITCHES: [AtomicU64; NUM_KTHREADS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+pub(crate) static HW_THREAD_SWITCHES: [AtomicU64; NUM_KTHREADS] =
+    [const { AtomicU64::new(0) }; NUM_KTHREADS];
 /// Index (`0..4`) of the currently executing hardware kernel thread.
 static CURRENT_KTHREAD_ID: AtomicUsize = AtomicUsize::new(0);
 /// Round-robin cursor for hardware thread context switching.
 static NEXT_KTHREAD_CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// True once `smp_hw_init` has mapped `0x8000` and initialized the thread stacks.
 static SMP_HW_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Read a 64-bit Model-Specific Register (`rdmsr`).
+#[inline]
+// SAFETY: Caller must execute at CPL=0 with a valid architectural MSR index.
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: Guaranteed by caller contract.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Write a 64-bit Model-Specific Register (`wrmsr`).
+#[inline]
+// SAFETY: Caller must execute at CPL=0 with a valid architectural MSR index and value.
+unsafe fn wrmsr(msr: u32, val: u64) {
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    // SAFETY: Guaranteed by caller contract.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Probe `CPUID.01H:ECX[bit 21]` to detect hardware x2APIC support.
+#[inline]
+fn cpu_supports_x2apic() -> bool {
+    let ecx: u32;
+    // SAFETY: `cpuid` with leaf 1 is supported on all x86-64 CPUs; preserve `rbx` around `cpuid`.
+    unsafe {
+        asm!(
+            "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "pop rbx",
+            out("ecx") ecx,
+            out("eax") _,
+            out("edx") _,
+            options(preserves_flags),
+        );
+    }
+    (ecx & (1u32 << 21)) != 0
+}
+
+/// Return `true` iff the kernel Local APIC layer is currently operating in x2APIC MSR mode.
+#[inline]
+pub(crate) fn is_x2apic_active() -> bool {
+    X2APIC_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Dual-mode Local APIC 32-bit register read: uses x2APIC MSR `0x800 + (mmio_off >> 4)` when
+/// x2APIC is active, or `mmio_read32(LAPIC_PHYS_BASE + mmio_off)` in xAPIC mode.
+#[inline]
+// SAFETY: Caller must execute at CPL=0 after `LAPIC_MMIO_READY` or x2APIC activation.
+pub(crate) unsafe fn lapic_read32(mmio_off: u64) -> u32 {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        let msr = MSR_X2APIC_BASE + ((mmio_off >> 4) as u32);
+        // SAFETY: Valid x2APIC architectural register MSR at CPL=0.
+        unsafe { rdmsr(msr) as u32 }
+    } else {
+        // SAFETY: `LAPIC_PHYS_BASE` was mapped uncached via `ensure_mmio_page`.
+        unsafe { mmio_read32(LAPIC_PHYS_BASE + mmio_off) }
+    }
+}
+
+/// Dual-mode Local APIC 32-bit register write: uses x2APIC MSR `0x800 + (mmio_off >> 4)` when
+/// x2APIC is active, or `mmio_write32(LAPIC_PHYS_BASE + mmio_off, val)` in xAPIC mode.
+#[inline]
+// SAFETY: Caller must execute at CPL=0 after `LAPIC_MMIO_READY` or x2APIC activation.
+pub(crate) unsafe fn lapic_write32(mmio_off: u64, val: u32) {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        let msr = MSR_X2APIC_BASE + ((mmio_off >> 4) as u32);
+        // SAFETY: Valid x2APIC architectural register MSR at CPL=0.
+        unsafe { wrmsr(msr, val as u64) }
+    } else {
+        // SAFETY: `LAPIC_PHYS_BASE` was mapped uncached via `ensure_mmio_page`.
+        unsafe { mmio_write32(LAPIC_PHYS_BASE + mmio_off, val) }
+    }
+}
+
+/// Dual-mode read of the executing CPU's hardware Local APIC ID (`32-bit` in x2APIC, `8-bit` in xAPIC).
+#[inline]
+// SAFETY: Caller must execute at CPL=0 after Local APIC initialization.
+pub(crate) unsafe fn lapic_read_id() -> u32 {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: x2APIC ID MSR `0x802` returns the full unshifted 32-bit APIC ID.
+        unsafe { rdmsr(MSR_X2APIC_BASE + 2) as u32 }
+    } else {
+        // SAFETY: xAPIC MMIO `0x020` stores the 8-bit APIC ID in bits `31:24`.
+        unsafe { mmio_read32(LAPIC_PHYS_BASE + LAPIC_ID) >> 24 }
+    }
+}
+
+/// Enable x2APIC mode (`IA32_APIC_BASE |= EN | EXTD`) on the executing CPU core.
+#[inline]
+// SAFETY: Caller must verify `cpu_supports_x2apic()` before calling at CPL=0.
+unsafe fn enable_x2apic_on_current_cpu() {
+    // SAFETY: `IA32_APIC_BASE` (`0x1B`) is architectural on x86-64; setting EN+EXTD activates x2APIC.
+    unsafe {
+        let cur = rdmsr(MSR_IA32_APIC_BASE);
+        if (cur & (APIC_BASE_ENABLE | APIC_BASE_X2APIC)) != (APIC_BASE_ENABLE | APIC_BASE_X2APIC) {
+            wrmsr(MSR_IA32_APIC_BASE, cur | APIC_BASE_ENABLE | APIC_BASE_X2APIC);
+        }
+    }
+}
 
 /// Translate a physical address inside `0x8000..0x9000` into its dedicated
 /// Supervisor Read+Execute (`W^X`, `PTE_W = 0`, `PTE_NX = 0`) higher-half virtual address.
@@ -430,20 +484,85 @@ fn smp_rx_va(phys: u64) -> u64 {
     }
 }
 
-/// Poll the Local APIC `ICR_LO` Delivery Status bit (`bit 12`) until Idle (`0`) or bounded timeout.
+/// Delay for approximately `us` microseconds using calibrated `RDTSC` (bounded spin fallback if uncalibrated).
+#[inline]
+fn tsc_delay_us(us: u64) {
+    let hz = ensure_tsc_calibrated();
+    let cycles = ((hz as u128).saturating_mul(us.max(1) as u128) / 1_000_000) as u64;
+    let deadline = read_tsc().wrapping_add(cycles.max(1_000));
+    while !tsc_past_deadline(deadline) {
+        core::hint::spin_loop();
+    }
+}
+
+/// Poll the Local APIC `ICR_LO` Delivery Status bit (`bit 12`) until Idle (`0`) or a calibrated
+/// `10 ms` hardware `RDTSC` deadline expires (no-op in x2APIC mode where `wrmsr(0x830)` is atomic).
 #[inline]
 // SAFETY: Caller must execute at CPL=0 after `ensure_mmio_page(LAPIC_PHYS_BASE)` mapped `0xFEE0_0000`.
 unsafe fn wait_lapic_icr_idle() {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let icr_lo_va = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ICR_LO).cast::<u32>();
-    let mut spins = 0u32;
-    while (unsafe { core::ptr::read_volatile(icr_lo_va) } & (1 << 12)) != 0 && spins < 50_000 {
-        core::hint::spin_loop();
-        spins += 1;
+    let cal_hz = CALIBRATED_TSC_HZ.load(Ordering::Relaxed);
+    if cal_hz != 0 {
+        let deadline = read_tsc().wrapping_add(((cal_hz as u128) * 10 / 1_000) as u64);
+        while (unsafe { core::ptr::read_volatile(icr_lo_va) } & (1 << 12)) != 0 {
+            if tsc_past_deadline(deadline) {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    } else {
+        let mut spins = 0u32;
+        while (unsafe { core::ptr::read_volatile(icr_lo_va) } & (1 << 12)) != 0 && spins < 50_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+    }
+}
+
+/// Send an IPI with `icr_low` to `target_apic_id` using x2APIC 64-bit `MSR 0x830` or xAPIC MMIO.
+#[inline]
+// SAFETY: Caller must execute at CPL=0 after Local APIC setup.
+unsafe fn lapic_send_ipi_target(target_apic_id: u32, icr_low: u32) {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let val = ((target_apic_id as u64) << 32) | (icr_low as u64);
+        // SAFETY: `MSR_X2APIC_ICR` (`0x830`) accepts full 32-bit dest APIC ID in bits `63:32`.
+        unsafe { wrmsr(MSR_X2APIC_ICR, val) };
+    } else {
+        // SAFETY: xAPIC MMIO ICR high/low write sequence under `wait_lapic_icr_idle`.
+        unsafe {
+            wait_lapic_icr_idle();
+            mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_HI, target_apic_id << 24);
+            mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_LO, icr_low);
+            wait_lapic_icr_idle();
+        }
+    }
+}
+
+/// Send a Fixed broadcast-excluding-self IPI (`vector`) via x2APIC MSR or xAPIC MMIO.
+#[inline]
+// SAFETY: Caller must execute at CPL=0 after Local APIC setup.
+unsafe fn lapic_send_ipi_all_excluding_self(vector: u32) {
+    let icr_low = 0x000C_4000 | (vector & 0xFF);
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // SAFETY: `MSR_X2APIC_ICR` with shorthand `All Excluding Self` (`0b11 << 18`).
+        unsafe { wrmsr(MSR_X2APIC_ICR, icr_low as u64) };
+    } else {
+        // SAFETY: `LAPIC_PHYS_BASE` is mapped and `wait_lapic_icr_idle` drained prior IPIs.
+        unsafe {
+            wait_lapic_icr_idle();
+            let icr_lo_va = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ICR_LO).cast::<u32>();
+            core::ptr::write_volatile(icr_lo_va, icr_low);
+        }
     }
 }
 
 /// Send a broadcast Doorbell IPI (`vector 0x41`, All-Excluding-Self `0x000C_4041`)
-/// via the BSP Local APIC `ICR_LO` (`0xFEE0_0300`) to wake sleeping AP cores from `HLT`.
+/// to wake sleeping AP cores from `HLT`.
 #[inline]
 pub(crate) fn ring_smp_doorbell() {
     let online = HW_ONLINE_CPUS.load(Ordering::Relaxed);
@@ -451,12 +570,9 @@ pub(crate) fn ring_smp_doorbell() {
         return;
     }
     HW_IPI_DOORBELLS.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: `LAPIC_PHYS_BASE` (`0xFEE0_0000`) is mapped by `smp_hw_init` and writing `0x000C_4041`
-    // to `ICR_LO` (`0xFEE0_0300`) after `wait_lapic_icr_idle` sends a Fixed broadcast-excluding-self IPI.
+    // SAFETY: Local APIC (xAPIC or x2APIC) is initialized and vector `0x41` is bound in `RUNTIME_IDT`.
     unsafe {
-        wait_lapic_icr_idle();
-        let icr_lo_va = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ICR_LO).cast::<u32>();
-        core::ptr::write_volatile(icr_lo_va, 0x000C_4000 | SMP_DOORBELL_VECTOR);
+        lapic_send_ipi_all_excluding_self(SMP_DOORBELL_VECTOR);
     }
 }
 
@@ -472,7 +588,7 @@ pub(crate) fn read_hw_irq_wakeups() -> u64 {
 /// Push a parallel work seed onto a secondary AP core's queue and ring the Doorbell IPI (`0x41`).
 #[inline]
 pub(crate) fn push_smp_work(seed: u64) {
-    let online = HW_ONLINE_CPUS.load(Ordering::Acquire);
+    let online = HW_ONLINE_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
     let head = SMP_WORK_HEAD.fetch_add(1, Ordering::AcqRel);
     let target = if online > 1 {
         1 + (head % (online - 1))
@@ -502,13 +618,18 @@ fn execute_parallel_work_unit(seed: u64, cpu_id: u64) -> u64 {
     acc ^ (acc >> 31)
 }
 
-/// Return `(bottom_guard_va, base_va, top_va)` for per-CPU guarded 16 KiB stack `cpu_idx` (`0..4`).
+/// Return `(bottom_guard_va, base_va, top_va)` for per-CPU guarded 16 KiB stack `cpu_idx` (`0..mapped_cpus`).
 #[inline]
 fn guarded_ap_stack_bounds_va(cpu_idx: usize) -> (u64, u64, u64) {
+    let mapped = SMP_MAPPED_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
+    if cpu_idx >= mapped {
+        panic!("SMP_HW: guarded AP stack cpu_idx out of bounds");
+    }
     let region = SMP_GUARDED_STACKS_VA.load(Ordering::Acquire);
-    match target_enterprise::memory::kernel_guards::guarded_stack16k_bounds_va(
+    match target_enterprise::memory::kernel_guards::guarded_stack16k_bounds_va_multi(
         region,
-        cpu_idx & (MAX_SMP_CPUS - 1),
+        target_enterprise::memory::kernel_guards::MAX_GUARDED_STACK_PTS,
+        cpu_idx,
     ) {
         Some(v) => v,
         None => panic!("SMP_HW: uninitialized guarded AP stack VA"),
@@ -518,10 +639,15 @@ fn guarded_ap_stack_bounds_va(cpu_idx: usize) -> (u64, u64, u64) {
 /// Return `(bottom_guard_va, base_va, top_va)` for guarded 16 KiB kernel thread stack `tid` (`0..4`).
 #[inline]
 fn guarded_kthread_stack_bounds_va(tid: usize) -> (u64, u64, u64) {
+    if tid >= NUM_KTHREADS {
+        panic!("SMP_HW: guarded kthread tid out of bounds");
+    }
+    let mapped = SMP_MAPPED_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
     let region = SMP_GUARDED_STACKS_VA.load(Ordering::Acquire);
-    match target_enterprise::memory::kernel_guards::guarded_stack16k_bounds_va(
+    match target_enterprise::memory::kernel_guards::guarded_stack16k_bounds_va_multi(
         region,
-        MAX_SMP_CPUS + (tid & (NUM_KTHREADS - 1)),
+        target_enterprise::memory::kernel_guards::MAX_GUARDED_STACK_PTS,
+        mapped + tid,
     ) {
         Some(v) => v,
         None => panic!("SMP_HW: uninitialized guarded kthread stack VA"),
@@ -531,11 +657,16 @@ fn guarded_kthread_stack_bounds_va(tid: usize) -> (u64, u64, u64) {
 /// Return `(bottom_guard_va, base_va, top_va)` for per-CPU guarded 4 KiB `IST1` (`#DF`) stack `cpu_idx`.
 #[inline]
 fn guarded_ist1_bounds_va(cpu_idx: usize) -> (u64, u64, u64) {
+    let mapped = SMP_MAPPED_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
+    if cpu_idx >= mapped {
+        panic!("SMP_HW: guarded IST1 cpu_idx out of bounds");
+    }
     let region = SMP_GUARDED_STACKS_VA.load(Ordering::Acquire);
-    match target_enterprise::memory::kernel_guards::guarded_ist4k_bounds_va(
+    match target_enterprise::memory::kernel_guards::guarded_ist4k_bounds_va_multi(
         region,
-        MAX_SMP_CPUS + NUM_KTHREADS,
-        cpu_idx & (MAX_SMP_CPUS - 1),
+        target_enterprise::memory::kernel_guards::MAX_GUARDED_STACK_PTS,
+        mapped + NUM_KTHREADS,
+        cpu_idx,
     ) {
         Some(v) => v,
         None => panic!("SMP_HW: uninitialized guarded IST1 stack VA"),
@@ -545,32 +676,64 @@ fn guarded_ist1_bounds_va(cpu_idx: usize) -> (u64, u64, u64) {
 /// Return `(bottom_guard_va, base_va, top_va)` for per-CPU guarded 4 KiB `IST2` (`#NMI`/`#MC`) stack `cpu_idx`.
 #[inline]
 fn guarded_ist2_bounds_va(cpu_idx: usize) -> (u64, u64, u64) {
+    let mapped = SMP_MAPPED_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
+    if cpu_idx >= mapped {
+        panic!("SMP_HW: guarded IST2 cpu_idx out of bounds");
+    }
     let region = SMP_GUARDED_STACKS_VA.load(Ordering::Acquire);
-    match target_enterprise::memory::kernel_guards::guarded_ist4k_bounds_va(
+    match target_enterprise::memory::kernel_guards::guarded_ist4k_bounds_va_multi(
         region,
-        MAX_SMP_CPUS + NUM_KTHREADS,
-        MAX_SMP_CPUS + (cpu_idx & (MAX_SMP_CPUS - 1)),
+        target_enterprise::memory::kernel_guards::MAX_GUARDED_STACK_PTS,
+        mapped + NUM_KTHREADS,
+        mapped + cpu_idx,
     ) {
         Some(v) => v,
         None => panic!("SMP_HW: uninitialized guarded IST2 stack VA"),
     }
 }
 
-/// Return the 16-byte 64-bit TSS selector in `RUNTIME_GDT` (`0x28 + cpu_idx * 0x10`).
+/// Return the 16-byte 64-bit TSS selector in `RUNTIME_GDT` (`0x28 + cpu_idx * 0x10`),
+/// failing closed (`panic!`) if `cpu_idx >= MAX_SMP_CPUS` instead of wrapping onto CPU 0.
 #[inline(always)]
 const fn cpu_tss_selector(cpu_idx: usize) -> u16 {
-    (0x28 + (cpu_idx & (MAX_SMP_CPUS - 1)) * 0x10) as u16
+    if cpu_idx >= MAX_SMP_CPUS {
+        panic!("SMP_HW: TSS cpu_idx >= MAX_SMP_CPUS");
+    }
+    (0x28 + cpu_idx * 0x10) as u16
+}
+
+/// Return the logical CPU index (`0..MAX_SMP_CPUS`) of the executing core from its current
+/// hardware Task Register (`STR`) or APIC ID lookup, defaulting to `0` on early BSP boot.
+#[inline]
+fn current_cpu_idx() -> usize {
+    if is_bsp_idt_ready() {
+        let tr: u16;
+        // SAFETY: `str` reads the active Task Register at CPL=0 with no side effects.
+        unsafe {
+            asm!("str {:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
+        }
+        if tr >= 0x28 && ((tr - 0x28) & 0x0F) == 0 {
+            let idx = ((tr - 0x28) >> 4) as usize;
+            if idx < MAX_SMP_CPUS {
+                return idx;
+            }
+        }
+    }
+    0
 }
 
 /// Account for any Local APIC interrupt vector (`0x30..0xFE`) that entered the Ring-3 KPTI
-/// supervisor preemption bridge (`sup_idt_pa`) prior to issuing `LAPIC_EOI` in Ring-0.
+/// supervisor preemption bridge (`sup_idt_pa`) on `cpu_id` prior to issuing `LAPIC_EOI` in Ring-0.
 #[inline]
-pub(crate) fn account_ring3_intercepted_apic_irq(vec: u32) {
+pub(crate) fn account_ring3_intercepted_apic_irq_on_cpu(vec: u32, cpu_id: u8) {
     match vec {
         LAPIC_TIMER_VECTOR => {
             HW_IRQ_WAKEUP_COUNTER.fetch_add(1, Ordering::Relaxed);
         }
         SMP_TLB_SHOOTDOWN_VECTOR => {
+            if (cpu_id as usize) < MAX_SMP_CPUS {
+                HW_TLB_ACK_MASK.fetch_or(1u32 << (cpu_id as u32), Ordering::Release);
+            }
             HW_TLB_SHOOTDOWN_ACKS.fetch_add(1, Ordering::Release);
         }
         IOAPIC_IO_WAKE_VECTOR => {
@@ -586,33 +749,69 @@ pub(crate) fn account_ring3_intercepted_apic_irq(vec: u32) {
     }
 }
 
-/// Broadcast a Cross-CPU TLB Shootdown IPI (`vector 0x42`, All-Excluding-Self) and wait
-/// (bounded) for all online peer APs to reload `CR3` and acknowledge via `HW_TLB_SHOOTDOWN_ACKS`.
-pub(crate) fn smp_broadcast_tlb_shootdown() {
+/// Send a targeted or broadcast Cross-CPU TLB Shootdown IPI (`vector 0x42`) to every online peer
+/// core selected in `target_cpu_mask`, waiting up to a calibrated `50 ms` `RDTSC` deadline for
+/// per-CPU ACK bits in `HW_TLB_ACK_MASK`.
+///
+/// Returns the bitmask of targeted peer CPUs that failed to acknowledge (`0` = 100% ACKed),
+/// reporting any non-responding CPU bits to `SMP_WATCHDOG`.
+pub(crate) fn smp_shootdown_mask(target_cpu_mask: u32) -> u32 {
     if !SMP_HW_INITIALIZED.load(Ordering::Acquire) {
-        return;
+        return 0;
     }
-    let online = HW_ONLINE_CPUS.load(Ordering::Acquire);
+    let online = HW_ONLINE_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
     if online <= 1 {
-        return;
+        return 0;
     }
-    let peers = (online - 1) as u64;
-    let before = HW_TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire);
-    // SAFETY: `LAPIC_PHYS_BASE` is mapped and `ISR_TLB_SHOOTDOWN` is installed on vector `0x42`.
+    let self_cpu = current_cpu_idx();
+    let self_bit = if self_cpu < 32 { 1u32 << (self_cpu as u32) } else { 1u32 };
+    let online_peers = HW_TLB_ONLINE_MASK.load(Ordering::Acquire) & !self_bit;
+    let expected_mask = target_cpu_mask & online_peers;
+    if expected_mask == 0 {
+        return 0;
+    }
+
+    let _guard = TLB_SHOOTDOWN_LOCK.lock();
+    HW_TLB_ACK_MASK.store(0, Ordering::SeqCst);
+
+    // SAFETY: Local APIC (xAPIC/x2APIC) is active and `ISR_TLB_SHOOTDOWN` is installed on vector `0x42`.
     unsafe {
-        wait_lapic_icr_idle();
-        let icr_lo_va = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ICR_LO).cast::<u32>();
-        core::ptr::write_volatile(icr_lo_va, 0x000C_4000 | SMP_TLB_SHOOTDOWN_VECTOR);
+        if expected_mask == online_peers {
+            lapic_send_ipi_all_excluding_self(SMP_TLB_SHOOTDOWN_VECTOR);
+        } else {
+            let mut c = 0usize;
+            while c < online && c < 32 {
+                if (expected_mask & (1u32 << (c as u32))) != 0 {
+                    let apic_id = HW_APIC_IDS[c].load(Ordering::Acquire);
+                    if apic_id != u32::MAX {
+                        lapic_send_ipi_target(apic_id, 0x0000_4000 | SMP_TLB_SHOOTDOWN_VECTOR);
+                    }
+                }
+                c += 1;
+            }
+        }
     }
-    let deadline_tsc = read_tsc().wrapping_add(ensure_tsc_calibrated() / 20);
-    let mut spins = 0u32;
-    while HW_TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire) < before.saturating_add(peers) {
-        if spins >= 2_000_000 && read_tsc().wrapping_sub(deadline_tsc) < (u64::MAX / 2) {
+
+    let deadline_tsc = tsc_deadline_ms(50);
+    while (HW_TLB_ACK_MASK.load(Ordering::Acquire) & expected_mask) != expected_mask {
+        if tsc_past_deadline(deadline_tsc) {
             break;
         }
         core::hint::spin_loop();
-        spins = spins.saturating_add(1);
     }
+    let missing = expected_mask & !HW_TLB_ACK_MASK.load(Ordering::Acquire);
+    if missing != 0 {
+        if let Some(mut wd) = SMP_WATCHDOG.try_lock() {
+            wd.flag_unresponsive_mask(missing);
+        }
+    }
+    missing
+}
+
+/// Broadcast a Cross-CPU TLB Shootdown IPI (`vector 0x42`, All-Excluding-Self) and wait
+/// (bounded by calibrated `RDTSC`) for all online peer APs to reload `CR3` and acknowledge.
+pub(crate) fn smp_broadcast_tlb_shootdown() {
+    let _ = smp_shootdown_mask(u32::MAX);
 }
 
 /// Read the CPU 64-bit Time-Stamp Counter (`RDTSC`).
@@ -714,8 +913,17 @@ pub(crate) fn init_early_bsp_gdt_idt_tss() {
     {
         return;
     }
+    AP_BOOT_READY[0].store(true, Ordering::Release);
+    HW_CPU_TICKS[0].store(1, Ordering::Release);
+    HW_CPU_JOBS[0].store(1, Ordering::Release);
+    HW_TLB_ONLINE_MASK.store(1, Ordering::Release);
+    let x2_cap = cpu_supports_x2apic();
+    X2APIC_CAPABLE.store(x2_cap, Ordering::Release);
     // SAFETY: Called at CPL=0 right after `set_phys_offset` initialized `PHYS_MAP_OFFSET` and `PT_ALLOC_NEXT`.
     unsafe {
+        if x2_cap && (rdmsr(MSR_IA32_APIC_BASE) & APIC_BASE_X2APIC) != 0 {
+            X2APIC_ACTIVE.store(true, Ordering::Release);
+        }
         let bsp_sec = crate::banners_arch_platform::enable_cpu_memory_protections();
         HW_AP_SEC_BITS[0].store(bsp_sec, Ordering::Release);
         let _ = map_smp_rx_trampoline_page();
@@ -860,22 +1068,20 @@ pub extern "C" fn kernel_cpu_exception_handler(
 /// Best-effort broadcast of the Emergency Panic Halt IPI (`vector 0x43`, All-Excluding-Self)
 /// so peer APs immediately execute `cli; hlt; jmp -3` during crash containment.
 pub(crate) fn smp_broadcast_panic_halt() {
-    if !LAPIC_MMIO_READY.load(Ordering::Relaxed) {
+    if !LAPIC_MMIO_READY.load(Ordering::Relaxed) && !X2APIC_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: `LAPIC_PHYS_BASE` was mapped; bounded wait + Fixed broadcast-excluding-self IPI.
+    // SAFETY: Local APIC (xAPIC or x2APIC) is active; sends Fixed broadcast-excluding-self IPI.
     unsafe {
-        wait_lapic_icr_idle();
-        let icr_lo_va = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ICR_LO).cast::<u32>();
-        core::ptr::write_volatile(icr_lo_va, 0x000C_4000 | SMP_PANIC_HALT_VECTOR);
+        lapic_send_ipi_all_excluding_self(SMP_PANIC_HALT_VECTOR);
     }
 }
 
-/// Non-panicking read of the executing CPU's hardware Local APIC ID (`0xFEE0_0020 >> 24`) for crash forensics.
+/// Non-panicking read of the executing CPU's hardware Local APIC / x2APIC ID for crash forensics.
 pub(crate) fn read_current_lapic_id_safe() -> u32 {
-    if LAPIC_MMIO_READY.load(Ordering::Relaxed) {
-        // SAFETY: `LAPIC_PHYS_BASE` was mapped via `ensure_mmio_page`.
-        unsafe { core::ptr::read_volatile(pa_to_va(LAPIC_PHYS_BASE + LAPIC_ID).cast::<u32>()) >> 24 }
+    if LAPIC_MMIO_READY.load(Ordering::Relaxed) || X2APIC_ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: Local APIC (xAPIC MMIO or x2APIC MSR `0x802`) is active at CPL=0.
+        unsafe { lapic_read_id() }
     } else {
         HW_APIC_IDS[0].load(Ordering::Relaxed)
     }
@@ -884,15 +1090,14 @@ pub(crate) fn read_current_lapic_id_safe() -> u32 {
 /// Restore `cpu_idx`'s permanent guarded `RUNTIME_TSS` (`0x28 + cpu_idx * 0x10`) after a Ring-3
 /// quantum temporarily loaded a process-local TSS into `TR`.
 pub(crate) fn restore_cpu_runtime_tss_if_active(cpu_idx: usize) {
-    if !is_bsp_idt_ready() {
+    if !is_bsp_idt_ready() || cpu_idx >= MAX_SMP_CPUS {
         return;
     }
-    let c = cpu_idx & (MAX_SMP_CPUS - 1);
-    let sel = cpu_tss_selector(c);
-    // Clear the Busy bit (`0x02` in Type `0x8B -> 0x89`) in `RUNTIME_GDT` before `ltr`.
-    // SAFETY: `RUNTIME_GDT_PHYS + sel` is `cpu_idx`'s exclusive 16-byte 64-bit TSS descriptor in mapped RAM.
+    let sel = cpu_tss_selector(cpu_idx);
+    // Clear the Busy bit (`0x02` in Type `0x8B -> 0x89`) in `RUNTIME_GDT_PAGE` before `ltr`.
+    // SAFETY: `RUNTIME_GDT_PAGE + sel` is `cpu_idx`'s exclusive 16-byte 64-bit TSS descriptor in `.bss`.
     unsafe {
-        let access_ptr = pa_to_va(RUNTIME_GDT_PHYS + (sel as u64) + 5);
+        let access_ptr = RUNTIME_GDT_PAGE.base_ptr().add((sel as usize) + 5);
         let acc = core::ptr::read_volatile(access_ptr);
         core::ptr::write_volatile(access_ptr, acc & !0x02);
         let obs_tr: u16;
@@ -903,7 +1108,7 @@ pub(crate) fn restore_cpu_runtime_tss_if_active(cpu_idx: usize) {
             obs = out(reg) obs_tr,
             options(nomem, nostack, preserves_flags),
         );
-        HW_CPU_TR_SEL[c].store(obs_tr, Ordering::Release);
+        HW_CPU_TR_SEL[cpu_idx].store(obs_tr, Ordering::Release);
     }
 }
 
@@ -916,13 +1121,16 @@ pub(crate) fn restore_cpu0_runtime_tss_if_active() {
 /// Invoke the 33-byte `load_runtime_gdt_idt_tss` stub via its Supervisor `RX` alias (`smp_rx_va(0x8780)`),
 /// loading `RUNTIME_GDTR`, `RUNTIME_IDTR`, `CS=0x08`/`SS=0x10`, and per-CPU 64-bit TSS (`0x28 + cpu_idx * 0x10`).
 #[inline(never)]
-// SAFETY: Caller must execute at CPL=0 after `init_runtime_idt_and_isrs` populated `RUNTIME_GDT`, `RUNTIME_TSS`, and `RUNTIME_IDT`.
+// SAFETY: Caller must execute at CPL=0 after `init_runtime_idt_and_isrs` populated `RUNTIME_GDT_PAGE`, `RUNTIME_TSS_PAGE`, and `RUNTIME_IDT`.
 unsafe fn invoke_load_runtime_gdt_idt_tss(cpu_idx: usize) {
+    if cpu_idx >= MAX_SMP_CPUS {
+        panic!("SMP_HW: invoke_load_runtime_gdt_idt_tss cpu_idx out of bounds");
+    }
     let sel = cpu_tss_selector(cpu_idx);
     // Clear TSS Busy bit (`0x8B -> 0x89`) in case this CPU reloads its runtime TSS.
-    // SAFETY: `RUNTIME_GDT_PHYS + sel` is a valid 16-byte TSS descriptor in mapped RAM.
+    // SAFETY: `RUNTIME_GDT_PAGE + sel` is a valid 16-byte TSS descriptor in mapped `.bss`.
     unsafe {
-        let access_ptr = pa_to_va(RUNTIME_GDT_PHYS + (sel as u64) + 5);
+        let access_ptr = RUNTIME_GDT_PAGE.base_ptr().add((sel as usize) + 5);
         let acc = core::ptr::read_volatile(access_ptr);
         core::ptr::write_volatile(access_ptr, acc & !0x02);
     }
@@ -932,12 +1140,12 @@ unsafe fn invoke_load_runtime_gdt_idt_tss(cpu_idx: usize) {
     let fn_ptr: unsafe extern "C" fn(u64, u64, u16) =
         // SAFETY: `smp_rx_va(0x8780)` is mapped Supervisor Read+Execute (`W^X`) and holds `LOAD_GDT_IDT_TSS_CODE`.
         unsafe { core::mem::transmute(code_va) };
-    // SAFETY: `gdtr_va`, `idtr_va`, and `sel` reference valid `RUNTIME_GDT`, `RUNTIME_IDT`, and per-CPU `Tss64`.
+    // SAFETY: `gdtr_va`, `idtr_va`, and `sel` reference valid `RUNTIME_GDT_PAGE`, `RUNTIME_IDT`, and per-CPU `Tss64`.
     unsafe {
         fn_ptr(gdtr_va, idtr_va, sel);
         let obs_tr: u16;
         asm!("str {:x}", out(reg) obs_tr, options(nomem, nostack, preserves_flags));
-        HW_CPU_TR_SEL[cpu_idx & (MAX_SMP_CPUS - 1)].store(obs_tr, Ordering::Release);
+        HW_CPU_TR_SEL[cpu_idx].store(obs_tr, Ordering::Release);
     }
 }
 
@@ -1152,53 +1360,319 @@ pub(crate) fn wait_for_dma_completion(
     }
 }
 
-/// Encode a 28-byte x86-64 Local APIC MSI/MSI-X ISR stub at `stub_phys` that atomically
-/// increments the `.bss` `u64` counter pointed to by `counter_ptr_phys` and writes `0` to `LAPIC_EOI`.
-const fn encode_msi_isr_stub(stub_phys: u64, counter_ptr_phys: u64, eoi_ptr_phys: u64) -> [u8; 28] {
-    let d_cnt = ((counter_ptr_phys as i32) - ((stub_phys as i32) + 8)).to_le_bytes();
-    let d_eoi = ((eoi_ptr_phys as i32) - ((stub_phys as i32) + 19)).to_le_bytes();
-    [
-        0x50, // push rax
-        0x48, 0x8B, 0x05, d_cnt[0], d_cnt[1], d_cnt[2], d_cnt[3], // mov rax, [rip + d_cnt]
-        0xF0, 0x48, 0xFF, 0x00, // lock inc qword ptr [rax]
-        0x48, 0x8B, 0x05, d_eoi[0], d_eoi[1], d_eoi[2], d_eoi[3], // mov rax, [rip + d_eoi]
-        0xC7, 0x00, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [rax], 0 (LAPIC_EOI)
-        0x58, // pop rax
-        0x48, 0xCF, // iretq
-    ]
+/// Encode an x86-64 Local APIC ISR stub at `stub_phys` that atomically increments the `.bss` `u64`
+/// counter pointed to by `counter_ptr_phys` and issues EOI (MMIO write in xAPIC mode or
+/// `wrmsr(0x80B, 0)` in x2APIC mode). Fits cleanly inside any 32-byte slot (`28` or `30` bytes).
+const fn encode_lapic_cnt_eoi_stub(
+    stub_phys: u64,
+    counter_ptr_phys: u64,
+    eoi_ptr_phys: u64,
+    x2apic: bool,
+) -> ([u8; 32], usize) {
+    let mut out = [0x90u8; 32];
+    if !x2apic {
+        let d_cnt = ((counter_ptr_phys as i32) - ((stub_phys as i32) + 8)).to_le_bytes();
+        let d_eoi = ((eoi_ptr_phys as i32) - ((stub_phys as i32) + 19)).to_le_bytes();
+        let bytes: [u8; 28] = [
+            0x50,
+            0x48, 0x8B, 0x05, d_cnt[0], d_cnt[1], d_cnt[2], d_cnt[3],
+            0xF0, 0x48, 0xFF, 0x00,
+            0x48, 0x8B, 0x05, d_eoi[0], d_eoi[1], d_eoi[2], d_eoi[3],
+            0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x58,
+            0x48, 0xCF,
+        ];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        (out, bytes.len())
+    } else {
+        let d_cnt = ((counter_ptr_phys as i32) - ((stub_phys as i32) + 10)).to_le_bytes();
+        let bytes: [u8; 30] = [
+            0x50, // push rax
+            0x51, // push rcx
+            0x52, // push rdx
+            0x48, 0x8B, 0x05, d_cnt[0], d_cnt[1], d_cnt[2], d_cnt[3], // mov rax, [rip + d_cnt]
+            0xF0, 0x48, 0xFF, 0x00, // lock inc qword ptr [rax]
+            0x31, 0xC0, // xor eax, eax
+            0x31, 0xD2, // xor edx, edx
+            0xB9, 0x0B, 0x08, 0x00, 0x00, // mov ecx, 0x80B (IA32_X2APIC_EOI)
+            0x0F, 0x30, // wrmsr
+            0x5A, // pop rdx
+            0x59, // pop rcx
+            0x58, // pop rax
+            0x48, 0xCF, // iretq
+        ];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        (out, bytes.len())
+    }
+}
+
+/// Encode `ISR_LAPIC_DOORBELL` (vector `0x41`) for xAPIC MMIO (`17` bytes) or x2APIC MSR (`19` bytes).
+const fn encode_lapic_doorbell_stub(
+    stub_phys: u64,
+    eoi_ptr_phys: u64,
+    x2apic: bool,
+) -> ([u8; 32], usize) {
+    let mut out = [0x90u8; 32];
+    if !x2apic {
+        let d_eoi = ((eoi_ptr_phys as i32) - ((stub_phys as i32) + 8)).to_le_bytes();
+        let bytes: [u8; 17] = [
+            0x50,
+            0x48, 0x8B, 0x05, d_eoi[0], d_eoi[1], d_eoi[2], d_eoi[3],
+            0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x58,
+            0x48, 0xCF,
+        ];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        (out, bytes.len())
+    } else {
+        let bytes: [u8; 19] = [
+            0x50, // push rax
+            0x51, // push rcx
+            0x52, // push rdx
+            0x31, 0xC0, // xor eax, eax
+            0x31, 0xD2, // xor edx, edx
+            0xB9, 0x0B, 0x08, 0x00, 0x00, // mov ecx, 0x80B
+            0x0F, 0x30, // wrmsr
+            0x5A, // pop rdx
+            0x59, // pop rcx
+            0x58, // pop rax
+            0x48, 0xCF, // iretq
+        ];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        (out, bytes.len())
+    }
+}
+
+/// Encode `ISR_IO_WAKE` (IOAPIC `COM1` vector `0x44`) for xAPIC MMIO or x2APIC MSR EOI.
+const fn encode_io_wake_stub(
+    stub_phys: u64,
+    cnt_ptr_phys: u64,
+    eoi_ptr_phys: u64,
+    x2apic: bool,
+) -> ([u8; 48], usize) {
+    let mut out = [0x90u8; 48];
+    if !x2apic {
+        let d_cnt = ((cnt_ptr_phys as i32) - ((stub_phys as i32) + 16)).to_le_bytes();
+        let d_eoi = ((eoi_ptr_phys as i32) - ((stub_phys as i32) + 27)).to_le_bytes();
+        let bytes: [u8; 37] = [
+            0x50, // push rax
+            0x52, // push rdx
+            0x66, 0xBA, 0xF9, 0x03, // mov dx, 0x03F9
+            0x31, 0xC0, // xor eax, eax
+            0xEE, // out dx, al
+            0x48, 0x8B, 0x05, d_cnt[0], d_cnt[1], d_cnt[2], d_cnt[3],
+            0xF0, 0x48, 0xFF, 0x00,
+            0x48, 0x8B, 0x05, d_eoi[0], d_eoi[1], d_eoi[2], d_eoi[3],
+            0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x5A,
+            0x58,
+            0x48, 0xCF,
+        ];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        (out, bytes.len())
+    } else {
+        let d_cnt = ((cnt_ptr_phys as i32) - ((stub_phys as i32) + 17)).to_le_bytes();
+        let bytes: [u8; 37] = [
+            0x50, // push rax
+            0x51, // push rcx
+            0x52, // push rdx
+            0x66, 0xBA, 0xF9, 0x03, // mov dx, 0x03F9
+            0x31, 0xC0, // xor eax, eax
+            0xEE, // out dx, al
+            0x48, 0x8B, 0x05, d_cnt[0], d_cnt[1], d_cnt[2], d_cnt[3],
+            0xF0, 0x48, 0xFF, 0x00,
+            0x31, 0xC0, // xor eax, eax
+            0x31, 0xD2, // xor edx, edx
+            0xB9, 0x0B, 0x08, 0x00, 0x00, // mov ecx, 0x80B
+            0x0F, 0x30, // wrmsr
+            0x5A, // pop rdx
+            0x59, // pop rcx
+            0x58, // pop rax
+            0x48, 0xCF, // iretq
+        ];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        (out, bytes.len())
+    }
+}
+
+/// Encode `ISR_TLB_SHOOTDOWN` (vector `0x42` at `ISR_TLB_SHOOTDOWN_PHYS = 0x8400`):
+/// flushes local TLB (`mov rax, cr3; mov cr3, rax`), atomically increments `HW_TLB_SHOOTDOWN_ACKS`,
+/// derives this core's logical CPU index from `TR` (`(str - 0x28) >> 4`), sets bit `cpu_idx` in
+/// `HW_TLB_ACK_MASK` via `lock bts`, and issues xAPIC or x2APIC EOI.
+const fn encode_tlb_shootdown_stub(
+    stub_phys: u64,
+    acks_ptr_phys: u64,
+    ack_mask_ptr_phys: u64,
+    eoi_ptr_phys: u64,
+    x2apic: bool,
+) -> ([u8; 80], usize) {
+    let mut out = [0x90u8; 80];
+    let d_acks = ((acks_ptr_phys as i32) - ((stub_phys as i32) + 16)).to_le_bytes();
+    let d_mask = ((ack_mask_ptr_phys as i32) - ((stub_phys as i32) + 43)).to_le_bytes();
+    let prefix: [u8; 47] = [
+        0x50, // +0: push rax
+        0x51, // +1: push rcx
+        0x52, // +2: push rdx
+        0x0F, 0x20, 0xD8, // +3: mov rax, cr3
+        0x0F, 0x22, 0xD8, // +6: mov cr3, rax (flush local TLB)
+        0x48, 0x8B, 0x05, d_acks[0], d_acks[1], d_acks[2], d_acks[3], // +9..16: mov rax, [rip+d_acks]
+        0xF0, 0x48, 0xFF, 0x00, // +16..20: lock inc qword ptr [rax]
+        0x31, 0xC0, // +20..22: xor eax, eax
+        0x0F, 0x00, 0xC8, // +22..25: str eax (TR selector = 0x28 + cpu * 0x10)
+        0x83, 0xE8, 0x28, // +25..28: sub eax, 0x28
+        0xC1, 0xE8, 0x04, // +28..31: shr eax, 4
+        0x83, 0xF8, 0x20, // +31..34: cmp eax, 32
+        0x73, 0x0B, // +34..36: jae +11 (skip mov rcx + lock bts)
+        0x48, 0x8B, 0x0D, d_mask[0], d_mask[1], d_mask[2], d_mask[3], // +36..43: mov rcx, [rip+d_mask]
+        0xF0, 0x0F, 0xAB, 0x01, // +43..47: lock bts dword ptr [rcx], eax
+    ];
+    let mut i = 0usize;
+    while i < prefix.len() {
+        out[i] = prefix[i];
+        i += 1;
+    }
+    if !x2apic {
+        let d_eoi = ((eoi_ptr_phys as i32) - ((stub_phys as i32) + 54)).to_le_bytes();
+        let tail: [u8; 18] = [
+            0x48, 0x8B, 0x05, d_eoi[0], d_eoi[1], d_eoi[2], d_eoi[3], // +47..54
+            0xC7, 0x00, 0x00, 0x00, 0x00, 0x00, // +54..60: mov dword ptr [rax], 0
+            0x5A, // pop rdx
+            0x59, // pop rcx
+            0x58, // pop rax
+            0x48, 0xCF, // iretq
+        ];
+        let mut j = 0usize;
+        while j < tail.len() {
+            out[47 + j] = tail[j];
+            j += 1;
+        }
+        (out, 47 + tail.len())
+    } else {
+        let tail: [u8; 16] = [
+            0x31, 0xC0, // xor eax, eax
+            0x31, 0xD2, // xor edx, edx
+            0xB9, 0x0B, 0x08, 0x00, 0x00, // mov ecx, 0x80B
+            0x0F, 0x30, // wrmsr
+            0x5A, // pop rdx
+            0x59, // pop rcx
+            0x58, // pop rax
+            0x48, 0xCF, // iretq
+        ];
+        let mut j = 0usize;
+        while j < tail.len() {
+            out[47 + j] = tail[j];
+            j += 1;
+        }
+        (out, 47 + tail.len())
+    }
+}
+
+/// Write all Local APIC EOI-issuing ISR stubs into page `0x8000` for either xAPIC MMIO or x2APIC MSR mode.
+// SAFETY: Caller must execute at CPL=0 with `cli` and mapped `0x8000` page.
+unsafe fn install_lapic_isr_stubs(x2apic: bool) {
+    let (isr_timer, isr_timer_len) =
+        encode_lapic_cnt_eoi_stub(ISR_LAPIC_EOI_PHYS, IRQ_WAKEUPS_PTR_PHYS, LAPIC_EOI_PTR_PHYS, x2apic);
+    let (isr_doorbell, isr_doorbell_len) =
+        encode_lapic_doorbell_stub(ISR_LAPIC_DOORBELL_PHYS, LAPIC_EOI_PTR_PHYS, x2apic);
+    let (isr_tlb, isr_tlb_len) = encode_tlb_shootdown_stub(
+        ISR_TLB_SHOOTDOWN_PHYS,
+        TLB_ACKS_PTR_PHYS,
+        TLB_ACK_MASK_PTR_PHYS,
+        LAPIC_EOI_PTR_PHYS,
+        x2apic,
+    );
+    let (isr_io, isr_io_len) =
+        encode_io_wake_stub(ISR_IO_WAKE_PHYS, IO_IRQ_COUNT_PTR_PHYS, LAPIC_EOI_PTR_PHYS, x2apic);
+    let (isr_blk, isr_blk_len) = encode_lapic_cnt_eoi_stub(
+        ISR_MSI_BLK_PHYS,
+        MSI_BLK_IRQ_COUNT_PTR_PHYS,
+        LAPIC_EOI_PTR_PHYS,
+        x2apic,
+    );
+    let (isr_net, isr_net_len) = encode_lapic_cnt_eoi_stub(
+        ISR_MSI_NET_PHYS,
+        MSI_NET_IRQ_COUNT_PTR_PHYS,
+        LAPIC_EOI_PTR_PHYS,
+        x2apic,
+    );
+
+    // SAFETY: All destination offsets lie within mapped physical page `0x8000` (`PHYS_MAP_OFFSET`, `RW+NX`).
+    unsafe {
+        let copy_stub = |phys: u64, bytes: &[u8]| {
+            let dst = pa_to_va(phys);
+            let mut k = 0usize;
+            while k < bytes.len() {
+                core::ptr::write_volatile(dst.add(k), bytes[k]);
+                k += 1;
+            }
+        };
+        copy_stub(ISR_LAPIC_EOI_PHYS, &isr_timer[..isr_timer_len]);
+        copy_stub(ISR_LAPIC_DOORBELL_PHYS, &isr_doorbell[..isr_doorbell_len]);
+        copy_stub(ISR_TLB_SHOOTDOWN_PHYS, &isr_tlb[..isr_tlb_len]);
+        copy_stub(ISR_IO_WAKE_PHYS, &isr_io[..isr_io_len]);
+        copy_stub(ISR_MSI_BLK_PHYS, &isr_blk[..isr_blk_len]);
+        copy_stub(ISR_MSI_NET_PHYS, &isr_net[..isr_net_len]);
+    }
 }
 
 /// Entry point invoked in 64-bit Long Mode by each secondary hardware processor
-/// (`AP 1..=3`) after completing the 16-bit -> 32-bit -> 64-bit trampoline at `0x8000`.
+/// (`AP 1..MAX_SMP_CPUS`) after completing the 16-bit -> 32-bit -> 64-bit trampoline at `0x8000`.
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn cuttle_ap_entry(cpu_id: u64) -> ! {
-    let idx = (cpu_id as usize) & (MAX_SMP_CPUS - 1);
+    let idx = cpu_id as usize;
+    if idx == 0 || idx >= MAX_SMP_CPUS {
+        crate::halt_forever();
+    }
 
     // 1. Enforce `NXE + WP + SMEP + SMAP + UMIP + FSGSBASE` on this AP, load the shared Runtime GDT/IDT
     //    plus this AP's dedicated 64-bit TSS (`0x28 + idx * 0x10`, with guarded `RSP0`, `IST1`, `IST2`),
-    //    record this core's hardware Local APIC ID (`0xFEE0_0020`), and enable its Local APIC (`SVR = 0x1FF`).
+    //    enable x2APIC if active on BSP, record this core's hardware Local APIC ID, and enable Local APIC (`SVR = 0x1FF`).
     // SAFETY: Running at CPL=0 in 64-bit Long Mode after `init_runtime_idt_and_isrs` mapped `0x8000`, `0x9000`, and `0xFEE0_0000`.
     unsafe {
         let sec = crate::banners_arch_platform::enable_cpu_memory_protections();
         HW_AP_SEC_BITS[idx].store(sec, Ordering::Release);
         invoke_load_runtime_gdt_idt_tss(idx);
-        let id_ptr = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ID).cast::<u32>();
-        let hw_apic_id = core::ptr::read_volatile(id_ptr) >> 24;
+        if X2APIC_ACTIVE.load(Ordering::Acquire) {
+            enable_x2apic_on_current_cpu();
+        }
+        let hw_apic_id = lapic_read_id();
         HW_APIC_IDS[idx].store(hw_apic_id, Ordering::Release);
-        let svr_ptr = pa_to_va(LAPIC_PHYS_BASE + LAPIC_SVR).cast::<u32>();
-        let tpr_ptr = pa_to_va(LAPIC_PHYS_BASE + LAPIC_TPR).cast::<u32>();
-        let esr_ptr = pa_to_va(LAPIC_PHYS_BASE + LAPIC_ESR).cast::<u32>();
-        let svr = core::ptr::read_volatile(svr_ptr);
-        core::ptr::write_volatile(svr_ptr, svr | 0x1FF);
-        core::ptr::write_volatile(tpr_ptr, 0);
-        core::ptr::write_volatile(esr_ptr, 0);
+        let svr = lapic_read32(LAPIC_SVR);
+        lapic_write32(LAPIC_SVR, svr | 0x1FF);
+        lapic_write32(LAPIC_TPR, 0);
+        lapic_write32(LAPIC_ESR, 0);
     }
 
     let init_digest = execute_parallel_work_unit(0xA5A5_5A5A ^ cpu_id, cpu_id);
     HW_CPU_DIGEST[idx].store(init_digest, Ordering::Relaxed);
     HW_CPU_TICKS[idx].store(1, Ordering::Relaxed);
     HW_CPU_JOBS[idx].store(1, Ordering::Release);
+    HW_TLB_ONLINE_MASK.fetch_or(1u32 << (idx as u32), Ordering::SeqCst);
     HW_ONLINE_CPUS.fetch_add(1, Ordering::SeqCst);
     AP_BOOT_READY[idx].store(true, Ordering::SeqCst);
 
@@ -1314,22 +1788,30 @@ pub(crate) fn smp_parallel_sha256_3way(
         ring_smp_doorbell();
     }
 
-    let mut spins = 0u32;
-    while any_dispatched && spins < 500_000 {
-        let done_1 = assigned_jid[1] == 0
-            || AP_CRYPTO_DONE_JOB[1].load(Ordering::Acquire) == assigned_jid[1];
-        let done_2 = assigned_jid[2] == 0
-            || AP_CRYPTO_DONE_JOB[2].load(Ordering::Acquire) == assigned_jid[2];
-        let done_3 = assigned_jid[3] == 0
-            || AP_CRYPTO_DONE_JOB[3].load(Ordering::Acquire) == assigned_jid[3];
-        if done_1 && done_2 && done_3 {
-            break;
+    let deadline_tsc = tsc_deadline_ms(200);
+    let mut retry_at = tsc_deadline_ms(10);
+    let mut retries = 0u32;
+    if any_dispatched {
+        loop {
+            let done_1 = assigned_jid[1] == 0
+                || AP_CRYPTO_DONE_JOB[1].load(Ordering::Acquire) == assigned_jid[1];
+            let done_2 = assigned_jid[2] == 0
+                || AP_CRYPTO_DONE_JOB[2].load(Ordering::Acquire) == assigned_jid[2];
+            let done_3 = assigned_jid[3] == 0
+                || AP_CRYPTO_DONE_JOB[3].load(Ordering::Acquire) == assigned_jid[3];
+            if done_1 && done_2 && done_3 {
+                break;
+            }
+            if tsc_past_deadline(deadline_tsc) {
+                break;
+            }
+            if retries < 4 && tsc_past_deadline(retry_at) {
+                ring_smp_doorbell();
+                retries += 1;
+                retry_at = tsc_deadline_ms(20);
+            }
+            core::hint::spin_loop();
         }
-        if spins == 15_000 || spins == 50_000 || spins == 150_000 {
-            ring_smp_doorbell();
-        }
-        core::hint::spin_loop();
-        spins += 1;
     }
 
     let mut outs = [[0u8; 32]; 3];
@@ -1399,33 +1881,23 @@ pub extern "C" fn kthread_worker_entry() -> ! {
     }
 }
 
-/// Map physical page `0x8000` into an unused higher-half PML4 slot (`256..512`) as a
-/// dedicated 4 KiB Supervisor Read+Execute (`PD[0]`, `PTE_W = 0`, `PTE_U = 0`, `PTE_NX = 0`)
-/// page, and map all 16 hardware stacks (`AP_STACKS[0..4]`, `KTHREAD_STACKS[0..4]`,
-/// `CPU_IST1_PAGES[0..4]`, `CPU_IST2_PAGES[0..4]`) into `PD[1]` (`va + 0x20_0000`) with
-/// unmapped (`PTE_P = 0`) 4 KiB guard pages below and above every stack and `RW+NX` interior pages.
-// SAFETY: Caller must execute at CPL=0 after `set_phys_offset` initialized `PHYS_MAP_OFFSET` and `PT_ALLOC_NEXT`.
-unsafe fn map_smp_rx_trampoline_page() -> u64 {
-    use target_enterprise::memory::kernel_guards::{build_guarded_stacks_pt, PTE_NX_BIT};
+/// Populate the `MAX_GUARDED_STACK_PTS` (`4`) contiguous L1 page tables backing `SMP_GUARDED_STACKS_VA`
+/// for `mapped_cpus` CPUs (`1..=MAX_SMP_CPUS`) plus `NUM_KTHREADS` (`4`) kernel threads via
+/// verified [`target_enterprise::memory::kernel_guards::build_guarded_stacks_pts`].
+// SAFETY: Caller must hold `PT_MOD_LOCK` at CPL=0 after `SMP_GUARDED_STACK_PT_PAS` are allocated
+// and `CPU_STACK_FRAME_PAS`/`CPU_IST1_FRAME_PAS`/`CPU_IST2_FRAME_PAS` are populated for `0..mapped_cpus`.
+unsafe fn rebuild_guarded_stack_tables_locked(mapped_cpus: usize) {
+    use target_enterprise::memory::kernel_guards::{
+        build_guarded_stacks_pts, MAX_GUARDED_STACK_PTS,
+    };
 
-    let existing = SMP_RX_TRAMPOLINE_VA.load(Ordering::Acquire);
-    if existing != 0 {
-        return existing;
-    }
-
-    // Resolve physical frames backing `AP_STACKS`, `KTHREAD_STACKS`, `CPU_IST1_PAGES`, and `CPU_IST2_PAGES`.
+    let n_cpus = mapped_cpus.clamp(1, MAX_SMP_CPUS);
     let mut stacks_16k_pa = [[0u64; 4]; MAX_SMP_CPUS + NUM_KTHREADS];
     let mut c = 0usize;
-    while c < MAX_SMP_CPUS {
-        let base_va = AP_STACKS[c].bss_base_va();
+    while c < n_cpus {
         let mut p = 0usize;
         while p < 4 {
-            // SAFETY: Running at CPL=0 with active 4-level kernel page tables.
-            let pa = match unsafe { translate_kernel_va_to_pa(base_va + (p as u64) * 4096) } {
-                Some(addr) => addr & !0xFFFu64,
-                None => panic!("SMP_HW: failed to resolve AP_STACKS physical frame"),
-            };
-            stacks_16k_pa[c][p] = pa;
+            stacks_16k_pa[c][p] = CPU_STACK_FRAME_PAS[c][p].load(Ordering::Acquire);
             p += 1;
         }
         c += 1;
@@ -1440,28 +1912,180 @@ unsafe fn map_smp_rx_trampoline_page() -> u64 {
                 Some(addr) => addr & !0xFFFu64,
                 None => panic!("SMP_HW: failed to resolve KTHREAD_STACKS physical frame"),
             };
-            stacks_16k_pa[MAX_SMP_CPUS + t][p] = pa;
+            stacks_16k_pa[n_cpus + t][p] = pa;
             p += 1;
         }
         t += 1;
     }
+
     let mut ists_4k_pa = [0u64; MAX_SMP_CPUS * 2];
     let mut ic = 0usize;
-    while ic < MAX_SMP_CPUS {
-        // SAFETY: Running at CPL=0 with active 4-level kernel page tables.
-        let pa1 = match unsafe { translate_kernel_va_to_pa(CPU_IST1_PAGES[ic].bss_base_va()) } {
-            Some(addr) => addr & !0xFFFu64,
-            None => panic!("SMP_HW: failed to resolve CPU_IST1_PAGES physical frame"),
-        };
-        // SAFETY: Running at CPL=0 with active 4-level kernel page tables.
-        let pa2 = match unsafe { translate_kernel_va_to_pa(CPU_IST2_PAGES[ic].bss_base_va()) } {
-            Some(addr) => addr & !0xFFFu64,
-            None => panic!("SMP_HW: failed to resolve CPU_IST2_PAGES physical frame"),
-        };
-        ists_4k_pa[ic] = pa1;
-        ists_4k_pa[MAX_SMP_CPUS + ic] = pa2;
+    while ic < n_cpus {
+        ists_4k_pa[ic] = CPU_IST1_FRAME_PAS[ic].load(Ordering::Acquire);
+        ists_4k_pa[n_cpus + ic] = CPU_IST2_FRAME_PAS[ic].load(Ordering::Acquire);
         ic += 1;
     }
+
+    // Build validated multi-PD L1 page tables directly on the heap (avoids 16 KiB stack frames!)
+    // and copy them into the `MAX_GUARDED_STACK_PTS` hardware page-table frames.
+    let mut staged: Vec<[u64; 512]> = Vec::new();
+    if staged.try_reserve_exact(MAX_GUARDED_STACK_PTS).is_err() {
+        panic!("SMP_HW: heap OOM staging multi-PD guarded stack tables");
+    }
+    staged.resize(MAX_GUARDED_STACK_PTS, [0u64; 512]);
+    if build_guarded_stacks_pts(
+        &stacks_16k_pa[..n_cpus + NUM_KTHREADS],
+        &ists_4k_pa[..n_cpus * 2],
+        &mut staged,
+    )
+    .is_err()
+    {
+        panic!("SMP_HW: build_guarded_stacks_pts failed validation");
+    }
+
+    let mut pt_i = 0usize;
+    while pt_i < MAX_GUARDED_STACK_PTS {
+        let pt_pa = SMP_GUARDED_STACK_PT_PAS[pt_i].load(Ordering::Acquire);
+        // SAFETY: `pt_pa` is a dedicated 4 KiB L1 page-table frame mapped via `pa_to_va`.
+        unsafe {
+            let dst = pa_to_va(pt_pa).cast::<u64>();
+            let mut e = 0usize;
+            while e < 512 {
+                core::ptr::write_volatile(dst.add(e), staged[pt_i][e]);
+                e += 1;
+            }
+        }
+        pt_i += 1;
+    }
+    SMP_MAPPED_CPUS.store(n_cpus, Ordering::Release);
+    // Flush local TLB so any updated guarded stack PTEs are immediately visible on BSP.
+    // SAFETY: Reloading `CR3` with its current value flushes non-global TLB entries at CPL=0.
+    unsafe {
+        let cr3 = read_cr3();
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+}
+
+/// Populate `RUNTIME_TSS_PAGE` and `RUNTIME_GDT_PAGE` TSS descriptors for `0..mapped_cpus`.
+// SAFETY: Caller must execute at CPL=0 after `SMP_GUARDED_STACKS_VA` has mapped `0..mapped_cpus`.
+unsafe fn populate_runtime_tss_entries(mapped_cpus: usize) {
+    use target_enterprise::gdt::Tss64;
+
+    let n = mapped_cpus.clamp(1, MAX_SMP_CPUS);
+    let mut cpu = 0usize;
+    while cpu < n {
+        let (_, _, rsp0_top) = guarded_ap_stack_bounds_va(cpu);
+        let (_, _, ist1_top) = guarded_ist1_bounds_va(cpu);
+        let (_, ist2_base, ist2_top) = guarded_ist2_bounds_va(cpu);
+        let tss = Tss64::with_ist_stacks(
+            rsp0_top - 16,
+            ist1_top - 16,
+            ist2_base + 2048 - 16,
+            ist2_top - 16,
+        );
+        let tss_bytes = tss.to_bytes();
+        // SAFETY: `cpu < MAX_SMP_CPUS` (`32 * 0x80 == 4096`) fits inside `RUNTIME_TSS_PAGE`.
+        unsafe {
+            let tss_dst = RUNTIME_TSS_PAGE.base_ptr().add(cpu * 0x80);
+            let mut tb = 0usize;
+            while tb < tss_bytes.len() {
+                core::ptr::write_volatile(tss_dst.add(tb), tss_bytes[tb]);
+                tb += 1;
+            }
+            let desc = encode_tss64_descriptor(tss_dst as u64);
+            let desc_dst = RUNTIME_GDT_PAGE.base_ptr().add(0x28 + cpu * 0x10);
+            let mut db = 0usize;
+            while db < 16 {
+                core::ptr::write_volatile(desc_dst.add(db), desc[db]);
+                db += 1;
+            }
+        }
+        cpu += 1;
+    }
+}
+
+/// Dynamically allocate physical frames (`4` stack + `1` IST1 + `1` IST2 per AP) from
+/// `KERNEL_PHYS_MM` for `1..target_cpus`, rebuild multi-PD `SMP_GUARDED_STACKS_VA`, and update
+/// `RUNTIME_TSS_PAGE` + `RUNTIME_GDT_PAGE` for all `0..target_cpus`.
+// SAFETY: Caller must execute on BSP at CPL=0 before waking APs or running `init_kthread_stacks`.
+unsafe fn ensure_ap_stack_frames_and_remap(target_cpus: usize) {
+    let target = target_cpus.clamp(1, MAX_SMP_CPUS);
+    let mut c = 1usize;
+    while c < target {
+        let mut p = 0usize;
+        while p < 4 {
+            if CPU_STACK_FRAME_PAS[c][p].load(Ordering::Acquire) == 0 {
+                let Some(pa) = crate::alloc_phys_frame_zeroed() else {
+                    panic!("SMP_HW: out of physical frames allocating AP guarded stack");
+                };
+                CPU_STACK_FRAME_PAS[c][p].store(pa, Ordering::Release);
+            }
+            p += 1;
+        }
+        if CPU_IST1_FRAME_PAS[c].load(Ordering::Acquire) == 0 {
+            let Some(pa) = crate::alloc_phys_frame_zeroed() else {
+                panic!("SMP_HW: out of physical frames allocating AP IST1 frame");
+            };
+            CPU_IST1_FRAME_PAS[c].store(pa, Ordering::Release);
+        }
+        if CPU_IST2_FRAME_PAS[c].load(Ordering::Acquire) == 0 {
+            let Some(pa) = crate::alloc_phys_frame_zeroed() else {
+                panic!("SMP_HW: out of physical frames allocating AP IST2 frame");
+            };
+            CPU_IST2_FRAME_PAS[c].store(pa, Ordering::Release);
+        }
+        c += 1;
+    }
+    with_pt_lock(|| {
+        // SAFETY: Under `PT_MOD_LOCK` on BSP before secondary CPUs wake.
+        unsafe {
+            rebuild_guarded_stack_tables_locked(target);
+        }
+    });
+    // SAFETY: `0..target` guarded stack VAs are now active in `SMP_GUARDED_STACKS_VA`.
+    unsafe {
+        populate_runtime_tss_entries(target);
+    }
+    restore_cpu0_runtime_tss_if_active();
+}
+
+/// Map physical page `0x8000` into an unused higher-half PML4 slot (`256..512`) as a
+/// dedicated 4 KiB Supervisor Read+Execute (`PD[0]`, `PTE_W = 0`, `PTE_U = 0`, `PTE_NX = 0`)
+/// page, and link `MAX_GUARDED_STACK_PTS` (`4`) contiguous L1 page tables into `PD[1..5]`
+/// (`va + 0x20_0000 .. va + 0xA0_0000`, `8 MiB`) with `RW+NX` and unmapped guard pages.
+// SAFETY: Caller must execute at CPL=0 after `set_phys_offset` initialized `PHYS_MAP_OFFSET` and `PT_ALLOC_NEXT`.
+unsafe fn map_smp_rx_trampoline_page() -> u64 {
+    use target_enterprise::memory::kernel_guards::{MAX_GUARDED_STACK_PTS, PTE_NX_BIT};
+
+    let existing = SMP_RX_TRAMPOLINE_VA.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
+
+    // Resolve static `.bss` physical frames for BSP (`CPU 0`) stack, `IST1`, and `IST2`.
+    let bsp_base_va = BSP_STACK_0.bss_base_va();
+    let mut p = 0usize;
+    while p < 4 {
+        // SAFETY: Running at CPL=0 with active 4-level kernel page tables.
+        let pa = match unsafe { translate_kernel_va_to_pa(bsp_base_va + (p as u64) * 4096) } {
+            Some(addr) => addr & !0xFFFu64,
+            None => panic!("SMP_HW: failed to resolve BSP_STACK_0 physical frame"),
+        };
+        CPU_STACK_FRAME_PAS[0][p].store(pa, Ordering::Release);
+        p += 1;
+    }
+    // SAFETY: Running at CPL=0 with active 4-level kernel page tables.
+    let ist1_pa = match unsafe { translate_kernel_va_to_pa(BSP_IST1_0.bss_base_va()) } {
+        Some(addr) => addr & !0xFFFu64,
+        None => panic!("SMP_HW: failed to resolve BSP_IST1_0 physical frame"),
+    };
+    // SAFETY: Running at CPL=0 with active 4-level kernel page tables.
+    let ist2_pa = match unsafe { translate_kernel_va_to_pa(BSP_IST2_0.bss_base_va()) } {
+        Some(addr) => addr & !0xFFFu64,
+        None => panic!("SMP_HW: failed to resolve BSP_IST2_0 physical frame"),
+    };
+    CPU_IST1_FRAME_PAS[0].store(ist1_pa, Ordering::Release);
+    CPU_IST2_FRAME_PAS[0].store(ist2_pa, Ordering::Release);
 
     let (va, stacks_va) = with_pt_lock(|| {
         // SAFETY: Running at CPL=0 under `PT_MOD_LOCK`.
@@ -1488,32 +2112,38 @@ unsafe fn map_smp_rx_trampoline_page() -> u64 {
         let pd_phys = unsafe { crate::alloc_pt_frame_locked() };
         // SAFETY: Under `PT_MOD_LOCK` with initialized PT frame pool.
         let pt_phys = unsafe { crate::alloc_pt_frame_locked() };
-        // SAFETY: Under `PT_MOD_LOCK` with initialized PT frame pool.
-        let stack_pt_phys = unsafe { crate::alloc_pt_frame_locked() };
 
-        // Populate `stack_pt_phys` via verified `build_guarded_stacks_pt`.
-        // SAFETY: `stack_pt_phys` is a freshly zeroed 4 KiB page-table frame mapped via `pa_to_va`.
-        unsafe {
-            let stack_pt_slice = &mut *(pa_to_va(stack_pt_phys) as *mut [u64; 512]);
-            if build_guarded_stacks_pt(&stacks_16k_pa, &ists_4k_pa, stack_pt_slice).is_err() {
-                panic!("SMP_HW: build_guarded_stacks_pt failed validation");
-            }
+        let mut stack_pts = [0u64; MAX_GUARDED_STACK_PTS];
+        let mut k = 0usize;
+        while k < MAX_GUARDED_STACK_PTS {
+            // SAFETY: Under `PT_MOD_LOCK` with initialized PT frame pool.
+            let pt_pa = unsafe { crate::alloc_pt_frame_locked() };
+            stack_pts[k] = pt_pa;
+            SMP_GUARDED_STACK_PT_PAS[k].store(pt_pa, Ordering::Release);
+            k += 1;
         }
 
         let rx_va = 0xFFFF_0000_0000_0000u64 | ((slot as u64) << 39);
         let guarded_va = rx_va + 0x20_0000;
         // Strict `W^X`:
-        //   - `PML4[slot]` & `PDPT[0]` carry `PTE_P | PTE_W` (`PTE_NX = 0`) so children narrow permissions:
         //   - `PD[0]` (`rx_va`) omits `PTE_W` (`PTE_P` only) -> strictly Supervisor Read+Execute (`RX`)!
-        //   - `PD[1]` (`guarded_va`) sets `PTE_P | PTE_W | PTE_NX_BIT` -> strictly Supervisor `RW+NX` + guard holes!
-        // SAFETY: All four page-table frames are valid 8-byte-aligned tables in mapped RAM.
+        //   - `PD[1..1+MAX_GUARDED_STACK_PTS]` (`guarded_va`) sets `PTE_P | PTE_W | PTE_NX_BIT` -> strictly Supervisor `RW+NX`!
+        // SAFETY: All page-table frames are valid 8-byte-aligned tables in mapped RAM.
         unsafe {
             core::ptr::write_volatile(pa_to_va(pt_phys).cast::<u64>(), TRAMPOLINE_PAGE_PHYS | PTE_P);
             let pd_ptr = pa_to_va(pd_phys).cast::<u64>();
             core::ptr::write_volatile(pd_ptr.add(0), pt_phys | PTE_P);
-            core::ptr::write_volatile(pd_ptr.add(1), stack_pt_phys | PTE_P | PTE_W | PTE_NX_BIT);
+            let mut m = 0usize;
+            while m < MAX_GUARDED_STACK_PTS {
+                core::ptr::write_volatile(
+                    pd_ptr.add(1 + m),
+                    stack_pts[m] | PTE_P | PTE_W | PTE_NX_BIT,
+                );
+                m += 1;
+            }
             core::ptr::write_volatile(pa_to_va(pdpt_phys).cast::<u64>(), pd_phys | PTE_P | PTE_W);
             core::ptr::write_volatile(pml4_ptr.add(slot), pdpt_phys | PTE_P | PTE_W);
+            rebuild_guarded_stack_tables_locked(1);
             asm!("invlpg [{}]", in(reg) rx_va, options(nostack, preserves_flags));
         }
         (rx_va, guarded_va)
@@ -1657,14 +2287,12 @@ fn encode_tss64_descriptor(tss_va: u64) -> [u8; 16] {
     d
 }
 
-/// Initialize the shared 64-bit Runtime GDT (`0x8400`, with 4 per-CPU 16-byte TSS descriptors),
-/// 4 per-CPU `Tss64` structures (`0x8500..0x8700`, with guarded `RSP0`, `IST1`, `IST2`),
-/// 256-entry Runtime IDT (`0x9000`), hardware ISR stubs (`0x8300..0x87A1`), legacy 8259 PIC
-/// remap/mask, and load `GDTR`/`IDTR`/`TR` (`0x28`) on `CPU 0`.
+/// Initialize the shared 64-bit Runtime GDT (`RUNTIME_GDT_PAGE`, supporting up to `MAX_SMP_CPUS = 32`
+/// per-CPU 16-byte TSS descriptors), per-CPU `Tss64` structures (`RUNTIME_TSS_PAGE`, with guarded
+/// `RSP0`, `IST1`, `IST2`), 256-entry Runtime IDT (`0x9000`), hardware ISR stubs (xAPIC or x2APIC EOI),
+/// legacy 8259 PIC remap/mask, and load `GDTR`/`IDTR`/`TR` (`0x28`) on `CPU 0`.
 // SAFETY: Caller must execute at CPL=0 after `map_smp_rx_trampoline_page()` mapped `SMP_RX_TRAMPOLINE_VA` and `SMP_GUARDED_STACKS_VA`.
 unsafe fn init_runtime_idt_and_isrs() {
-    use target_enterprise::gdt::Tss64;
-
     // 1. Map the Local APIC MMIO page (`0xFEE0_0000`) into the shared higher-half page tables
     //    (with strict `PTE_NX` via `mmio_leaf_pte`) so both BSP and APs access `LAPIC_EOI` directly.
     // SAFETY: `LAPIC_PHYS_BASE` is the architectural x86-64 Local APIC MMIO frame.
@@ -1673,6 +2301,7 @@ unsafe fn init_runtime_idt_and_isrs() {
     let lapic_eoi_va = lapic_page_va + LAPIC_EOI;
     let wakeup_counter_va = HW_IRQ_WAKEUP_COUNTER.as_ptr() as usize as u64;
     let tlb_acks_va = HW_TLB_SHOOTDOWN_ACKS.as_ptr() as usize as u64;
+    let tlb_ack_mask_va = HW_TLB_ACK_MASK.as_ptr() as usize as u64;
     let nmi_count_va = HW_NMI_COUNT.as_ptr() as usize as u64;
     let io_irq_count_va = HW_IO_IRQS.as_ptr() as usize as u64;
     let msi_blk_count_va = HW_MSI_BLK_IRQS.as_ptr() as usize as u64;
@@ -1683,6 +2312,7 @@ unsafe fn init_runtime_idt_and_isrs() {
     unsafe {
         HW_IRQ_WAKEUP_COUNTER.store(0, Ordering::Release);
         HW_TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
+        HW_TLB_ACK_MASK.store(0, Ordering::Release);
         HW_NMI_COUNT.store(0, Ordering::Release);
         HW_IO_IRQS.store(0, Ordering::Release);
         HW_MSI_BLK_IRQS.store(0, Ordering::Release);
@@ -1692,6 +2322,10 @@ unsafe fn init_runtime_idt_and_isrs() {
             wakeup_counter_va,
         );
         core::ptr::write_volatile(pa_to_va(LAPIC_EOI_PTR_PHYS).cast::<u64>(), lapic_eoi_va);
+        core::ptr::write_volatile(
+            pa_to_va(TLB_ACK_MASK_PTR_PHYS).cast::<u64>(),
+            tlb_ack_mask_va,
+        );
         core::ptr::write_volatile(pa_to_va(TLB_ACKS_PTR_PHYS).cast::<u64>(), tlb_acks_va);
         core::ptr::write_volatile(pa_to_va(NMI_COUNT_PTR_PHYS).cast::<u64>(), nmi_count_va);
         core::ptr::write_volatile(pa_to_va(IO_IRQ_COUNT_PTR_PHYS).cast::<u64>(), io_irq_count_va);
@@ -1709,38 +2343,15 @@ unsafe fn init_runtime_idt_and_isrs() {
         );
     }
 
-    // 3. Install `ISR_LAPIC_EOI` at `0x8300` (Local APIC Timer `0x40`):
-    const ISR_LAPIC_EOI: [u8; 28] = [
-        0x50,
-        0x48, 0x8B, 0x05, 0x78, 0x00, 0x00, 0x00,
-        0xF0, 0x48, 0xFF, 0x00,
-        0x48, 0x8B, 0x05, 0x75, 0x00, 0x00, 0x00,
-        0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x58,
-        0x48, 0xCF,
-    ];
-    // 4. Install `ISR_PIC_EOI` at `0x8320` (`0x20..0x2F`):
+    // 3. Install mode-independent ISR stubs (`PIC`, `Spurious`, `HLT`/`IRQ pulse`, `Fault Diag`,
+    //    `Panic Halt`, `NMI Watchdog`, `LOAD_GDT_IDT_TSS`, and 32 per-vector CPU exception bridges)
+    //    plus mode-matched xAPIC/x2APIC Local APIC EOI stubs via `install_lapic_isr_stubs`.
     const ISR_PIC_EOI: [u8; 10] = [
         0x50, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0x48, 0xCF,
     ];
-    // 5. Install `ISR_SPURIOUS` at `0x8340` (`iretq`):
     const ISR_SPURIOUS: [u8; 2] = [0x48, 0xCF];
-    // 6. Install `SLEEP_HLT_CODE` at `0x8370` (`sti; hlt; cli; ret`) and `PULSE_IRQ_CODE` at `0x8378` (`pushfq; sti; nop; popfq; ret`):
     const SLEEP_HLT_CODE: [u8; 4] = [0xFB, 0xF4, 0xFA, 0xC3];
     const PULSE_IRQ_CODE: [u8; 5] = [0x9C, 0xFB, 0x90, 0x9D, 0xC3];
-    const ISR_MSI_BLK: [u8; 28] =
-        encode_msi_isr_stub(ISR_MSI_BLK_PHYS, MSI_BLK_IRQ_COUNT_PTR_PHYS, LAPIC_EOI_PTR_PHYS);
-    const ISR_MSI_NET: [u8; 28] =
-        encode_msi_isr_stub(ISR_MSI_NET_PHYS, MSI_NET_IRQ_COUNT_PTR_PHYS, LAPIC_EOI_PTR_PHYS);
-    // 7. Install `ISR_LAPIC_DOORBELL` at `0x8390` (Doorbell IPI `0x41`):
-    const ISR_LAPIC_DOORBELL: [u8; 17] = [
-        0x50,
-        0x48, 0x8B, 0x05, 0xF0, 0xFF, 0xFF, 0xFF,
-        0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x58,
-        0x48, 0xCF,
-    ];
-    // 8. Install `ISR_CPU_FAULT_DIAG` at `0x83B0` (`#DF` on `IST1`, `#MC` on `IST2`, etc.):
     const ISR_CPU_FAULT_DIAG: [u8; 23] = [
         0xFA,                   // cli
         0x66, 0xBA, 0xF8, 0x03, // mov dx, 0x03F8
@@ -1752,21 +2363,7 @@ unsafe fn init_runtime_idt_and_isrs() {
         0xF4,                   // hlt
         0xEB, 0xFD,             // jmp -3
     ];
-    // 9. Install `ISR_TLB_SHOOTDOWN` at `0x8700` (Vector `0x42`: reloads `CR3`, `lock inc` `0x83D0`, `LAPIC_EOI`):
-    const ISR_TLB_SHOOTDOWN: [u8; 34] = [
-        0x50,                                     // push rax
-        0x0F, 0x20, 0xD8,                         // mov rax, cr3
-        0x0F, 0x22, 0xD8,                         // mov cr3, rax (flush local TLB)
-        0x48, 0x8B, 0x05, 0xC2, 0xFC, 0xFF, 0xFF, // mov rax, [rip - 0x33E] -> 0x83D0
-        0xF0, 0x48, 0xFF, 0x00,                   // lock inc qword ptr [rax]
-        0x48, 0x8B, 0x05, 0x6F, 0xFC, 0xFF, 0xFF, // mov rax, [rip - 0x391] -> 0x8388
-        0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,       // mov dword ptr [rax], 0 (LAPIC_EOI)
-        0x58,                                     // pop rax
-        0x48, 0xCF,                               // iretq
-    ];
-    // 10. Install `ISR_PANIC_HALT` at `0x8740` (Vector `0x43`: immediate `cli; hlt; jmp -3`):
     const ISR_PANIC_HALT: [u8; 4] = [0xFA, 0xF4, 0xEB, 0xFD];
-    // 11. Install `ISR_NMI_WATCHDOG` at `0x8760` (Vector `2` on dedicated `IST2` stack):
     const ISR_NMI_WATCHDOG: [u8; 15] = [
         0x50,                                     // push rax
         0x48, 0x8B, 0x05, 0x70, 0xFC, 0xFF, 0xFF, // mov rax, [rip - 0x390] -> 0x83D8
@@ -1774,7 +2371,6 @@ unsafe fn init_runtime_idt_and_isrs() {
         0x58,                                     // pop rax
         0x48, 0xCF,                               // iretq
     ];
-    // 12. Install `LOAD_GDT_IDT_TSS_CODE` at `0x8780` (`lgdt [rdi]; lidt [rsi]; far retfq CS=0x08; SS=0x10; ltr dx; ret`):
     const LOAD_GDT_IDT_TSS_CODE: [u8; 33] = [
         0x0F, 0x01, 0x17,                         // lgdt [rdi]
         0x0F, 0x01, 0x1E,                         // lidt [rsi]
@@ -1789,24 +2385,6 @@ unsafe fn init_runtime_idt_and_isrs() {
         0x0F, 0x00, 0xDA,                         // ltr dx
         0xC3,                                     // ret
     ];
-    // 12b. Install `ISR_IO_WAKE` at `0x87B0` (IOAPIC `COM1` vector `0x44`: mask `0x3F9`, `lock inc` `0x83E0`, `LAPIC_EOI`):
-    const ISR_IO_WAKE: [u8; 37] = [
-        0x50,                                     // push rax
-        0x52,                                     // push rdx
-        0x66, 0xBA, 0xF9, 0x03,                   // mov dx, 0x03F9 (COM1 IER)
-        0x31, 0xC0,                               // xor eax, eax
-        0xEE,                                     // out dx, al (one-shot wakeup mask)
-        0x48, 0x8B, 0x05, 0x20, 0xFC, 0xFF, 0xFF, // mov rax, [rip - 0x3E0] -> 0x83E0
-        0xF0, 0x48, 0xFF, 0x00,                   // lock inc qword ptr [rax]
-        0x48, 0x8B, 0x05, 0xBD, 0xFB, 0xFF, 0xFF, // mov rax, [rip - 0x443] -> 0x8388
-        0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,       // mov dword ptr [rax], 0 (LAPIC_EOI)
-        0x5A,                                     // pop rdx
-        0x58,                                     // pop rax
-        0x48, 0xCF,                               // iretq
-    ];
-
-    // 12c. Install 32 per-vector CPU exception stubs (`0x8800..0x8A00`) + `ISR_CPU_EXC_BRIDGE` (`0x8A00`):
-    //      Passes `(vec, err_code, iret_frame_ptr, cr2)` to `kernel_cpu_exception_handler` via `0x83E8`.
     const ISR_CPU_EXC_BRIDGE: [u8; 35] = [
         0xFA,                                     // +0x00: cli
         0xFC,                                     // +0x01: cld
@@ -1830,8 +2408,10 @@ unsafe fn init_runtime_idt_and_isrs() {
         | (1 << 29)
         | (1 << 30);
 
-    // SAFETY: All destination offsets (`0x8300..0x8A23`) lie within the mapped `0x8000` page (`PHYS_MAP_OFFSET`, `RW+NX`).
+    // SAFETY: All destination offsets (`0x8300..0x8A70`) lie within the mapped `0x8000` page (`PHYS_MAP_OFFSET`, `RW+NX`).
     unsafe {
+        install_lapic_isr_stubs(X2APIC_ACTIVE.load(Ordering::Acquire));
+
         let copy_stub = |phys: u64, bytes: &[u8]| {
             let dst = pa_to_va(phys);
             let mut k = 0usize;
@@ -1840,21 +2420,15 @@ unsafe fn init_runtime_idt_and_isrs() {
                 k += 1;
             }
         };
-        copy_stub(ISR_LAPIC_EOI_PHYS, &ISR_LAPIC_EOI);
-        copy_stub(ISR_LAPIC_DOORBELL_PHYS, &ISR_LAPIC_DOORBELL);
         copy_stub(ISR_CPU_FAULT_DIAG_PHYS, &ISR_CPU_FAULT_DIAG);
         copy_stub(ISR_PIC_EOI_PHYS, &ISR_PIC_EOI);
         copy_stub(ISR_SPURIOUS_PHYS, &ISR_SPURIOUS);
         copy_stub(SLEEP_HLT_PHYS, &SLEEP_HLT_CODE);
         copy_stub(PULSE_IRQ_PHYS, &PULSE_IRQ_CODE);
-        copy_stub(ISR_TLB_SHOOTDOWN_PHYS, &ISR_TLB_SHOOTDOWN);
         copy_stub(ISR_PANIC_HALT_PHYS, &ISR_PANIC_HALT);
         copy_stub(ISR_NMI_WATCHDOG_PHYS, &ISR_NMI_WATCHDOG);
         copy_stub(LOAD_GDT_IDT_TSS_PHYS, &LOAD_GDT_IDT_TSS_CODE);
-        copy_stub(ISR_IO_WAKE_PHYS, &ISR_IO_WAKE);
         copy_stub(ISR_CPU_EXC_BRIDGE_PHYS, &ISR_CPU_EXC_BRIDGE);
-        copy_stub(ISR_MSI_BLK_PHYS, &ISR_MSI_BLK);
-        copy_stub(ISR_MSI_NET_PHYS, &ISR_MSI_NET);
 
         let mut ev = 0u32;
         while ev < 32 {
@@ -1885,8 +2459,9 @@ unsafe fn init_runtime_idt_and_isrs() {
         }
     }
 
-    // 13. Build the 104-byte Runtime GDT at `pa_to_va(0x8400)` (`5` code/data slots + `4` per-CPU 16B TSS slots)
-    //     and 4 per-CPU `Tss64` structures at `pa_to_va(0x8500 + c * 0x80)` backed by guarded `RSP0`, `IST1`, `IST2`.
+    // 4. Build the 552-byte Runtime GDT in 4 KiB-aligned `.bss` `RUNTIME_GDT_PAGE`
+    //    (`5` code/data descriptors + up to `MAX_SMP_CPUS = 32` per-CPU 16B TSS descriptors)
+    //    and populate initial `Tss64` entries in `RUNTIME_TSS_PAGE`.
     const RUNTIME_GDT_ENTRIES: [u64; 5] = [
         0x0000_0000_0000_0000, // 0x00: Null
         0x00AF_9B00_0000_FFFF, // 0x08: 64-bit Code (DPL=0, L=1, Accessed=1)
@@ -1894,7 +2469,7 @@ unsafe fn init_runtime_idt_and_isrs() {
         0x00AF_9B00_0000_FFFF, // 0x18: 64-bit Code alias
         0x00CF_9300_0000_FFFF, // 0x20: 64-bit Data alias
     ];
-    let gdt_va = pa_to_va(RUNTIME_GDT_PHYS) as u64;
+    let gdt_va = RUNTIME_GDT_PAGE.base_ptr() as u64;
     let idt_va = pa_to_va(RUNTIME_IDT_PHYS) as u64;
     let isr_lapic_va = smp_rx_va(ISR_LAPIC_EOI_PHYS);
     let isr_doorbell_va = smp_rx_va(ISR_LAPIC_DOORBELL_PHYS);
@@ -1908,43 +2483,15 @@ unsafe fn init_runtime_idt_and_isrs() {
     let isr_msi_blk_va = smp_rx_va(ISR_MSI_BLK_PHYS);
     let isr_msi_net_va = smp_rx_va(ISR_MSI_NET_PHYS);
 
-    // SAFETY: `RUNTIME_GDT_PHYS` (`0x8400`), `RUNTIME_TSS_BASE_PHYS` (`0x8500`), and `RUNTIME_IDT_PHYS` (`0x9000`) are mapped RAM.
+    // SAFETY: `RUNTIME_GDT_PAGE`, `RUNTIME_TSS_PAGE`, and `RUNTIME_IDT_PHYS` (`0x9000`) are mapped `RW+NX` RAM.
     unsafe {
-        let gdt_ptr = pa_to_va(RUNTIME_GDT_PHYS).cast::<u64>();
+        let gdt_ptr = RUNTIME_GDT_PAGE.base_ptr().cast::<u64>();
         let mut g = 0usize;
         while g < RUNTIME_GDT_ENTRIES.len() {
             core::ptr::write_volatile(gdt_ptr.add(g), RUNTIME_GDT_ENTRIES[g]);
             g += 1;
         }
-
-        let mut cpu = 0usize;
-        while cpu < MAX_SMP_CPUS {
-            let (_, _, rsp0_top) = guarded_ap_stack_bounds_va(cpu);
-            let (_, _, ist1_top) = guarded_ist1_bounds_va(cpu);
-            let (_, ist2_base, ist2_top) = guarded_ist2_bounds_va(cpu);
-            let tss = Tss64::with_ist_stacks(
-                rsp0_top - 16,
-                ist1_top - 16,
-                ist2_base + 2048 - 16,
-                ist2_top - 16,
-            );
-            let tss_bytes = tss.to_bytes();
-            let tss_phys = RUNTIME_TSS_BASE_PHYS + (cpu as u64) * 0x80;
-            let tss_dst = pa_to_va(tss_phys);
-            let mut tb = 0usize;
-            while tb < tss_bytes.len() {
-                core::ptr::write_volatile(tss_dst.add(tb), tss_bytes[tb]);
-                tb += 1;
-            }
-            let desc = encode_tss64_descriptor(tss_dst as u64);
-            let desc_dst = pa_to_va(RUNTIME_GDT_PHYS + 0x28 + (cpu as u64) * 0x10);
-            let mut db = 0usize;
-            while db < 16 {
-                core::ptr::write_volatile(desc_dst.add(db), desc[db]);
-                db += 1;
-            }
-            cpu += 1;
-        }
+        populate_runtime_tss_entries(SMP_MAPPED_CPUS.load(Ordering::Acquire));
 
         let idt_ptr = pa_to_va(RUNTIME_IDT_PHYS);
         let mut v = 0usize;
@@ -1982,9 +2529,9 @@ unsafe fn init_runtime_idt_and_isrs() {
             v += 1;
         }
 
-        // Write 10-byte `GDTR` (`0x8280`, limit = `104 - 1 = 103`) and `IDTR` (`0x8290`).
+        // Write 10-byte `GDTR` (`0x8280`, limit = `5 * 8 + MAX_SMP_CPUS * 16 - 1 = 551`) and `IDTR` (`0x8290`).
         let gdtr_ptr = pa_to_va(RUNTIME_GDTR_PHYS);
-        let gdt_lim = 103u16.to_le_bytes();
+        let gdt_lim = ((5 * 8 + MAX_SMP_CPUS * 16 - 1) as u16).to_le_bytes();
         let gdt_base = gdt_va.to_le_bytes();
         core::ptr::write_volatile(gdtr_ptr.add(0), gdt_lim[0]);
         core::ptr::write_volatile(gdtr_ptr.add(1), gdt_lim[1]);
@@ -2022,15 +2569,12 @@ unsafe fn init_runtime_idt_and_isrs() {
         // and software-enable the BSP Local APIC (`SVR |= 0x1FF`, `TPR = 0`, `LVT_TIMER` masked) so
         // PCI MSI / MSI-X interrupts (`0x45`/`0x46`) are accepted from the earliest boot drivers.
         invoke_load_runtime_gdt_idt_tss(0);
-        let bsp_id = mmio_read32(LAPIC_PHYS_BASE + LAPIC_ID) >> 24;
+        let bsp_id = lapic_read_id();
         HW_APIC_IDS[0].store(bsp_id, Ordering::Release);
-        mmio_write32(
-            LAPIC_PHYS_BASE + LAPIC_LVT_TIMER,
-            0x0001_0000 | LAPIC_TIMER_VECTOR,
-        );
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_TPR, 0);
-        let svr = mmio_read32(LAPIC_PHYS_BASE + LAPIC_SVR);
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_SVR, svr | 0x1FF);
+        lapic_write32(LAPIC_LVT_TIMER, 0x0001_0000 | LAPIC_TIMER_VECTOR);
+        lapic_write32(LAPIC_TPR, 0);
+        let svr = lapic_read32(LAPIC_SVR);
+        lapic_write32(LAPIC_SVR, svr | 0x1FF);
     }
 }
 
@@ -2134,19 +2678,25 @@ unsafe fn read_firmware_phys_bytes(phys: u64, out: &mut [u8]) -> bool {
 }
 
 /// Discover firmware ACPI `RSDP` (`BOOT_RSDP_PHYS` or BIOS EBDA/`0xE0000..0x100000`), walk
-/// `XSDT`/`RSDT` with full checksum verification, and populate `EXPECTED_APIC_IDS` + `ACPI_IOAPIC_PHYS`
-/// + `ACPI_COM1_GSI` (`MADT`), `ACPI_HPET_PHYS` (`HPET`), and `ACPI_DMAR_DRHD0_PHYS` (`DMAR`).
+/// `XSDT`/`RSDT` with full checksum verification (heap-backed up to `64 KiB` so large multi-socket
+/// `MADT` tables never truncate or overflow the BSP stack), and populate `EXPECTED_APIC_IDS`,
+/// `EXPECTED_CPU_COUNT`, `ACPI_MADT_REQUIRES_X2APIC`, `ACPI_IOAPIC_PHYS`, `ACPI_COM1_GSI`,
+/// `ACPI_HPET_PHYS`, and `ACPI_DMAR_DRHD0_PHYS`.
 #[inline(never)]
-// SAFETY: Caller must execute in Ring-0 after `set_phys_offset` initialized `PHYS_MAP_OFFSET`.
+// SAFETY: Caller must execute in Ring-0 after `set_phys_offset` initialized `PHYS_MAP_OFFSET` and heap.
 unsafe fn discover_firmware_acpi_tables(bsp_apic_id: u32) {
+    use alloc::vec::Vec;
     use target_enterprise::acpi_rsdp::{
         extract_sdt_table_addrs, parse_rsdp_any, parse_sdt_header, scan_bios_rsdp_offset,
         ACPI_SDT_HDR_LEN, RSDP_V2_LEN,
     };
     use target_enterprise::smp::{
-        extract_madt_ioapic_phys, resolve_ap_apic_targets, resolve_isa_irq_to_gsi,
+        extract_madt_ioapic_phys, resolve_ap_apic_targets_ext, resolve_isa_irq_to_gsi,
         DEFAULT_IOAPIC_PHYS,
     };
+
+    const MAX_ACPI_TABLE_BYTES: usize = 65_536;
+    let x2_cap = X2APIC_CAPABLE.load(Ordering::Acquire);
 
     let mut found_rsdp = None;
     let boot_rsdp = BOOT_RSDP_PHYS.load(Ordering::Relaxed);
@@ -2204,107 +2754,152 @@ unsafe fn discover_firmware_acpi_tables(bsp_apic_id: u32) {
             if unsafe { read_firmware_phys_bytes(root_phys, &mut hdr_bytes) } {
                 if let Ok(hdr) = parse_sdt_header(&hdr_bytes, false) {
                     let len = hdr.length as usize;
-                    if (ACPI_SDT_HDR_LEN..=4096).contains(&len) {
-                        let mut root_buf = [0u8; 4096];
-                        // SAFETY: Reading bounded RSDT/XSDT body (`<= 4096` bytes).
-                        if unsafe { read_firmware_phys_bytes(root_phys, &mut root_buf[..len]) } {
-                            let mut addrs = [0u64; 32];
-                            if let Ok(cnt) =
-                                extract_sdt_table_addrs(&root_buf[..len], is_xsdt, &mut addrs)
+                    if (ACPI_SDT_HDR_LEN..=MAX_ACPI_TABLE_BYTES).contains(&len) {
+                        let mut root_buf: Vec<u8> = Vec::new();
+                        if root_buf.try_reserve_exact(len).is_ok() {
+                            root_buf.resize_with(len, || 0u8);
+                            // SAFETY: Reading bounded RSDT/XSDT body (`<= 64 KiB`) into heap `Vec`.
+                            if unsafe { read_firmware_phys_bytes(root_phys, &mut root_buf[..len]) }
                             {
-                                let mut ti = 0usize;
-                                while ti < cnt {
-                                    let t_phys = addrs[ti];
-                                    let mut th_b = [0u8; ACPI_SDT_HDR_LEN];
-                                    // SAFETY: Reading 36-byte child SDT header.
-                                    if t_phys != 0
-                                        && unsafe { read_firmware_phys_bytes(t_phys, &mut th_b) }
-                                    {
-                                        if let Ok(th) = parse_sdt_header(&th_b, false) {
-                                            let t_len = th.length as usize;
-                                            if (ACPI_SDT_HDR_LEN..=4096).contains(&t_len) {
-                                                let mut t_buf = [0u8; 4096];
-                                                // SAFETY: Reading bounded child ACPI table (`<= 4096` bytes).
-                                                if unsafe {
-                                                    read_firmware_phys_bytes(
-                                                        t_phys,
-                                                        &mut t_buf[..t_len],
-                                                    )
-                                                } && parse_sdt_header(&t_buf[..t_len], true)
-                                                    .is_ok()
+                                let mut addrs = [0u64; 64];
+                                if let Ok(cnt) =
+                                    extract_sdt_table_addrs(&root_buf[..len], is_xsdt, &mut addrs)
+                                {
+                                    let mut ti = 0usize;
+                                    while ti < cnt {
+                                        let t_phys = addrs[ti];
+                                        let mut th_b = [0u8; ACPI_SDT_HDR_LEN];
+                                        // SAFETY: Reading 36-byte child SDT header.
+                                        if t_phys != 0
+                                            && unsafe { read_firmware_phys_bytes(t_phys, &mut th_b) }
+                                        {
+                                            if let Ok(th) = parse_sdt_header(&th_b, false) {
+                                                let t_len = th.length as usize;
+                                                if (ACPI_SDT_HDR_LEN..=MAX_ACPI_TABLE_BYTES)
+                                                    .contains(&t_len)
                                                 {
-                                                    if &th.signature == b"APIC" {
-                                                        let (targets, _count) =
-                                                            resolve_ap_apic_targets::<MAX_SMP_CPUS>(
-                                                                Some(&t_buf[..t_len]),
-                                                                bsp_apic_id,
-                                                            );
-                                                        let mut s = 0usize;
-                                                        while s < MAX_SMP_CPUS {
-                                                            EXPECTED_APIC_IDS[s]
-                                                                .store(targets[s], Ordering::Release);
-                                                            s += 1;
-                                                        }
-                                                        if let Some((_, ioapic_pa, _)) =
-                                                            extract_madt_ioapic_phys(&t_buf[..t_len])
-                                                        {
-                                                            ACPI_IOAPIC_PHYS
-                                                                .store(ioapic_pa, Ordering::Release);
-                                                        } else {
-                                                            ACPI_IOAPIC_PHYS.store(
-                                                                DEFAULT_IOAPIC_PHYS,
-                                                                Ordering::Release,
-                                                            );
-                                                        }
-                                                        let com1_gsi = resolve_isa_irq_to_gsi(
-                                                            Some(&t_buf[..t_len]),
-                                                            4,
-                                                        );
-                                                        ACPI_COM1_GSI
-                                                            .store(com1_gsi, Ordering::Release);
-                                                        ACPI_MADT_FOUND
-                                                            .store(true, Ordering::Release);
-                                                        madt_parsed = true;
-                                                    } else if &th.signature == b"HPET"
-                                                        && t_len >= 52
-                                                    {
-                                                        let hpet_pa = u64::from_le_bytes([
-                                                            t_buf[44], t_buf[45], t_buf[46],
-                                                            t_buf[47], t_buf[48], t_buf[49],
-                                                            t_buf[50], t_buf[51],
-                                                        ]);
-                                                        if hpet_pa != 0
-                                                            && hpet_pa < 0x0001_0000_0000_0000
-                                                        {
-                                                            ACPI_HPET_PHYS
-                                                                .store(hpet_pa, Ordering::Release);
-                                                        }
-                                                    } else if &th.signature == b"DMAR" {
-                                                        ACPI_DMAR_FOUND
-                                                            .store(true, Ordering::Release);
-                                                        if let Ok(dmar_info) =
-                                                            target_enterprise::iommu::dmar::parse_dmar(
-                                                                &t_buf[..t_len],
+                                                    let mut t_buf: Vec<u8> = Vec::new();
+                                                    if t_buf.try_reserve_exact(t_len).is_ok() {
+                                                        t_buf.resize_with(t_len, || 0u8);
+                                                        // SAFETY: Reading bounded child ACPI table (`<= 64 KiB`).
+                                                        if unsafe {
+                                                            read_firmware_phys_bytes(
+                                                                t_phys,
+                                                                &mut t_buf[..t_len],
                                                             )
+                                                        } && parse_sdt_header(
+                                                            &t_buf[..t_len],
+                                                            true,
+                                                        )
+                                                        .is_ok()
                                                         {
-                                                            if dmar_info.drhd_count > 0
-                                                                && dmar_info.drhd[0].register_base
-                                                                    != 0
-                                                                && dmar_info.drhd[0].register_base
-                                                                    < 0x0001_0000_0000_0000
-                                                            {
-                                                                ACPI_DMAR_DRHD0_PHYS.store(
-                                                                    dmar_info.drhd[0].register_base,
+                                                            if &th.signature == b"APIC" {
+                                                                let resolved =
+                                                                    resolve_ap_apic_targets_ext::<
+                                                                        MAX_SMP_CPUS,
+                                                                    >(
+                                                                        Some(&t_buf[..t_len]),
+                                                                        bsp_apic_id,
+                                                                        x2_cap,
+                                                                    );
+                                                                let mut s = 0usize;
+                                                                while s < MAX_SMP_CPUS {
+                                                                    EXPECTED_APIC_IDS[s].store(
+                                                                        resolved.apic_ids[s],
+                                                                        Ordering::Release,
+                                                                    );
+                                                                    s += 1;
+                                                                }
+                                                                EXPECTED_CPU_COUNT.store(
+                                                                    resolved
+                                                                        .count
+                                                                        .clamp(1, MAX_SMP_CPUS),
                                                                     Ordering::Release,
                                                                 );
+                                                                ACPI_MADT_REQUIRES_X2APIC.store(
+                                                                    resolved.requires_x2apic,
+                                                                    Ordering::Release,
+                                                                );
+                                                                if let Some((_, ioapic_pa, _)) =
+                                                                    extract_madt_ioapic_phys(
+                                                                        &t_buf[..t_len],
+                                                                    )
+                                                                {
+                                                                    ACPI_IOAPIC_PHYS.store(
+                                                                        ioapic_pa,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                } else {
+                                                                    ACPI_IOAPIC_PHYS.store(
+                                                                        DEFAULT_IOAPIC_PHYS,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                }
+                                                                let com1_gsi =
+                                                                    resolve_isa_irq_to_gsi(
+                                                                        Some(&t_buf[..t_len]),
+                                                                        4,
+                                                                    );
+                                                                ACPI_COM1_GSI.store(
+                                                                    com1_gsi,
+                                                                    Ordering::Release,
+                                                                );
+                                                                ACPI_MADT_FOUND.store(
+                                                                    true,
+                                                                    Ordering::Release,
+                                                                );
+                                                                madt_parsed = true;
+                                                            } else if &th.signature == b"HPET"
+                                                                && t_len >= 52
+                                                            {
+                                                                let hpet_pa = u64::from_le_bytes([
+                                                                    t_buf[44], t_buf[45],
+                                                                    t_buf[46], t_buf[47],
+                                                                    t_buf[48], t_buf[49],
+                                                                    t_buf[50], t_buf[51],
+                                                                ]);
+                                                                if hpet_pa != 0
+                                                                    && hpet_pa
+                                                                        < 0x0001_0000_0000_0000
+                                                                {
+                                                                    ACPI_HPET_PHYS.store(
+                                                                        hpet_pa,
+                                                                        Ordering::Release,
+                                                                    );
+                                                                }
+                                                            } else if &th.signature == b"DMAR" {
+                                                                ACPI_DMAR_FOUND.store(
+                                                                    true,
+                                                                    Ordering::Release,
+                                                                );
+                                                                if let Ok(dmar_info) =
+                                                                    target_enterprise::iommu::dmar::parse_dmar(
+                                                                        &t_buf[..t_len],
+                                                                    )
+                                                                {
+                                                                    if dmar_info.drhd_count > 0
+                                                                        && dmar_info.drhd[0]
+                                                                            .register_base
+                                                                            != 0
+                                                                        && dmar_info.drhd[0]
+                                                                            .register_base
+                                                                            < 0x0001_0000_0000_0000
+                                                                    {
+                                                                        ACPI_DMAR_DRHD0_PHYS.store(
+                                                                            dmar_info.drhd[0]
+                                                                                .register_base,
+                                                                            Ordering::Release,
+                                                                        );
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
+                                        ti += 1;
                                     }
-                                    ti += 1;
                                 }
                             }
                         }
@@ -2315,12 +2910,15 @@ unsafe fn discover_firmware_acpi_tables(bsp_apic_id: u32) {
     }
 
     if !madt_parsed {
-        let (targets, _) = resolve_ap_apic_targets::<MAX_SMP_CPUS>(None, bsp_apic_id);
+        let resolved = resolve_ap_apic_targets_ext::<MAX_SMP_CPUS>(None, bsp_apic_id, false);
         let mut s = 0usize;
         while s < MAX_SMP_CPUS {
-            EXPECTED_APIC_IDS[s].store(targets[s], Ordering::Release);
+            EXPECTED_APIC_IDS[s].store(resolved.apic_ids[s], Ordering::Release);
             s += 1;
         }
+        // Without firmware ACPI MADT, cap legacy fallback probe to 4 cores so single-vCPU boots stay fast.
+        EXPECTED_CPU_COUNT.store(resolved.count.clamp(1, 4), Ordering::Release);
+        ACPI_MADT_REQUIRES_X2APIC.store(false, Ordering::Release);
         ACPI_IOAPIC_PHYS.store(DEFAULT_IOAPIC_PHYS, Ordering::Release);
         ACPI_COM1_GSI.store(4, Ordering::Release);
     }
@@ -2378,11 +2976,11 @@ pub(crate) fn smp_hw_enable_bsp_timer() {
     if !SMP_HW_INITIALIZED.load(Ordering::Acquire) {
         let _ = smp_hw_init();
     }
-    // SAFETY: `LAPIC_PHYS_BASE` is mapped, `RUNTIME_IDT` has `ISR_LAPIC_EOI` installed at vector `0x40`,
-    // and HPET MMIO / PIT Channel 2 registers are accessed at CPL=0.
+    // SAFETY: Local APIC (xAPIC or x2APIC) is active, `RUNTIME_IDT` has `ISR_LAPIC_EOI` installed
+    // at vector `0x40`, and HPET MMIO / PIT Channel 2 registers are accessed at CPL=0.
     unsafe {
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_TPR, 0);
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_TIMER_DIV, 0x03); // Divide by 16
+        lapic_write32(LAPIC_TPR, 0);
+        lapic_write32(LAPIC_TIMER_DIV, 0x03); // Divide by 16
 
         let mut calibrated_hz: Option<u64> = None;
         let mut calibrated_tsc_hz: Option<u64> = None;
@@ -2398,11 +2996,8 @@ pub(crate) fn smp_hw_enable_bsp_timer() {
                 mmio_write64(hpet_pa + (HPET_REG_CONFIG as u64), conf | (HPET_CFG_ENABLE as u64));
                 let start_cnt = mmio_read64(hpet_pa + (HPET_REG_MAIN_COUNTER as u64));
                 let tsc_start = read_tsc();
-                mmio_write32(
-                    LAPIC_PHYS_BASE + LAPIC_LVT_TIMER,
-                    0x0001_0000 | LAPIC_TIMER_VECTOR,
-                );
-                mmio_write32(LAPIC_PHYS_BASE + LAPIC_TIMER_INIT, 0xFFFF_FFFF);
+                lapic_write32(LAPIC_LVT_TIMER, 0x0001_0000 | LAPIC_TIMER_VECTOR);
+                lapic_write32(LAPIC_TIMER_INIT, 0xFFFF_FFFF);
                 let mut spins = 0u32;
                 while mmio_read64(hpet_pa + (HPET_REG_MAIN_COUNTER as u64))
                     .wrapping_sub(start_cnt)
@@ -2423,7 +3018,7 @@ pub(crate) fn smp_hw_enable_bsp_timer() {
                                 .clamp(50_000_000, 20_000_000_000),
                         );
                     }
-                    let ccr = mmio_read32(LAPIC_PHYS_BASE + LAPIC_TIMER_CCR);
+                    let ccr = lapic_read32(LAPIC_TIMER_CCR);
                     let lapic_elapsed = 0xFFFF_FFFFu32.saturating_sub(ccr) as u64;
                     if lapic_elapsed > 0 {
                         let hz = ((lapic_elapsed.saturating_mul(100))
@@ -2445,11 +3040,8 @@ pub(crate) fn smp_hw_enable_bsp_timer() {
                 outb(0x42, (PIT_CALIBRATION_TICKS_10MS & 0xFF) as u8);
                 outb(0x42, (PIT_CALIBRATION_TICKS_10MS >> 8) as u8);
                 let tsc_start = read_tsc();
-                mmio_write32(
-                    LAPIC_PHYS_BASE + LAPIC_LVT_TIMER,
-                    0x0001_0000 | LAPIC_TIMER_VECTOR,
-                );
-                mmio_write32(LAPIC_PHYS_BASE + LAPIC_TIMER_INIT, 0xFFFF_FFFF);
+                lapic_write32(LAPIC_LVT_TIMER, 0x0001_0000 | LAPIC_TIMER_VECTOR);
+                lapic_write32(LAPIC_TIMER_INIT, 0xFFFF_FFFF);
                 let mut spins = 0u32;
                 while (inb(0x61) & 0x20) == 0 && spins < 200_000 {
                     core::hint::spin_loop();
@@ -2463,7 +3055,7 @@ pub(crate) fn smp_hw_enable_bsp_timer() {
                             .clamp(50_000_000, 20_000_000_000),
                     );
                 }
-                let ccr = mmio_read32(LAPIC_PHYS_BASE + LAPIC_TIMER_CCR);
+                let ccr = lapic_read32(LAPIC_TIMER_CCR);
                 let lapic_elapsed = 0xFFFF_FFFFu32.saturating_sub(ccr);
                 calibrate_apic_irqs_per_sec(
                     lapic_elapsed,
@@ -2482,11 +3074,8 @@ pub(crate) fn smp_hw_enable_bsp_timer() {
         TSC_TIMER_ARMED.store(true, Ordering::Release);
 
         // Arm Periodic Local APIC Timer on vector `0x40` with `LAPIC_TIMER_PERIOD_COUNT` (`250,000`).
-        mmio_write32(
-            LAPIC_PHYS_BASE + LAPIC_LVT_TIMER,
-            0x0002_0000 | LAPIC_TIMER_VECTOR,
-        );
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_TIMER_INIT, LAPIC_TIMER_PERIOD_COUNT);
+        lapic_write32(LAPIC_LVT_TIMER, 0x0002_0000 | LAPIC_TIMER_VECTOR);
+        lapic_write32(LAPIC_TIMER_INIT, LAPIC_TIMER_PERIOD_COUNT);
     }
 }
 
@@ -2521,23 +3110,72 @@ pub(crate) fn smp_hw_idle_wait() {
 
 /// Install the x86-64 AP startup trampoline at `0x8000` (mapped `RX` via `SMP_RX_TRAMPOLINE_VA`
 /// without clearing `PTE_NX` on `PHYS_MAP_OFFSET`), enforce `WP + NXE + SMEP` across BSP + APs,
-/// wake secondary hardware cores (`AP 1..=3`) via Local APIC `INIT` + `SIPI`, and initialize
-/// the 4 hardware kernel thread stacks and Runtime IDT/ISRs.
+/// discover ACPI `MADT` topology (up to `MAX_SMP_CPUS = 32`, upgrading to x2APIC when supported
+/// and required or `> 8` CPUs), dynamically map guarded per-CPU stacks/ISTs, wake secondary
+/// hardware cores via calibrated TSC-timed `INIT` + `SIPI`, and initialize the 4 kernel thread stacks.
 pub(crate) fn smp_hw_init() -> usize {
     if SMP_HW_INITIALIZED.load(Ordering::Acquire) {
         return HW_ONLINE_CPUS.load(Ordering::Acquire);
     }
 
-    // 1. Ensure early BSP GDT/TSS/IDT + `RX` trampoline alias + `PD[1]` guarded stacks are active
-    //    (idempotent if `kernel_main` already called `init_early_bsp_gdt_idt_tss`), then initialize
-    //    the 4 guarded hardware kernel thread stacks.
+    // 1. Ensure early BSP GDT/TSS/IDT + `RX` trampoline alias + initial BSP guarded stacks are active
+    //    (idempotent if `kernel_main` already called `init_early_bsp_gdt_idt_tss`) and calibrate `RDTSC`.
     init_early_bsp_gdt_idt_tss();
-    // SAFETY: Running at CPL=0 after `init_early_bsp_gdt_idt_tss` mapped `SMP_GUARDED_STACKS_VA`.
-    unsafe {
-        init_kthread_stacks();
-    }
+    let _ = ensure_tsc_calibrated();
 
-    // 2. Write the 16-bit Real Mode -> 32-bit Protected Mode -> 64-bit Long Mode
+    // 2. Enable BSP Local APIC, discover firmware ACPI `MADT`/`HPET`/`DMAR`, optionally upgrade BSP
+    //    + EOI ISR stubs to x2APIC when supported (`> 8` CPUs or `MADT` x2APIC IDs), dynamically
+    //    allocate & remap guarded AP stacks/ISTs for `0..target_cpus`, and initialize kthread stacks.
+    // SAFETY: Running on BSP at CPL=0 before secondary CPUs wake.
+    let (bsp_apic_id, target_cpus, madt_found) = unsafe {
+        let mut id = lapic_read_id();
+        HW_APIC_IDS[0].store(id, Ordering::Release);
+        let svr = lapic_read32(LAPIC_SVR);
+        lapic_write32(LAPIC_SVR, svr | 0x1FF);
+        lapic_write32(LAPIC_TPR, 0);
+        lapic_write32(LAPIC_ESR, 0);
+        discover_firmware_acpi_tables(id);
+
+        let madt_ok = ACPI_MADT_FOUND.load(Ordering::Acquire);
+        let targets = if madt_ok {
+            EXPECTED_CPU_COUNT.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS)
+        } else {
+            EXPECTED_CPU_COUNT.load(Ordering::Acquire).clamp(1, 4)
+        };
+
+        if !X2APIC_ACTIVE.load(Ordering::Acquire)
+            && X2APIC_CAPABLE.load(Ordering::Acquire)
+            && (ACPI_MADT_REQUIRES_X2APIC.load(Ordering::Acquire) || targets > 8)
+        {
+            let saved_rflags: u64;
+            asm!(
+                "pushfq",
+                "pop {}",
+                "cli",
+                out(reg) saved_rflags,
+                options(nomem, preserves_flags),
+            );
+            install_lapic_isr_stubs(true);
+            enable_x2apic_on_current_cpu();
+            X2APIC_ACTIVE.store(true, Ordering::Release);
+            id = lapic_read_id();
+            HW_APIC_IDS[0].store(id, Ordering::Release);
+            let x2_svr = lapic_read32(LAPIC_SVR);
+            lapic_write32(LAPIC_SVR, x2_svr | 0x1FF);
+            lapic_write32(LAPIC_TPR, 0);
+            lapic_write32(LAPIC_ESR, 0);
+            if (saved_rflags & (1 << 9)) != 0 {
+                asm!("sti", options(nomem, nostack, preserves_flags));
+            }
+        }
+
+        program_ioapic_com1_irq(id);
+        ensure_ap_stack_frames_and_remap(targets);
+        init_kthread_stacks();
+        (id, targets, madt_ok)
+    };
+
+    // 3. Write the 16-bit Real Mode -> 32-bit Protected Mode -> 64-bit Long Mode
     //    trampoline and GDT (with Accessed bits pre-set so `RX` mapping at `0x8000` never faults
     //    under `CR0.WP = 1`) to `0x8000..0x80B8`.
     const AP_TRAMPOLINE: [u8; 184] = [
@@ -2603,7 +3241,7 @@ pub(crate) fn smp_hw_init() -> usize {
         i += 1;
     }
 
-    // 3. Populate shared BSP control registers and `cuttle_ap_entry` address in mailbox `0x8100..0x8130`.
+    // 4. Populate shared BSP control registers and `cuttle_ap_entry` address in mailbox `0x8100..0x8130`.
     // SAFETY: Running at CPL=0; `read_bsp_control_regs` reads CR0/CR3/CR4/EFER without side effects.
     let (cr0, cr3, cr4, efer) = unsafe { read_bsp_control_regs() };
     let ap_entry_va = cuttle_ap_entry as *const () as usize as u64;
@@ -2616,32 +3254,23 @@ pub(crate) fn smp_hw_init() -> usize {
         core::ptr::write_volatile(tramp_va.add(0x12C).cast::<u32>(), cr0);
     }
 
-    // 4. Temporarily identity-map virtual `0x8000` -> physical `0x8000` (`Supervisor RX`), enable the
-    //    BSP Local APIC, and wake APs `1..=3` via `INIT` + `SIPI`.
+    // 5. Temporarily identity-map virtual `0x8000` -> physical `0x8000` (`Supervisor RX`) and wake
+    //    secondary APs `1..target_cpus` via calibrated `RDTSC`-timed `INIT` + `SIPI`.
     // SAFETY: Running at CPL=0 with initialized page-table pool.
     let (saved_pte_ptr, orig_pte) = unsafe { map_temp_identity_trampoline(TRAMPOLINE_PAGE_PHYS) };
 
-    // SAFETY: `LAPIC_PHYS_BASE` (`0xFEE0_0000`) is the architectural x86-64 Local APIC MMIO page.
-    let bsp_apic_id = unsafe {
-        let id = mmio_read32(LAPIC_PHYS_BASE + LAPIC_ID) >> 24;
-        HW_APIC_IDS[0].store(id, Ordering::Release);
-        let svr = mmio_read32(LAPIC_PHYS_BASE + LAPIC_SVR);
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_SVR, svr | 0x1FF);
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_TPR, 0);
-        mmio_write32(LAPIC_PHYS_BASE + LAPIC_ESR, 0);
-        discover_firmware_acpi_tables(id);
-        program_ioapic_com1_irq(id);
-        id
-    };
-
+    let x2_active = X2APIC_ACTIVE.load(Ordering::Acquire);
+    let sipi_icr: u32 = if x2_active { 0x0000_0608 } else { 0x0000_4608 };
     let mut cpu_id = 1usize;
-    while cpu_id < MAX_SMP_CPUS {
+    while cpu_id < target_cpus {
         let exp_apic = EXPECTED_APIC_IDS[cpu_id].load(Ordering::Acquire);
-        let target_apic_id = if exp_apic != u32::MAX && exp_apic <= 0xFF && exp_apic != bsp_apic_id {
-            exp_apic
-        } else {
-            break;
-        };
+        if exp_apic == u32::MAX || exp_apic == bsp_apic_id || (!x2_active && exp_apic > 0xFE) {
+            if !madt_found {
+                break;
+            }
+            cpu_id += 1;
+            continue;
+        }
         let (_, _, ap_top_va) = guarded_ap_stack_bounds_va(cpu_id);
         let stack_top = ap_top_va - 16;
         // SAFETY: Offsets `0x110` and `0x118` are 8-byte-aligned mailbox slots inside `0x8000..0x9000`.
@@ -2651,54 +3280,43 @@ pub(crate) fn smp_hw_init() -> usize {
         }
         core::sync::atomic::fence(Ordering::SeqCst);
 
-        // Send INIT IPI (`0x0000_4500`) to `target_apic_id` (never self-targeting `bsp_apic_id`).
-        // SAFETY: Polling `ICR_LO` idle then writing `ICR_HI` + `ICR_LO` dispatches an IPI to `target_apic_id`.
+        // Send INIT IPI (`0x0000_4500`) to `exp_apic` (never self-targeting `bsp_apic_id`), wait `5 ms`.
+        // SAFETY: Local APIC (xAPIC or x2APIC) is active and `exp_apic != bsp_apic_id`.
         unsafe {
-            wait_lapic_icr_idle();
-            mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_HI, target_apic_id << 24);
-            mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_LO, 0x0000_4500);
-            wait_lapic_icr_idle();
+            lapic_send_ipi_target(exp_apic, 0x0000_4500);
         }
-        let mut d = 0u32;
-        while d < 10_000 {
-            core::hint::spin_loop();
-            d += 1;
-        }
+        tsc_delay_us(5_000);
 
-        // Send SIPI IPI (`0x0000_4608`, vector `0x08` -> physical `0x8000`).
-        // SAFETY: Polling `ICR_LO` idle then writing `ICR_HI` + `ICR_LO` sends a Startup IPI to `target_apic_id`.
+        // Send first SIPI IPI (vector `0x08` -> physical `0x8000`) and poll up to `100 ms` with retry at `10 ms`.
+        // SAFETY: Local APIC is active and trampoline page `0x8000` is identity-mapped `RX`.
         unsafe {
-            wait_lapic_icr_idle();
-            mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_HI, target_apic_id << 24);
-            mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_LO, 0x0000_4608);
-            wait_lapic_icr_idle();
+            lapic_send_ipi_target(exp_apic, sipi_icr);
         }
-
-        let mut spins = 0u32;
-        while !AP_BOOT_READY[cpu_id].load(Ordering::Acquire) && spins < 400_000 {
-            if spins == 80_000 {
-                // Second SIPI per Intel MP specification if first did not latch yet.
-                // SAFETY: Re-sending Startup IPI with vector `0x08` to `target_apic_id` before AP ready flag is set.
+        let second_sipi_at = tsc_deadline_ms(10);
+        let ap_deadline = tsc_deadline_ms(100);
+        let mut resent_sipi = false;
+        while !AP_BOOT_READY[cpu_id].load(Ordering::Acquire) {
+            if !resent_sipi && tsc_past_deadline(second_sipi_at) {
+                resent_sipi = true;
+                // SAFETY: Second SIPI per Intel MP specification if first did not latch yet.
                 unsafe {
-                    wait_lapic_icr_idle();
-                    mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_HI, target_apic_id << 24);
-                    mmio_write32(LAPIC_PHYS_BASE + LAPIC_ICR_LO, 0x0000_4608);
-                    wait_lapic_icr_idle();
+                    lapic_send_ipi_target(exp_apic, sipi_icr);
                 }
             }
+            if tsc_past_deadline(ap_deadline) {
+                break;
+            }
             core::hint::spin_loop();
-            spins += 1;
         }
 
-        // If `cpu_id == 1` did not respond within the timeout, the VM was booted
-        // with `-smp 1`; skip probing higher APIC IDs to keep single-vCPU boots fast.
-        if !AP_BOOT_READY[cpu_id].load(Ordering::Acquire) {
+        // Without firmware MADT, stop probing on the first unresponsive AP so `-smp 1` boots fast.
+        if !AP_BOOT_READY[cpu_id].load(Ordering::Acquire) && !madt_found {
             break;
         }
         cpu_id += 1;
     }
 
-    // 5. Restore the original page-table entry at `0x8000` now that all online APs are executing
+    // 6. Restore the original page-table entry at `0x8000` now that all online APs are executing
     //    `cuttle_ap_entry` in higher-half `.text`.
     // SAFETY: `saved_pte_ptr` is the PTE slot modified by `map_temp_identity_trampoline`.
     unsafe {
@@ -2760,9 +3378,12 @@ pub(crate) fn smp_hw_tick_and_sync(sh: &mut target_enterprise::OsShell) {
 
     let online = HW_ONLINE_CPUS.load(Ordering::Relaxed).clamp(1, MAX_SMP_CPUS);
     sh.smp_cpus_online = online as u8;
+    let sync_cpus = MAX_SMP_CPUS
+        .min(sh.smp_cpu_ticks.len())
+        .min(sh.smp_cpu_jobs.len());
     let mut need_doorbell = false;
     let mut c = 0usize;
-    while c < MAX_SMP_CPUS {
+    while c < sync_cpus {
         let hw_t = HW_CPU_TICKS[c].load(Ordering::Relaxed);
         let hw_j = HW_CPU_JOBS[c].load(Ordering::Relaxed);
         if hw_t > sh.smp_cpu_ticks[c] {
@@ -2809,7 +3430,7 @@ pub(crate) fn smp_hw_tick_and_sync(sh: &mut target_enterprise::OsShell) {
                 wc += 1;
             }
             if let Some(mut wd) = SMP_WATCHDOG.try_lock() {
-                let stalled = wd.check_stalled_mask(online, &live_ticks);
+                let stalled = wd.check_stalled_mask_u64(online, &live_ticks);
                 if stalled != 0 {
                     ring_smp_doorbell();
                 }
@@ -3142,10 +3763,11 @@ pub(crate) fn banner_smp_hw() {
             panic!("OS_ARMOR: LAPIC MMIO leaf violated PTE_NX (executable MMIO forbidden)");
         }
 
-        // 2. Verify all 16 hardware stacks (`4 AP + 4 KTHREAD + 4 IST1 + 4 IST2`) have unmapped (`!present`)
+        // 2. Verify all mapped hardware stacks (`mapped * 3 + NUM_KTHREADS`) have unmapped (`!present`)
         //    bottom & top 4 KiB guard pages and `RW+NX` interior pages in live `CR3`.
+        let mapped_cpus = SMP_MAPPED_CPUS.load(Ordering::Acquire).clamp(1, MAX_SMP_CPUS);
         let mut s = 0usize;
-        while s < MAX_SMP_CPUS {
+        while s < mapped_cpus {
             let (glo, base, top) = guarded_ap_stack_bounds_va(s);
             let (gp_lo, _, _) = walk_va_effective_wx(glo);
             let (gp_hi, _, _) = walk_va_effective_wx(top);
@@ -3224,7 +3846,8 @@ pub(crate) fn banner_smp_hw() {
         i += 1;
     }
 
-    // 5. Wake sleeping AP cores via Doorbell IPI (`vector 0x41`) and verify parallel job execution.
+    // 5. Wake sleeping AP cores via Doorbell IPI (`vector 0x41`) and verify parallel job execution
+    //    within a calibrated `200 ms` `RDTSC` deadline.
     if online > 1 {
         let mut ap = 1usize;
         while ap < online {
@@ -3234,8 +3857,9 @@ pub(crate) fn banner_smp_hw() {
         }
         ring_smp_doorbell();
 
-        let mut wait = 0u32;
-        while wait < 100_000 {
+        let deadline = tsc_deadline_ms(200);
+        let mut retry_at = tsc_deadline_ms(25);
+        while !tsc_past_deadline(deadline) {
             let mut all_ran = true;
             let mut c = 1usize;
             while c < online {
@@ -3247,21 +3871,21 @@ pub(crate) fn banner_smp_hw() {
             if all_ran {
                 break;
             }
-            if wait == 10_000 || wait == 30_000 {
+            if tsc_past_deadline(retry_at) {
                 ring_smp_doorbell();
+                retry_at = tsc_deadline_ms(25);
             }
             core::hint::spin_loop();
-            wait += 1;
         }
     }
 
-    // 6. Exercise Cross-CPU TLB Shootdown IPI (`vector 0x42`) and verify peer AP acknowledgements.
+    // 6. Exercise Cross-CPU TLB Shootdown IPI (`vector 0x42`) and verify per-CPU ACK bitmask + count.
     let acks_before = HW_TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire);
-    smp_broadcast_tlb_shootdown();
+    let missing_mask = smp_shootdown_mask(u32::MAX);
     let acks_delta = HW_TLB_SHOOTDOWN_ACKS
         .load(Ordering::Acquire)
         .saturating_sub(acks_before);
-    if online > 1 && acks_delta < (online - 1) as u64 {
+    if online > 1 && (missing_mask != 0 || acks_delta < (online - 1) as u64) {
         panic!("OS_ARMOR: cross-CPU TLB shootdown IPI did not receive all peer ACKs");
     }
 
@@ -3300,6 +3924,28 @@ pub(crate) fn banner_smp_hw() {
         crate::banners_arch_platform::verify_ring3_under_latched_periodic_timer_live();
         HW_IRQ_WAKEUP_COUNTER.store(0, Ordering::Release);
 
+        // Verify calibrated hardware `RDTSC` deadline expiration under fault paths:
+        // a 5 ms `wait_for_dma_completion` whose `poll_done` never becomes ready must fail closed
+        // with `Err(())`, cancel its ring slot cleanly (`inflight_count() == 0`), and elapse real
+        // calibrated wall-clock cycles (`>= 4 ms`, `< 500 ms`).
+        {
+            let tsc_hz = ensure_tsc_calibrated();
+            let t0 = read_tsc();
+            let res = wait_for_dma_completion(
+                target_enterprise::async_io::AsyncIoKind::BlockRead,
+                0xFFFF,
+                false,
+                5,
+                || Ok(false),
+            );
+            let elapsed_ms = ((read_tsc().wrapping_sub(t0) as u128).saturating_mul(1_000)
+                / (tsc_hz.max(1) as u128)) as u64;
+            let inflight = GLOBAL_IO_RING.lock().inflight_count();
+            if res.is_ok() || inflight != 0 || !(4..500).contains(&elapsed_ms) {
+                panic!("OS_ARMOR: hardware TSC DMA deadline timeout self-check failed");
+            }
+        }
+
         // Exercise parallel FIPS 180-4 SHA-256 across AP cores `CPU 1..3` and verify exact bit-parity!
         {
             use target_enterprise::durable_seal::seal_bytes;
@@ -3331,11 +3977,16 @@ pub(crate) fn banner_smp_hw() {
         };
         let ap_crypto_jobs = HW_AP_CRYPTO_JOBS.load(Ordering::Acquire);
         let total_acks = HW_TLB_SHOOTDOWN_ACKS.load(Ordering::Acquire);
+        let guarded_stacks_total = (online * 3 + NUM_KTHREADS) as u64;
         let mut armor = [0u8; 192];
         let mut apos = 0usize;
-        let a0 = b"OS_ARMOR OK mmio_nx=1 guarded_stacks=16 tss_ltr=";
+        let a0 = b"OS_ARMOR OK mmio_nx=1 guarded_stacks=";
         armor[apos..apos + a0.len()].copy_from_slice(a0);
         apos += a0.len();
+        apos += dec_u64(guarded_stacks_total, &mut armor[apos..]);
+        let a0b = b" tss_ltr=";
+        armor[apos..apos + a0b.len()].copy_from_slice(a0b);
+        apos += a0b.len();
         apos += dec_u64(online as u64, &mut armor[apos..]);
         let a1 = b" cpu_sec=0x";
         armor[apos..apos + a1.len()].copy_from_slice(a1);

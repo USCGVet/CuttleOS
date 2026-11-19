@@ -240,24 +240,49 @@ pub const MADT_LOCAL_X2APIC_LEN: usize = 16;
 /// MADT Processor Local APIC `Online Capable` flag (`bit 1`, ACPI 6.3+).
 pub const MADT_FLAG_ONLINE_CAPABLE: u32 = 1 << 1;
 
-/// Resolve up to `N` distinct hardware Local APIC IDs (`out[0] = bsp_apic_id`, `out[1..count]` = APs)
-/// from an optional firmware `MADT` (`"APIC"`) table, supporting sparse/non-contiguous Xeon/EPYC
-/// APIC topologies (both Type-0 xAPIC and Type-9 x2APIC entries) and falling back cleanly to
-/// [`crate::memory::kernel_guards::smp_apic_for_ap_slot`] when `madt_opt` is absent or malformed.
+/// Result of resolving firmware MADT / fallback Local APIC targets for SMP bring-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmpApicTargets<const N: usize> {
+    /// Discovered Local APIC IDs (`apic_ids[0] = bsp_apic_id`, `apic_ids[1..count]` = APs).
+    pub apic_ids: [u32; N],
+    /// Number of valid CPU entries populated in `apic_ids` (`1..=N`, or `0` if `N == 0`).
+    pub count: usize,
+    /// `true` iff `apic_ids[..count]` came from a valid firmware ACPI `MADT` table.
+    pub from_madt: bool,
+    /// `true` iff `bsp_apic_id` or any discovered target requires x2APIC addressing (`id > 0xFE`).
+    pub requires_x2apic: bool,
+}
+
+/// Resolve up to `N` distinct hardware Local APIC IDs (`apic_ids[0] = bsp_apic_id`,
+/// `apic_ids[1..count]` = APs) from an optional firmware `MADT` (`"APIC"`) table, supporting
+/// full 32-bit x2APIC IDs (`> 0xFE`) when `x2apic_capable` is `true` as well as sparse/non-contiguous
+/// Xeon/EPYC topologies (Type-0 xAPIC and Type-9 x2APIC entries).
+///
+/// Falls back cleanly to [`crate::memory::kernel_guards::smp_apic_for_ap_slot`] with
+/// `from_madt = false` when `madt_opt` is absent or malformed.
 #[inline(never)]
-pub fn resolve_ap_apic_targets<const N: usize>(
+pub fn resolve_ap_apic_targets_ext<const N: usize>(
     madt_opt: Option<&[u8]>,
     bsp_apic_id: u32,
-) -> ([u32; N], usize) {
+    x2apic_capable: bool,
+) -> SmpApicTargets<N> {
     let mut out = [u32::MAX; N];
     if N == 0 {
-        return (out, 0);
+        return SmpApicTargets {
+            apic_ids: out,
+            count: 0,
+            from_madt: false,
+            requires_x2apic: false,
+        };
     }
     out[0] = bsp_apic_id;
     let mut count = 1usize;
+    let mut requires_x2apic = bsp_apic_id > 0xFE;
 
-    if let Some(madt_bytes) = madt_opt {
-        if madt_bytes.len() >= madt::HEADER_LEN && &madt_bytes[0..4] == madt::SIG_APIC.as_slice() {
+    if let Some(madt_bytes) = madt_opt
+        && madt_bytes.len() >= madt::HEADER_LEN
+        && &madt_bytes[0..4] == madt::SIG_APIC.as_slice()
+    {
             let tlen = u32::from_le_bytes([
                 madt_bytes[4],
                 madt_bytes[5],
@@ -284,7 +309,11 @@ pub fn resolve_ap_apic_targets<const N: usize>(
                         ]);
                         if (flags & (madt::LOCAL_APIC_FLAG_ENABLED | MADT_FLAG_ONLINE_CAPABLE)) != 0
                         {
-                            cand_id = Some(madt_bytes[cur + 3] as u32);
+                            let id8 = madt_bytes[cur + 3] as u32;
+                            // 0xFF is the xAPIC broadcast ID and never a valid physical CPU ID.
+                            if id8 <= 0xFE {
+                                cand_id = Some(id8);
+                            }
                         }
                     } else if etype == MADT_ENTRY_LOCAL_X2APIC && elen >= MADT_LOCAL_X2APIC_LEN {
                         let x2_id = u32::from_le_bytes([
@@ -300,8 +329,12 @@ pub fn resolve_ap_apic_targets<const N: usize>(
                             madt_bytes[cur + 11],
                         ]);
                         if (flags & (madt::LOCAL_APIC_FLAG_ENABLED | MADT_FLAG_ONLINE_CAPABLE)) != 0
-                            && x2_id <= 0xFE
+                            && x2_id != u32::MAX
+                            && (x2_id <= 0xFE || x2apic_capable)
                         {
+                            if x2_id > 0xFE {
+                                requires_x2apic = true;
+                            }
                             cand_id = Some(x2_id);
                         }
                     }
@@ -323,25 +356,56 @@ pub fn resolve_ap_apic_targets<const N: usize>(
                     cur += elen;
                 }
                 if !malformed && count >= 1 {
-                    return (out, count);
+                    return SmpApicTargets {
+                        apic_ids: out,
+                        count,
+                        from_madt: true,
+                        requires_x2apic,
+                    };
                 }
             }
-        }
     }
 
     // Firmware MADT unavailable or malformed: populate deterministic non-BSP fallback targets.
+    out = [u32::MAX; N];
+    out[0] = bsp_apic_id;
+    requires_x2apic = bsp_apic_id > 0xFE;
     count = 1;
     while count < N {
         if let Some(apic_id) =
             crate::memory::kernel_guards::smp_apic_for_ap_slot(count, bsp_apic_id)
         {
+            if !x2apic_capable && apic_id > 0xFE {
+                break;
+            }
+            if apic_id > 0xFE {
+                requires_x2apic = true;
+            }
             out[count] = apic_id;
             count += 1;
         } else {
             break;
         }
     }
-    (out, count)
+    SmpApicTargets {
+        apic_ids: out,
+        count,
+        from_madt: false,
+        requires_x2apic,
+    }
+}
+
+/// Resolve up to `N` distinct hardware Local APIC IDs (`out[0] = bsp_apic_id`, `out[1..count]` = APs)
+/// from an optional firmware `MADT` (`"APIC"`) table, supporting sparse/non-contiguous Xeon/EPYC
+/// APIC topologies (both Type-0 xAPIC and Type-9 x2APIC entries with ID `<= 0xFE`) and falling back
+/// cleanly to [`crate::memory::kernel_guards::smp_apic_for_ap_slot`] when `madt_opt` is absent or malformed.
+#[inline(never)]
+pub fn resolve_ap_apic_targets<const N: usize>(
+    madt_opt: Option<&[u8]>,
+    bsp_apic_id: u32,
+) -> ([u32; N], usize) {
+    let resolved = resolve_ap_apic_targets_ext::<N>(madt_opt, bsp_apic_id, false);
+    (resolved.apic_ids, resolved.count)
 }
 
 /// Hardware SMP lockup detector tracking per-CPU progress ticks across periodic epochs.
@@ -367,10 +431,17 @@ impl<const N: usize> SmpLockupWatchdog<N> {
     /// Compare `observed_ticks` for `0..online_cpus` against the previous check and return
     /// a bitmask (`bit c = 1`) of secondary AP cores (`1 <= c < online_cpus`) stalled past threshold.
     pub fn check_stalled_mask(&mut self, online_cpus: usize, observed_ticks: &[u64; N]) -> u32 {
+        (self.check_stalled_mask_u64(online_cpus, observed_ticks) & (u32::MAX as u64)) as u32
+    }
+
+    /// Compare `observed_ticks` for `0..online_cpus` (up to `64` CPUs) against the previous check
+    /// and return a 64-bit bitmask (`bit c = 1`) of secondary AP cores (`1 <= c < online_cpus`)
+    /// stalled past threshold.
+    pub fn check_stalled_mask_u64(&mut self, online_cpus: usize, observed_ticks: &[u64; N]) -> u64 {
         let limit = if online_cpus > N { N } else { online_cpus };
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         let mut c = 0usize;
-        while c < limit && c < 32 {
+        while c < limit && c < 64 {
             let cur = observed_ticks[c];
             if cur != self.last_ticks[c] {
                 self.last_ticks[c] = cur;
@@ -378,12 +449,25 @@ impl<const N: usize> SmpLockupWatchdog<N> {
             } else if c > 0 {
                 self.stalled_epochs[c] = self.stalled_epochs[c].saturating_add(1);
                 if self.stalled_epochs[c] >= self.threshold_epochs {
-                    mask |= 1u32 << c;
+                    mask |= 1u64 << c;
                 }
             }
             c += 1;
         }
         mask
+    }
+
+    /// Immediately mark secondary CPUs present in `unresponsive_mask` (e.g. cores that failed
+    /// to ACK a TLB shootdown IPI before the hardware TSC deadline) as stalled at threshold so
+    /// subsequent watchdog checks surface them immediately unless their ticks recover.
+    pub fn flag_unresponsive_mask(&mut self, unresponsive_mask: u32) {
+        let mut c = 1usize;
+        while c < N && c < 32 {
+            if (unresponsive_mask & (1u32 << c)) != 0 {
+                self.stalled_epochs[c] = self.threshold_epochs;
+            }
+            c += 1;
+        }
     }
 }
 
@@ -449,8 +533,10 @@ pub fn extract_madt_ioapic_phys(madt_bytes: &[u8]) -> Option<(u8, u64, u32)> {
 /// by walking MADT Type-2 `Interrupt Source Override` entries, defaulting to `irq as u32`.
 #[inline(never)]
 pub fn resolve_isa_irq_to_gsi(madt_opt: Option<&[u8]>, isa_irq: u8) -> u32 {
-    if let Some(madt_bytes) = madt_opt {
-        if madt_bytes.len() >= madt::HEADER_LEN && &madt_bytes[0..4] == madt::SIG_APIC.as_slice() {
+    if let Some(madt_bytes) = madt_opt
+        && madt_bytes.len() >= madt::HEADER_LEN
+        && &madt_bytes[0..4] == madt::SIG_APIC.as_slice()
+    {
             let tlen = u32::from_le_bytes([
                 madt_bytes[4],
                 madt_bytes[5],
@@ -480,7 +566,6 @@ pub fn resolve_isa_irq_to_gsi(madt_opt: Option<&[u8]>, isa_irq: u8) -> u32 {
                     cur += elen;
                 }
             }
-        }
     }
     isa_irq as u32
 }
@@ -1052,5 +1137,123 @@ mod tests {
             build_madt_fixture(usize::MAX, &mut small),
             Err(SmpError::BadMadtEntry)
         );
+    }
+
+    #[test]
+    fn resolve_32cpu_madt_with_x2apic_ids_and_oversized_table() {
+        extern crate alloc;
+        use alloc::vec;
+
+        // Build an oversized (> 4096 bytes) MADT containing 256 padding entries + 32 enabled CPUs,
+        // mixing Type-0 xAPIC IDs (0..16) and Type-9 x2APIC IDs > 0xFE (256, 260, ..., 316).
+        let mut madt_buf = vec![0u8; madt::HEADER_LEN];
+        madt_buf[0..4].copy_from_slice(&madt::SIG_APIC);
+        // 16 Type-0 xAPIC entries (0..16) + 16 disabled filler x2APIC entries + 260 vendor entries
+        for id in 0u8..16 {
+            let mut e = [0u8; 8];
+            e[0] = madt::ENTRY_LOCAL_APIC;
+            e[1] = 8;
+            e[2] = id;
+            e[3] = id;
+            e[4..8].copy_from_slice(&madt::LOCAL_APIC_FLAG_ENABLED.to_le_bytes());
+            madt_buf.extend_from_slice(&e);
+        }
+        // Add 260 disabled x2APIC entries (260 * 16 = 4160 bytes -> total > 4096 bytes!)
+        for k in 0u32..260 {
+            let mut e = [0u8; MADT_LOCAL_X2APIC_LEN];
+            e[0] = MADT_ENTRY_LOCAL_X2APIC;
+            e[1] = MADT_LOCAL_X2APIC_LEN as u8;
+            e[4..8].copy_from_slice(&(1000 + k).to_le_bytes());
+            e[8..12].copy_from_slice(&0u32.to_le_bytes()); // disabled
+            madt_buf.extend_from_slice(&e);
+        }
+        // Add 16 enabled Type-9 x2APIC CPUs with IDs > 0xFE (256, 260, ..., 316) + invalid u32::MAX
+        for k in 0u32..16 {
+            let mut e = [0u8; MADT_LOCAL_X2APIC_LEN];
+            e[0] = MADT_ENTRY_LOCAL_X2APIC;
+            e[1] = MADT_LOCAL_X2APIC_LEN as u8;
+            e[4..8].copy_from_slice(&(256 + k * 4).to_le_bytes());
+            e[8..12].copy_from_slice(&madt::LOCAL_APIC_FLAG_ENABLED.to_le_bytes());
+            madt_buf.extend_from_slice(&e);
+        }
+        {
+            let mut bad_max = [0u8; MADT_LOCAL_X2APIC_LEN];
+            bad_max[0] = MADT_ENTRY_LOCAL_X2APIC;
+            bad_max[1] = MADT_LOCAL_X2APIC_LEN as u8;
+            bad_max[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            bad_max[8..12].copy_from_slice(&madt::LOCAL_APIC_FLAG_ENABLED.to_le_bytes());
+            madt_buf.extend_from_slice(&bad_max);
+        }
+        assert!(madt_buf.len() > 4096);
+        let tlen = madt_buf.len() as u32;
+        madt_buf[4..8].copy_from_slice(&tlen.to_le_bytes());
+
+        // With x2apic_capable = true: all 32 CPUs discovered, requires_x2apic = true, from_madt = true.
+        let ext = resolve_ap_apic_targets_ext::<32>(Some(&madt_buf), 0, true);
+        assert!(ext.from_madt);
+        assert!(ext.requires_x2apic);
+        assert_eq!(ext.count, 32);
+        assert_eq!(ext.apic_ids[0], 0);
+        assert_eq!(ext.apic_ids[15], 15);
+        assert_eq!(ext.apic_ids[16], 256);
+        assert_eq!(ext.apic_ids[31], 256 + 15 * 4);
+
+        // With x2apic_capable = false: safely ignores IDs > 0xFE, returning only the 16 xAPIC CPUs.
+        let legacy = resolve_ap_apic_targets_ext::<32>(Some(&madt_buf), 0, false);
+        assert!(legacy.from_madt);
+        assert!(!legacy.requires_x2apic);
+        assert_eq!(legacy.count, 16);
+        assert_eq!(legacy.apic_ids[15], 15);
+
+        // Truncated MADT (tlen > slice.len()) falls back cleanly with from_madt = false.
+        let trunc = resolve_ap_apic_targets_ext::<16>(Some(&madt_buf[..128]), 0, true);
+        assert!(!trunc.from_madt);
+        assert_eq!(trunc.count, 16);
+        assert_eq!(trunc.apic_ids[0], 0);
+    }
+
+    #[test]
+    fn smp_lockup_watchdog_scales_to_32_and_64_cpus_and_flags_tlb_timeouts() {
+        let mut wd32 = SmpLockupWatchdog::<32>::new(2);
+        let mut ticks32 = [1u64; 32];
+        assert_eq!(wd32.check_stalled_mask(32, &ticks32), 0);
+
+        // Advance all cores except core 15 and core 31.
+        for c in 0..32 {
+            if c != 15 && c != 31 {
+                ticks32[c] += 1;
+            }
+        }
+        assert_eq!(wd32.check_stalled_mask(32, &ticks32), 0); // 1st stalled epoch
+        for c in 0..32 {
+            if c != 15 && c != 31 {
+                ticks32[c] += 1;
+            }
+        }
+        assert_eq!(
+            wd32.check_stalled_mask(32, &ticks32),
+            (1u32 << 15) | (1u32 << 31),
+            "cores 15 and 31 stalled past threshold must be flagged"
+        );
+
+        // Flagging core 7 from a TLB shootdown timeout surfaces immediately on next check if tick doesn't advance.
+        ticks32[15] += 1;
+        ticks32[31] += 1;
+        wd32.flag_unresponsive_mask(1u32 << 7);
+        for c in 0..32 {
+            if c != 7 {
+                ticks32[c] += 1;
+            }
+        }
+        assert_eq!(wd32.check_stalled_mask(32, &ticks32), 1u32 << 7);
+
+        // 64-bit headroom check on 48 CPUs (bit 47).
+        let mut wd64 = SmpLockupWatchdog::<48>::new(1);
+        let mut ticks64 = [1u64; 48];
+        assert_eq!(wd64.check_stalled_mask_u64(48, &ticks64), 0);
+        for c in 0..47 {
+            ticks64[c] += 1;
+        }
+        assert_eq!(wd64.check_stalled_mask_u64(48, &ticks64), 1u64 << 47);
     }
 }

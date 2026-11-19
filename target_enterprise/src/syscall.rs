@@ -281,6 +281,75 @@ impl cuttle_contracts::SyscallCapTable for CapTableImpl {
     }
 }
 
+/// Stateless [`cuttle_contracts::SyscallCapTable`] impl that validates the
+/// caller-supplied `cap` mask directly without reading or mutating the shared
+/// global `RUNTIME_CAP_TABLE`.
+///
+/// Used by multi-process / SMP dispatchers (such as `proc_vm::ProcessTable`)
+/// so concurrent CPUs and `> CAP_TABLE_TASKS` processes never collide on or
+/// swap shared global capability table slots.
+pub struct ExplicitCapTable;
+
+impl cuttle_contracts::SyscallCapTable for ExplicitCapTable {
+    type Cap = u64;
+
+    fn check_raw(
+        &self,
+        _task_id: u64,
+        cap: u64,
+        syscall_nr: u32,
+    ) -> Result<(), cuttle_contracts::CapError> {
+        if (syscall_nr as u64) >= SYS_MAX {
+            return Err(cuttle_contracts::CapError::ENOSYS);
+        }
+        let required = SYSCALL_REQUIRED_CAPS[syscall_nr as usize];
+        if (cap & required) == required {
+            Ok(())
+        } else {
+            DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            Err(cuttle_contracts::CapError::EPERM)
+        }
+    }
+}
+
+/// Stateless capability check: mint a [`cuttle_contracts::CapProof`] iff
+/// `cap_mask` contains every bit required by syscall `nr`, without consulting
+/// or mutating `RUNTIME_CAP_TABLE`.
+pub fn check_explicit_cap(
+    nr: u64,
+    cap_mask: u64,
+) -> Result<cuttle_contracts::CapProof, Errno> {
+    use cuttle_contracts::{CapError, SyscallCapTable};
+    let nr32 = u32::try_from(nr).map_err(|_| Errno::ENOSYS)?;
+    let table = ExplicitCapTable;
+    match table.check(0, cap_mask, nr32) {
+        Ok(proof) => Ok(proof),
+        Err(CapError::ENOSYS) => Err(Errno::ENOSYS),
+        Err(CapError::EPERM) => Err(Errno::EPERM),
+    }
+}
+
+/// Top-level stateless dispatcher for per-process / SMP Ring-3 syscalls.
+///
+/// Validates `cap_mask` explicitly via [`check_explicit_cap`] without reading
+/// or writing `RUNTIME_CAP_TABLE`, eliminating cross-task / cross-CPU
+/// capability leakage across colliding `slot % CAP_TABLE_TASKS` indices.
+// Syscall ABI passes 6 architectural register arguments plus explicit capability mask and syscall nr.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_syscall_with_explicit_cap(
+    cap_mask: u64,
+    nr: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Result<u64, Errno> {
+    let proof = check_explicit_cap(nr, cap_mask)?;
+    dispatch_inner(nr, a0, a1, a2, a3, a4, a5, proof)
+}
+
 /// Top-level dispatcher. Calls [`check_task_cap`] to obtain a
 /// [`cuttle_contracts::CapProof`] scoped to `task_id`, then hands it to [`dispatch_inner`]
 /// by value. The compiler enforces that no caller can reach the
@@ -1313,6 +1382,104 @@ mod tests {
         assert_eq!(
             sys_write_with_sink(&mut sink, 1, u64::MAX - 4, 16),
             Err(Errno::EFAULT)
+        );
+    }
+
+    #[test]
+    fn explicit_cap_dispatch_ignores_and_never_mutates_runtime_cap_table() {
+        extern crate std;
+        use cuttle_contracts::SyscallCapTable;
+
+        // Use dedicated task slot 30 (leaving slot 0 and 29 untouched for parallel tests).
+        let tid = 30u64;
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = set_task_cap_mask(self.0, u64::MAX);
+            }
+        }
+        let _restore = Restore(tid);
+
+        // Poison dedicated slot 30 to 0 (fully restrictive):
+        set_task_cap_mask(tid, 0).unwrap();
+        // ExplicitCapTable ignores task_id (even >= CAP_TABLE_TASKS!) and RUNTIME_CAP_TABLE:
+        assert!(ExplicitCapTable
+            .check(tid, cuttle_contracts::caps::FS_BYPASS, SYS_OPEN as u32)
+            .is_ok());
+        assert!(ExplicitCapTable
+            .check(63, cuttle_contracts::caps::FS_BYPASS, SYS_OPEN as u32)
+            .is_ok());
+        assert!(ExplicitCapTable
+            .check(u64::MAX, cuttle_contracts::caps::FS_BYPASS, SYS_OPEN as u32)
+            .is_ok());
+        assert_eq!(
+            dispatch_syscall_with_explicit_cap(
+                cuttle_contracts::caps::FS_BYPASS,
+                SYS_OPEN,
+                0x1000,
+                4,
+                0,
+                0,
+                0,
+                0,
+            ),
+            Err(Errno::ENOENT)
+        );
+        assert_eq!(get_task_cap_mask(tid), Ok(0));
+
+        // Poison dedicated slot 30 to u64::MAX (fully permissive):
+        set_task_cap_mask(tid, u64::MAX).unwrap();
+        let denied_before = DENIED_TOTAL.load(Ordering::Relaxed);
+        assert_eq!(
+            ExplicitCapTable.check(tid, 0, SYS_OPEN as u32).err(),
+            Some(cuttle_contracts::CapError::EPERM)
+        );
+        assert_eq!(
+            dispatch_syscall_with_explicit_cap(0, SYS_OPEN, 0x1000, 4, 0, 0, 0, 0),
+            Err(Errno::EPERM)
+        );
+        assert!(DENIED_TOTAL.load(Ordering::Relaxed) > denied_before);
+        // High-32-bit syscall number truncation must fail closed with ENOSYS:
+        assert_eq!(
+            check_explicit_cap((1u64 << 32) | SYS_GETPID, u64::MAX).err(),
+            Some(Errno::ENOSYS)
+        );
+        assert_eq!(
+            dispatch_syscall_with_explicit_cap(u64::MAX, SYS_MAX, 0, 0, 0, 0, 0, 0),
+            Err(Errno::ENOSYS)
+        );
+
+        // Multi-threaded concurrency stress: 4 threads with cap=0 and 4 threads with FS_BYPASS
+        // hammering dispatch_syscall_with_explicit_cap while slot 30 holds a sentinel.
+        set_task_cap_mask(tid, 0xCAFE_BABE_1234_5678).unwrap();
+        let mut handles = std::vec::Vec::new();
+        for t in 0..8usize {
+            handles.push(std::thread::spawn(move || {
+                let has_fs = (t % 2) == 0;
+                let cap = if has_fs {
+                    cuttle_contracts::caps::FS_BYPASS
+                } else {
+                    0
+                };
+                for _ in 0..2000 {
+                    let res = dispatch_syscall_with_explicit_cap(
+                        cap, SYS_OPEN, 0x1000, 4, 0, 0, 0, 0,
+                    );
+                    if has_fs {
+                        assert_eq!(res, Err(Errno::ENOENT), "privileged thread leaked EPERM");
+                    } else {
+                        assert_eq!(res, Err(Errno::EPERM), "unprivileged thread bypassed cap gate");
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+        assert_eq!(
+            get_task_cap_mask(tid),
+            Ok(0xCAFE_BABE_1234_5678),
+            "RUNTIME_CAP_TABLE sentinel must remain untouched"
         );
     }
 }
