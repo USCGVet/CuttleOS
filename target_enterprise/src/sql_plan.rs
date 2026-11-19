@@ -99,15 +99,20 @@ impl<'a> OutWriter<'a> {
     /// `TriadRpcError::OutputTooLarge` (HTTP `413`) instead of returning `200 OK`.
     pub(crate) fn finish_for_owner(self, owner: u64) -> usize {
         if self.overflow {
-            let n = copy_str(b"error: result exceeds output buffer\n", self.buf);
-            if owner == crate::sql::SQL_OWNER_TRIAD {
-                self.buf[n..].fill(0);
-                return self.buf.len();
-            }
-            n
+            Self::overflow_for_owner(self.buf, owner)
         } else {
             self.pos
         }
+    }
+
+    /// Write the explicit overflow error into `buf` for `owner` without returning truncated data.
+    pub(crate) fn overflow_for_owner(buf: &mut [u8], owner: u64) -> usize {
+        let n = copy_str(b"error: result exceeds output buffer\n", buf);
+        if owner == crate::sql::SQL_OWNER_TRIAD {
+            buf[n..].fill(0);
+            return buf.len();
+        }
+        n
     }
 }
 
@@ -1530,7 +1535,8 @@ pub(crate) fn plan_select(db: &SqlDb, rest: &[u8]) -> Result<SelectPlan, &'stati
             } else {
                 return Err(b"error: invalid ORDER BY direction\n");
             };
-            let source = resolve_order_expr(expr_s, &schema, &proj, &mut aggs, is_grouped)?;
+            let source =
+                resolve_order_expr(expr_s, &schema, &proj, &group_cols, &mut aggs, is_grouped)?;
             order_keys.push(OrderKey { source, desc });
             oi += 1;
         }
@@ -1648,6 +1654,7 @@ fn resolve_order_expr(
     expr_s: &[u8],
     schema: &JoinedSchema,
     proj: &[ProjCol],
+    group_cols: &[usize],
     aggs: &mut Vec<BoundAgg>,
     is_grouped: bool,
 ) -> Result<ValueRef, &'static [u8]> {
@@ -1679,6 +1686,9 @@ fn resolve_order_expr(
             }
             _ => b"error: unknown column in ORDER BY\n".as_slice(),
         })?;
+    if is_grouped && !group_cols.contains(&flat) {
+        return Err(b"error: ORDER BY column must appear in GROUP BY or be an aggregate\n");
+    }
     Ok(ValueRef::Col(flat))
 }
 

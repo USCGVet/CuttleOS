@@ -557,6 +557,9 @@ fn tokenize_expr(raw: &[u8]) -> Result<Vec<Tok<'_>>, ExprError> {
                 while i < n && raw[i].is_ascii_digit() {
                     i += 1;
                 }
+                if i < n && (raw[i].is_ascii_alphabetic() || raw[i] == b'_') {
+                    return Err(ExprError::Malformed);
+                }
                 let Some(v) = parse_i64(&raw[start..i]) else {
                     return Err(ExprError::Malformed);
                 };
