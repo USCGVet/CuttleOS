@@ -747,16 +747,62 @@ impl LivedNet {
         m.timer_ticks = self.ticks as u64;
         m.boot_count = boots;
         if let Some(sh) = shell {
-            let mem = sh.mem_telemetry();
-            m.heap_used_bytes = mem.heap_used_bytes;
-            m.heap_free_bytes = mem.heap_free_bytes;
-            m.alloc_failures = mem.alloc_failures;
-            m.cpus_online = sh.smp_cpus_online.max(1) as u64;
-            m.smp_irq_wakeups = sh.smp_irq_wakeups;
-            m.smp_ipi_doorbells = sh.smp_ipi_doorbells;
-            m.storage_flushes = sh.commit_seq;
+            let sh_m = sh.metrics_snapshot(boots);
+            m.auth_login_ok = m.auth_login_ok.saturating_add(sh_m.auth_login_ok);
+            m.auth_login_fail = m.auth_login_fail.saturating_add(sh_m.auth_login_fail);
+            m.auth_lockouts = m.auth_lockouts.saturating_add(sh_m.auth_lockouts);
+            m.auth_unauth_rejected = m
+                .auth_unauth_rejected
+                .saturating_add(sh_m.auth_unauth_rejected);
+            m.rbac_denied = m.rbac_denied.saturating_add(sh_m.rbac_denied);
+            m.sql_queries = sh_m.sql_queries.max(m.sql_queries);
+            m.sql_mutations = sh_m.sql_mutations.max(m.sql_mutations);
+            m.sql_errors = sh_m.sql_errors.saturating_add(m.sql_errors);
+            m.vfs_reads = sh_m.vfs_reads.max(m.vfs_reads);
+            m.vfs_writes = sh_m.vfs_writes.max(m.vfs_writes);
+            m.vfs_perm_denied = sh_m.vfs_perm_denied.saturating_add(m.vfs_perm_denied);
+            m.storage_reads = sh_m.storage_reads;
+            m.storage_writes = sh_m.storage_writes;
+            m.storage_flushes = sh_m.storage_flushes;
+            m.storage_faults = sh_m.storage_faults;
+            m.heap_used_bytes = sh_m.heap_used_bytes;
+            m.heap_free_bytes = sh_m.heap_free_bytes;
+            m.alloc_failures = sh_m.alloc_failures;
+            m.cpus_online = sh_m.cpus_online;
+            m.smp_irq_wakeups = sh_m.smp_irq_wakeups;
+            m.smp_ipi_doorbells = sh_m.smp_ipi_doorbells;
         }
         m
+    }
+
+    fn http_peer_ip_bytes(&self) -> ([u8; 16], bool) {
+        match self.active_http_peer_addr {
+            IpAddr::V4(v4) => {
+                let mut out = [0u8; 16];
+                out[..4].copy_from_slice(&v4);
+                (out, false)
+            }
+            IpAddr::V6(v6) => (v6, true),
+        }
+    }
+
+    fn resolve_http_caller(
+        &self,
+        sh: &mut crate::shell::OsShell,
+        headers_raw: &[u8],
+    ) -> (crate::shell::ShellCaller, Option<usize>) {
+        let (src_ip, is_ipv6) = self.http_peer_ip_bytes();
+        if let Some(tok) = extract_session_token(headers_raw)
+            && let Some(idx) = sh.validate_session(tok)
+        {
+            let caller =
+                crate::shell::ShellCaller::from_session(&sh.sessions[idx], src_ip, is_ipv6, true);
+            return (caller, Some(idx));
+        }
+        (
+            crate::shell::ShellCaller::unauthenticated(src_ip, is_ipv6, true),
+            None,
+        )
     }
 
     fn consume_syn_rate_token(&mut self, peer: IpAddr) -> bool {
@@ -1617,7 +1663,8 @@ impl LivedNet {
     /// - UDP/8080 `CMD <line>` executes strictly read-only inspection commands in `shell`.
     /// - UDP/8080 `AUTH <seq> <hmac_hex64> <cmd>` verifies monotonic anti-replay `seq`
     ///   and constant-time HMAC-SHA256 before executing privileged/mutating commands.
-    /// - TCP/80 `GET /ps`, `GET /ls`, `GET /audit`, `GET /uname`, `GET /ima`, `GET /fw` returns live kernel tables.
+    /// - TCP/80 `GET /ps`, `GET /ls`, `GET /uname`, `GET /ima`, `GET /fw` returns live kernel tables,
+    ///   while `GET /audit`, `GET /metrics`, `POST /auth/login`, and `/auth/users` enforce enterprise RBAC.
     pub fn handle_frame_with_shell(
         &mut self,
         frame: &[u8],
@@ -1938,6 +1985,7 @@ impl LivedNet {
                 return;
             }
             if matches!(fw6_verdict, Verdict::Drop | Verdict::Reject)
+                || matches!(sh.fw6.evaluate(&pkt_v6), Verdict::Drop | Verdict::Reject)
                 || matches!(
                     evaluate_ipv6_firewall(sh.fw.as_slice(), &src_v6, next_hdr),
                     Verdict::Drop | Verdict::Reject
@@ -2239,8 +2287,10 @@ impl LivedNet {
                 if crate::shell::OsShell::is_readonly_command(cmd_line) {
                     let prev_owner = sh.sql_owner_override;
                     sh.sql_owner_override = crate::sql::SQL_OWNER_UDP;
+                    let unauth_udp =
+                        crate::shell::ShellCaller::unauthenticated([0u8; 16], false, false);
                     let n = sh
-                        .exec_line(cmd_line, boots, 0, 0, body)
+                        .exec_line_as(unauth_udp, cmd_line, boots, 0, 0, body)
                         .bytes_written();
                     sh.sql_owner_override = prev_owner;
                     n
@@ -4425,7 +4475,7 @@ impl LivedNet {
                 .unwrap_or(0);
         }
 
-        // 0b. Auth-gated OpenMetrics / Prometheus telemetry (`GET /metrics`).
+        // 0b. Auth-gated OpenMetrics / Prometheus telemetry (`GET /metrics`, `IpcOp::MetricsRead`).
         if view.method == HttpMethod::Get && view.path == b"/metrics" {
             let Some(sh) = shell.as_deref_mut() else {
                 self.aux_mut().metrics.auth_unauth_rejected =
@@ -4435,31 +4485,322 @@ impl LivedNet {
                     out,
                 );
             };
-            let has_valid = extract_session_token(view.headers_raw)
-                .and_then(|tok| sh.validate_session(tok))
-                .is_some();
-            if let Err(e) = sh.svc.mediate_endpoint(
-                IpcOp::HttpGetMemTelemetry,
-                true,
-                has_valid,
-                &mut sh.audit,
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+            let mut pbuf = alloc::vec![0u8; 16_384];
+            return match sh.dispatch_mailbox_op_with_caller(
+                IpcOp::MetricsRead,
+                caller,
+                boots,
+                view.path,
+                b"",
+                &mut pbuf,
             ) {
-                if e == crate::svc_runtime::ServiceError::Unauthenticated {
-                    self.aux_mut().metrics.auth_unauth_rejected =
-                        self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
-                } else {
-                    self.aux_mut().metrics.rbac_denied =
-                        self.aux_mut().metrics.rbac_denied.wrapping_add(1);
+                Ok((200, _)) => {
+                    let m = self.metrics_snapshot(boots, Some(sh));
+                    let Ok(plen) = m.render_prometheus(&mut pbuf) else {
+                        return build_http_503_response(out);
+                    };
+                    HttpImpl::build_response(200, PROMETHEUS_CONTENT_TYPE, &pbuf[..plen], out)
+                        .unwrap_or(0)
                 }
+                Ok((status, len)) => {
+                    HttpImpl::build_response(status, b"text/plain", &pbuf[..len], out).unwrap_or(0)
+                }
+                Err(e) => build_service_error_response(e, out),
+            };
+        }
+
+        // 0b2. Auth & RBAC-gated Tamper-Evident Audit Log (`GET /audit`, `GET /audit/verify`, `IpcOp::AuditRead`).
+        //      Strictly restricted to `Role::Admin` and `Role::Auditor`.
+        if view.method == HttpMethod::Get
+            && (view.path == b"/audit" || view.path == b"/audit/verify")
+        {
+            let Some(sh) = shell.as_deref_mut() else {
+                self.aux_mut().metrics.auth_unauth_rejected =
+                    self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                return build_service_error_response(
+                    crate::svc_runtime::ServiceError::Unauthenticated,
+                    out,
+                );
+            };
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+            let mut abuf = alloc::vec![0u8; 16_384];
+            return match sh.dispatch_mailbox_op_with_caller(
+                IpcOp::AuditRead,
+                caller,
+                boots,
+                view.path,
+                b"",
+                &mut abuf,
+            ) {
+                Ok((status, alen)) => {
+                    HttpImpl::build_response(status, b"text/plain", &abuf[..alen], out).unwrap_or(0)
+                }
+                Err(e) => build_service_error_response(e, out),
+            };
+        }
+
+        // 0b3. Multi-user Enterprise Login (`POST /auth/login`: PBKDF2 password or per-user HMAC).
+        if view.method == HttpMethod::Post && view.path == b"/auth/login" {
+            use crate::rbac::{AuditOutcome, RbacError};
+
+            let Some(sh) = shell.as_deref_mut() else {
+                return HttpImpl::build_response(
+                    503,
+                    b"text/plain",
+                    b"error: EACCES (auth subsystem not ready)\n",
+                    out,
+                )
+                .unwrap_or(0);
+            };
+            let (src_ip, is_ipv6) = self.http_peer_ip_bytes();
+            let unauth_caller = crate::shell::ShellCaller::unauthenticated(src_ip, is_ipv6, true);
+            let mut login_mb = [0u8; 8];
+            if let Err(e) = sh.dispatch_mailbox_op_with_caller(
+                IpcOp::SessionLogin,
+                unauth_caller,
+                boots,
+                view.path,
+                b"",
+                &mut login_mb,
+            ) {
                 return build_service_error_response(e, out);
             }
-            let m = self.metrics_snapshot(boots, Some(sh));
-            let mut pbuf = alloc::vec![0u8; 16_384];
-            let Ok(plen) = m.render_prometheus(&mut pbuf) else {
-                return build_http_503_response(out);
+            let peer_addr = self.active_http_peer_addr;
+            let rate_limited = if !peer_addr.is_unspecified() {
+                self.is_peer_login_rate_limited(peer_addr)
+            } else {
+                sh.is_login_rate_limited()
             };
-            return HttpImpl::build_response(200, PROMETHEUS_CONTENT_TYPE, &pbuf[..plen], out)
+            if rate_limited {
+                sh.record_net_audit(AuditVerdict::Denied, b"net:http:auth-ratelimit");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"auth:login",
+                    b"/auth/login",
+                    AuditOutcome::AuthFailed,
+                );
+                return HttpImpl::build_response(
+                    429,
+                    b"text/plain",
+                    b"error: EAGAIN (too many failed login attempts)\n",
+                    out,
+                )
                 .unwrap_or(0);
+            }
+            if view.body.len() > 256 {
+                sh.record_net_audit(AuditVerdict::Error, b"net:http:auth-oversize");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"auth:login",
+                    b"/auth/login",
+                    AuditOutcome::Error,
+                );
+                return HttpImpl::build_response(
+                    400,
+                    b"text/plain",
+                    b"error: EINVAL (auth login payload exceeds 256 bytes)\n",
+                    out,
+                )
+                .unwrap_or(0);
+            }
+            let trimmed = trim_ws(view.body);
+            let has_ctrl = trimmed.iter().any(|&b| b < 0x20 || b == 0x7f);
+            if trimmed.is_empty() || has_ctrl {
+                sh.record_net_audit(AuditVerdict::Error, b"net:http:auth-syntax");
+                return HttpImpl::build_response(
+                    400,
+                    b"text/plain",
+                    b"usage: password <user> <password> | hmac <user> <nonce> <hmac_hex64>\n",
+                    out,
+                )
+                .unwrap_or(0);
+            }
+            let (scheme, after_scheme) = split_ws(trimmed);
+            let now_tick = self.ticks as u64;
+            let (user, nonce_label, auth_res) = if scheme == b"password" {
+                let (user, after_user) = split_ws(after_scheme);
+                let (pass, trailing) = split_ws(after_user);
+                if user.is_empty() || pass.is_empty() || !trailing.is_empty() {
+                    sh.record_net_audit(AuditVerdict::Error, b"net:http:auth-syntax");
+                    return HttpImpl::build_response(
+                        400,
+                        b"text/plain",
+                        b"usage: password <user> <password>\n",
+                        out,
+                    )
+                    .unwrap_or(0);
+                }
+                let res = sh.users.verify_password(user, pass, now_tick);
+                (user, &b"pw"[..], res)
+            } else if scheme == b"hmac" {
+                let (user, after_user) = split_ws(after_scheme);
+                let (nonce, after_nonce) = split_ws(after_user);
+                let (hmac_tok, trailing) = split_ws(after_nonce);
+                if user.is_empty()
+                    || nonce.is_empty()
+                    || hmac_tok.len() != 64
+                    || !trailing.is_empty()
+                {
+                    sh.record_net_audit(AuditVerdict::Error, b"net:http:auth-syntax");
+                    return HttpImpl::build_response(
+                        400,
+                        b"text/plain",
+                        b"usage: hmac <user> <nonce> <hmac_hex64>\n",
+                        out,
+                    )
+                    .unwrap_or(0);
+                }
+                let mut provided_mac = [0u8; 32];
+                if !decode_hex_32(hmac_tok, &mut provided_mac) {
+                    if !peer_addr.is_unspecified() {
+                        self.record_peer_login_failure(peer_addr);
+                    } else {
+                        sh.metrics.auth_login_fail = sh.metrics.auth_login_fail.wrapping_add(1);
+                        sh.record_login_failure();
+                    }
+                    sh.record_net_audit(AuditVerdict::Denied, b"net:http:auth-hex");
+                    sh.record_enterprise_audit_as(
+                        unauth_caller,
+                        b"auth:login",
+                        user,
+                        AuditOutcome::AuthFailed,
+                    );
+                    return HttpImpl::build_response(
+                        401,
+                        b"text/plain",
+                        b"error: invalid hmac hex\n",
+                        out,
+                    )
+                    .unwrap_or(0);
+                }
+                let dev_key = if self.auth_enabled {
+                    Some(&self.auth_key)
+                } else {
+                    None
+                };
+                let res = sh
+                    .users
+                    .verify_hmac_login(user, nonce, &provided_mac, dev_key, now_tick);
+                crate::durable_seal::zeroize_secret_bytes(&mut provided_mac);
+                (user, nonce, res)
+            } else {
+                sh.record_net_audit(AuditVerdict::Error, b"net:http:auth-syntax");
+                return HttpImpl::build_response(
+                    400,
+                    b"text/plain",
+                    b"usage: password <user> <password> | hmac <user> <nonce> <hmac_hex64>\n",
+                    out,
+                )
+                .unwrap_or(0);
+            };
+
+            return match auth_res {
+                Ok(auth) => {
+                    if !peer_addr.is_unspecified() {
+                        self.reset_peer_login_streak(peer_addr);
+                    }
+                    let Some(sid) = sh.try_create_session_for_auth(user, auth, nonce_label) else {
+                        return HttpImpl::build_response(
+                            503,
+                            b"text/plain",
+                            b"error: session key not provisioned\n",
+                            out,
+                        )
+                        .unwrap_or(0);
+                    };
+                    sh.metrics.auth_login_ok = sh.metrics.auth_login_ok.wrapping_add(1);
+                    let authed_caller = crate::shell::ShellCaller {
+                        uid: auth.uid,
+                        gid: auth.gid,
+                        role: Some(auth.role),
+                        src_ip,
+                        is_ipv6,
+                        via_http: true,
+                    };
+                    sh.record_enterprise_audit_as(
+                        authed_caller,
+                        b"auth:login",
+                        user,
+                        AuditOutcome::Allowed,
+                    );
+                    let mut body = [0u8; 160];
+                    let mut bpos = 0usize;
+                    bpos += copy_msg(b"auth: ok user=", &mut body[bpos..]);
+                    bpos += copy_msg(user, &mut body[bpos..]);
+                    bpos += copy_msg(b" uid=", &mut body[bpos..]);
+                    bpos += dec_u64(auth.uid as u64, &mut body[bpos..]);
+                    bpos += copy_msg(b" role=", &mut body[bpos..]);
+                    bpos += copy_msg(auth.role.as_bytes(), &mut body[bpos..]);
+                    bpos += copy_msg(b" sid=", &mut body[bpos..]);
+                    bpos += copy_msg(&sid, &mut body[bpos..]);
+                    bpos += copy_msg(b"\n", &mut body[bpos..]);
+                    build_response_with_cookie(&sid, &body[..bpos], out)
+                }
+                Err(e) => {
+                    if !peer_addr.is_unspecified() {
+                        self.record_peer_login_failure(peer_addr);
+                    } else {
+                        sh.metrics.auth_login_fail = sh.metrics.auth_login_fail.wrapping_add(1);
+                        sh.record_login_failure();
+                    }
+                    if e == RbacError::AccountLocked {
+                        sh.metrics.auth_lockouts = sh.metrics.auth_lockouts.wrapping_add(1);
+                    }
+                    sh.record_net_audit(AuditVerdict::Denied, b"net:http:auth-fail");
+                    sh.record_enterprise_audit_as(
+                        unauth_caller,
+                        b"auth:login",
+                        user,
+                        AuditOutcome::AuthFailed,
+                    );
+                    let (code, msg): (u16, &[u8]) = match e {
+                        RbacError::AccountLocked => (429, b"error: EAGAIN (account locked)\n"),
+                        RbacError::AccountDisabled => (403, b"error: EACCES (account disabled)\n"),
+                        RbacError::InvalidName
+                        | RbacError::NameTooLong
+                        | RbacError::InvalidPassword => {
+                            (400, b"error: EINVAL (invalid username or password)\n")
+                        }
+                        _ => (401, b"error: EACCES (invalid credentials)\n"),
+                    };
+                    HttpImpl::build_response(code, b"text/plain", msg, out).unwrap_or(0)
+                }
+            };
+        }
+
+        // 0b4. Admin-only User & Group Administration (`GET /auth/users`, `POST /auth/users`, `IpcOp::UserAdmin`).
+        if (view.method == HttpMethod::Get || view.method == HttpMethod::Post)
+            && view.path == b"/auth/users"
+        {
+            let Some(sh) = shell.as_deref_mut() else {
+                self.aux_mut().metrics.auth_unauth_rejected =
+                    self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                return build_service_error_response(
+                    crate::svc_runtime::ServiceError::Unauthenticated,
+                    out,
+                );
+            };
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+            let req_body = if view.method == HttpMethod::Get {
+                &b"list"[..]
+            } else {
+                trim_ws(view.body)
+            };
+            let mut ubuf = alloc::vec![0u8; 2048];
+            return match sh.dispatch_mailbox_op_with_caller(
+                IpcOp::UserAdmin,
+                caller,
+                boots,
+                view.path,
+                req_body,
+                &mut ubuf,
+            ) {
+                Ok((status, ulen)) => {
+                    HttpImpl::build_response(status, b"text/plain", &ubuf[..ulen], out).unwrap_or(0)
+                }
+                Err(e) => build_service_error_response(e, out),
+            };
         }
 
         // 0c. Health / Status (`GET /status`, `GET /healthz`, `GET /`):
@@ -4530,7 +4871,6 @@ impl LivedNet {
                 || view.path == b"/service"
                 || view.path == b"/ls"
                 || view.path == b"/df"
-                || view.path == b"/audit"
                 || view.path == b"/uname"
                 || view.path == b"/seal"
                 || view.path == b"/attest"
@@ -4540,11 +4880,11 @@ impl LivedNet {
                 || view.path == b"/session"
                 || view.path == b"/triad";
             if is_shell_endpoint {
+                let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
                 let mut sh_body = [0u8; 440];
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::HttpGetTelemetry,
-                    true,
-                    false,
+                    caller,
                     boots,
                     view.path,
                     &view.path[1..],
@@ -4564,12 +4904,11 @@ impl LivedNet {
             && (view.path == b"/app" || view.path == b"/dashboard")
         {
             let tok = extract_session_token(view.headers_raw).unwrap_or(b"");
-            let sess_idx = sh.validate_session(tok);
+            let (caller, sess_idx) = self.resolve_http_caller(sh, view.headers_raw);
             let mut html = [0u8; 1310];
-            return match sh.dispatch_mailbox_op(
+            return match sh.dispatch_mailbox_op_with_caller(
                 IpcOp::HttpGetDashboard,
-                true,
-                sess_idx.is_some(),
+                caller,
                 boots,
                 view.path,
                 if sess_idx.is_some() { tok } else { b"" },
@@ -4584,11 +4923,14 @@ impl LivedNet {
 
         // 3. Dynamic Session Management (`/session/login`, `/session/whoami`, `/session/logout`).
         if view.method == HttpMethod::Post && view.path == b"/session/login" {
+            use crate::rbac::AuditOutcome;
+
+            let (src_ip, is_ipv6) = self.http_peer_ip_bytes();
+            let unauth_caller = crate::shell::ShellCaller::unauthenticated(src_ip, is_ipv6, true);
             let mut login_mb = [0u8; 8];
-            if let Err(e) = sh.dispatch_mailbox_op(
+            if let Err(e) = sh.dispatch_mailbox_op_with_caller(
                 IpcOp::SessionLogin,
-                true,
-                false,
+                unauth_caller,
                 boots,
                 view.path,
                 b"",
@@ -4598,6 +4940,12 @@ impl LivedNet {
             }
             if !self.auth_enabled {
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:unprovisioned");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"session:login",
+                    b"/session/login",
+                    AuditOutcome::Denied,
+                );
                 return HttpImpl::build_response(
                     403,
                     b"text/plain",
@@ -4614,6 +4962,12 @@ impl LivedNet {
             };
             if rate_limited {
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-ratelimit");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"session:login",
+                    b"/session/login",
+                    AuditOutcome::AuthFailed,
+                );
                 return HttpImpl::build_response(
                     429,
                     b"text/plain",
@@ -4652,9 +5006,14 @@ impl LivedNet {
             }
             let watermark = self.last_http_login_seq.max(sh.http_login_seq);
             if seq <= watermark {
-                self.aux_mut().metrics.auth_login_fail =
-                    self.aux_mut().metrics.auth_login_fail.wrapping_add(1);
+                sh.metrics.auth_login_fail = sh.metrics.auth_login_fail.wrapping_add(1);
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-replay");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"session:login",
+                    user,
+                    AuditOutcome::AuthFailed,
+                );
                 return HttpImpl::build_response(
                     401,
                     b"text/plain",
@@ -4668,11 +5027,16 @@ impl LivedNet {
                 if !peer_addr.is_unspecified() {
                     self.record_peer_login_failure(peer_addr);
                 } else {
-                    self.aux_mut().metrics.auth_login_fail =
-                        self.aux_mut().metrics.auth_login_fail.wrapping_add(1);
+                    sh.metrics.auth_login_fail = sh.metrics.auth_login_fail.wrapping_add(1);
                     sh.record_login_failure();
                 }
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-hex");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"session:login",
+                    user,
+                    AuditOutcome::AuthFailed,
+                );
                 return HttpImpl::build_response(
                     401,
                     b"text/plain",
@@ -4695,11 +5059,16 @@ impl LivedNet {
                 if !peer_addr.is_unspecified() {
                     self.record_peer_login_failure(peer_addr);
                 } else {
-                    self.aux_mut().metrics.auth_login_fail =
-                        self.aux_mut().metrics.auth_login_fail.wrapping_add(1);
+                    sh.metrics.auth_login_fail = sh.metrics.auth_login_fail.wrapping_add(1);
                     sh.record_login_failure();
                 }
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-hmac");
+                sh.record_enterprise_audit_as(
+                    unauth_caller,
+                    b"session:login",
+                    user,
+                    AuditOutcome::AuthFailed,
+                );
                 return HttpImpl::build_response(
                     401,
                     b"text/plain",
@@ -4711,11 +5080,24 @@ impl LivedNet {
             if !peer_addr.is_unspecified() {
                 self.reset_peer_login_streak(peer_addr);
             }
-            self.aux_mut().metrics.auth_login_ok =
-                self.aux_mut().metrics.auth_login_ok.wrapping_add(1);
             self.last_http_login_seq = seq;
             sh.http_login_seq = seq;
             let Some(sid) = sh.try_create_session(user, seq_tok) else {
+                if sh.users.find_user_by_name(user).is_some_and(|u| !u.enabled) {
+                    sh.record_enterprise_audit_as(
+                        unauth_caller,
+                        b"session:login",
+                        user,
+                        AuditOutcome::AuthFailed,
+                    );
+                    return HttpImpl::build_response(
+                        403,
+                        b"text/plain",
+                        b"error: EACCES (account disabled)\n",
+                        out,
+                    )
+                    .unwrap_or(0);
+                }
                 return HttpImpl::build_response(
                     503,
                     b"text/plain",
@@ -4724,6 +5106,18 @@ impl LivedNet {
                 )
                 .unwrap_or(0);
             };
+            sh.metrics.auth_login_ok = sh.metrics.auth_login_ok.wrapping_add(1);
+            let logged_in_caller = if let Some(si) = sh.find_session(&sid) {
+                crate::shell::ShellCaller::from_session(&sh.sessions[si], src_ip, is_ipv6, true)
+            } else {
+                unauth_caller
+            };
+            sh.record_enterprise_audit_as(
+                logged_in_caller,
+                b"session:login",
+                user,
+                AuditOutcome::Allowed,
+            );
             let mut body = [0u8; 128];
             let mut bpos = 0usize;
             bpos += copy_msg(b"session: ok user=", &mut body[bpos..]);
@@ -4736,12 +5130,11 @@ impl LivedNet {
 
         if view.method == HttpMethod::Get && view.path == b"/session/whoami" {
             let tok = extract_session_token(view.headers_raw).unwrap_or(b"");
-            let s_idx = sh.validate_session(tok);
-            let mut body = [0u8; 128];
-            return match sh.dispatch_mailbox_op(
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+            let mut body = [0u8; 160];
+            return match sh.dispatch_mailbox_op_with_caller(
                 IpcOp::SessionWhoami,
-                true,
-                s_idx.is_some(),
+                caller,
                 boots,
                 view.path,
                 tok,
@@ -4755,13 +5148,11 @@ impl LivedNet {
         }
 
         if view.method == HttpMethod::Get && view.path == b"/mem" {
-            let tok = extract_session_token(view.headers_raw).unwrap_or(b"");
-            let s_idx = sh.validate_session(tok);
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             let mut body = [0u8; 256];
-            return match sh.dispatch_mailbox_op(
+            return match sh.dispatch_mailbox_op_with_caller(
                 IpcOp::HttpGetMemTelemetry,
-                true,
-                s_idx.is_some(),
+                caller,
                 boots,
                 view.path,
                 b"",
@@ -4776,12 +5167,11 @@ impl LivedNet {
 
         if view.method == HttpMethod::Post && view.path == b"/session/logout" {
             let tok = extract_session_token(view.headers_raw).unwrap_or(b"");
-            let has_valid = sh.validate_session(tok).is_some();
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             let mut body = [0u8; 64];
-            return match sh.dispatch_mailbox_op(
+            return match sh.dispatch_mailbox_op_with_caller(
                 IpcOp::SessionLogout,
-                true,
-                has_valid,
+                caller,
                 boots,
                 view.path,
                 tok,
@@ -4862,10 +5252,12 @@ impl LivedNet {
                         &b"/sql"[..]
                     };
                     if !crate::sql::SqlDb::is_readonly_query(q_slice) {
-                        if let Err(e) = sh.dispatch_mailbox_op(
+                        let (src_ip, is_ipv6) = self.http_peer_ip_bytes();
+                        let unauth_caller =
+                            crate::shell::ShellCaller::unauthenticated(src_ip, is_ipv6, true);
+                        if let Err(e) = sh.dispatch_mailbox_op_with_caller(
                             IpcOp::SqlMutate,
-                            true,
-                            false,
+                            unauth_caller,
                             boots,
                             sql_path,
                             q_slice,
@@ -4874,8 +5266,6 @@ impl LivedNet {
                         {
                             return build_service_error_response(e, out);
                         }
-                        self.aux_mut().metrics.auth_unauth_rejected =
-                            self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
                         return HttpImpl::build_response(
                             401,
                             b"text/plain",
@@ -4884,25 +5274,16 @@ impl LivedNet {
                         )
                         .unwrap_or(0);
                     }
-                    let authed = extract_session_token(view.headers_raw)
-                        .and_then(|tok| sh.validate_session(tok))
-                        .is_some();
-                    self.aux_mut().metrics.sql_queries =
-                        self.aux_mut().metrics.sql_queries.wrapping_add(1);
-                    return match sh.dispatch_mailbox_op(
+                    let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+                    return match sh.dispatch_mailbox_op_with_caller(
                         IpcOp::SqlQuery,
-                        true,
-                        authed,
+                        caller,
                         boots,
                         sql_path,
                         q_slice,
                         &mut body,
                     ) {
                         Ok((status, blen)) => {
-                            if status >= 400 || body[..blen].starts_with(b"error:") {
-                                self.aux_mut().metrics.sql_errors =
-                                    self.aux_mut().metrics.sql_errors.wrapping_add(1);
-                            }
                             HttpImpl::build_response(status, b"text/plain", &body[..blen], out)
                                 .unwrap_or(0)
                         }
@@ -4913,15 +5294,10 @@ impl LivedNet {
                         }
                     };
                 }
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
-                self.aux_mut().metrics.sql_queries =
-                    self.aux_mut().metrics.sql_queries.wrapping_add(1);
-                return match sh.dispatch_mailbox_op(
+                let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::SqlQuery,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     b".tables",
@@ -4940,41 +5316,32 @@ impl LivedNet {
             }
             if view.method == HttpMethod::Post {
                 let is_ro = crate::sql::SqlDb::is_readonly_query(view.body);
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
+                let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
                 let op = if is_ro {
-                    self.aux_mut().metrics.sql_queries =
-                        self.aux_mut().metrics.sql_queries.wrapping_add(1);
                     IpcOp::SqlQuery
                 } else {
-                    self.aux_mut().metrics.sql_mutations =
-                        self.aux_mut().metrics.sql_mutations.wrapping_add(1);
                     IpcOp::SqlMutate
                 };
                 let mut body = alloc::vec![0u8; 4096];
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     op,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     view.body,
                     &mut body,
                 ) {
                     Ok((status, blen)) => {
-                        if status >= 400 || body[..blen].starts_with(b"error:") {
-                            self.aux_mut().metrics.sql_errors =
-                                self.aux_mut().metrics.sql_errors.wrapping_add(1);
-                        }
                         HttpImpl::build_response(status, b"text/plain", &body[..blen], out)
                             .unwrap_or(0)
                     }
                     Err(e) => {
-                        if e == crate::svc_runtime::ServiceError::Unauthenticated {
-                            self.aux_mut().metrics.auth_unauth_rejected =
-                                self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
-                        } else {
+                        if !matches!(
+                            e,
+                            crate::svc_runtime::ServiceError::Unauthenticated
+                                | crate::svc_runtime::ServiceError::Forbidden
+                                | crate::svc_runtime::ServiceError::RoleDisabled
+                        ) {
                             self.aux_mut().metrics.sql_errors =
                                 self.aux_mut().metrics.sql_errors.wrapping_add(1);
                         }
@@ -4986,14 +5353,11 @@ impl LivedNet {
 
         // 5a. Interactive Web Shell Console (`POST /sh`, routed `svc-http -> svc-sh` mailbox).
         if view.method == HttpMethod::Post && view.path == b"/sh" {
-            let authed = extract_session_token(view.headers_raw)
-                .and_then(|tok| sh.validate_session(tok))
-                .is_some();
-            let mut sh_body = [0u8; 768];
-            return match sh.dispatch_mailbox_op(
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
+            let mut sh_body = alloc::vec![0u8; 2048];
+            return match sh.dispatch_mailbox_op_with_caller(
                 IpcOp::ShellExec,
-                true,
-                authed,
+                caller,
                 boots,
                 view.path,
                 trim_ws(view.body),
@@ -5009,14 +5373,11 @@ impl LivedNet {
 
         // 5. Sandboxed Remote Code Execution (`POST /exec`, routed `svc-http -> svc-sh` mailbox).
         if view.method == HttpMethod::Post && view.path == b"/exec" {
-            let authed = extract_session_token(view.headers_raw)
-                .and_then(|tok| sh.validate_session(tok))
-                .is_some();
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             let mut sh_body = [0u8; 384];
-            return match sh.dispatch_mailbox_op(
+            return match sh.dispatch_mailbox_op_with_caller(
                 IpcOp::UserElfExec,
-                true,
-                authed,
+                caller,
                 boots,
                 view.path,
                 trim_ws(view.body),
@@ -5033,99 +5394,55 @@ impl LivedNet {
         // 6. VFS Static & Dynamic File Server (`GET /fs/<path>`, `PUT /fs/<path>`, `DELETE /fs/<path>`).
         if view.path.len() > 4 && view.path.starts_with(b"/fs/") {
             let vfs_path = &view.path[3..]; // includes leading `/`
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             if view.method == HttpMethod::Get {
-                self.aux_mut().metrics.vfs_reads =
-                    self.aux_mut().metrics.vfs_reads.wrapping_add(1);
-                return serve_vfs_get_response(sh, boots, vfs_path, out);
+                return serve_vfs_get_response(sh, caller, boots, vfs_path, out);
             }
             if view.method == HttpMethod::Put {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
                 let mut msg = [0u8; 96];
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::VfsWrite,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     vfs_path,
                     view.body,
                     &mut msg,
                 ) {
                     Ok((status, mpos)) => {
-                        if status < 400 {
-                            self.aux_mut().metrics.vfs_writes =
-                                self.aux_mut().metrics.vfs_writes.wrapping_add(1);
-                        } else if status == 403 {
-                            self.aux_mut().metrics.vfs_perm_denied =
-                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
-                        }
                         HttpImpl::build_response(status, b"text/plain", &msg[..mpos], out)
                             .unwrap_or(0)
                     }
-                    Err(e) => {
-                        if e == crate::svc_runtime::ServiceError::Unauthenticated {
-                            self.aux_mut().metrics.auth_unauth_rejected =
-                                self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
-                        } else {
-                            self.aux_mut().metrics.vfs_perm_denied =
-                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
-                        }
-                        build_service_error_response(e, out)
-                    }
+                    Err(e) => build_service_error_response(e, out),
                 };
             }
             if view.method == HttpMethod::Delete {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
-                let mut msg = [0u8; 32];
-                return match sh.dispatch_mailbox_op(
+                let mut msg = [0u8; 64];
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::VfsDelete,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     vfs_path,
                     b"",
                     &mut msg,
                 ) {
                     Ok((status, mpos)) => {
-                        if status < 400 {
-                            self.aux_mut().metrics.vfs_writes =
-                                self.aux_mut().metrics.vfs_writes.wrapping_add(1);
-                        } else if status == 403 {
-                            self.aux_mut().metrics.vfs_perm_denied =
-                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
-                        }
                         HttpImpl::build_response(status, b"text/plain", &msg[..mpos], out)
                             .unwrap_or(0)
                     }
-                    Err(e) => {
-                        if e == crate::svc_runtime::ServiceError::Unauthenticated {
-                            self.aux_mut().metrics.auth_unauth_rejected =
-                                self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
-                        } else {
-                            self.aux_mut().metrics.vfs_perm_denied =
-                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
-                        }
-                        build_service_error_response(e, out)
-                    }
+                    Err(e) => build_service_error_response(e, out),
                 };
             }
         }
 
         // 7. CuttleVault Encrypted Secrets Manager (`GET /vault`, `GET /vault/list`, `GET /vault/<key>`, `POST /vault`).
         if view.path == b"/vault" || view.path.starts_with(b"/vault/") {
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             let mut vbuf = [0u8; 384];
             if view.method == HttpMethod::Get {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
                 if view.path == b"/vault" || view.path == b"/vault/status" {
-                    return match sh.dispatch_mailbox_op(
+                    return match sh.dispatch_mailbox_op_with_caller(
                         IpcOp::VaultRead,
-                        true,
-                        authed,
+                        caller,
                         boots,
                         view.path,
                         b"status",
@@ -5139,10 +5456,9 @@ impl LivedNet {
                     };
                 }
                 if view.path == b"/vault/list" {
-                    return match sh.dispatch_mailbox_op(
+                    return match sh.dispatch_mailbox_op_with_caller(
                         IpcOp::VaultRead,
-                        true,
-                        authed,
+                        caller,
                         boots,
                         view.path,
                         b"list",
@@ -5154,12 +5470,6 @@ impl LivedNet {
                         }
                         Err(e) => build_service_error_response(e, out),
                     };
-                }
-                if !authed {
-                    return build_service_error_response(
-                        crate::svc_runtime::ServiceError::Unauthenticated,
-                        out,
-                    );
                 }
                 let kname = &view.path[7..];
                 if 4usize
@@ -5175,10 +5485,9 @@ impl LivedNet {
                 let mut cp = 0usize;
                 cp += copy_msg(b"get ", &mut cmd[cp..]);
                 cp += copy_msg(kname, &mut cmd[cp..]);
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::VaultRead,
-                    true,
-                    true,
+                    caller,
                     boots,
                     view.path,
                     &cmd[..cp],
@@ -5192,9 +5501,6 @@ impl LivedNet {
                 };
             }
             if view.method == HttpMethod::Put && view.path.len() > 7 {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
                 let kname = &view.path[7..];
                 let trimmed_body = trim_ws(view.body);
                 if 5usize
@@ -5213,10 +5519,9 @@ impl LivedNet {
                 cp += copy_msg(kname, &mut cmd[cp..]);
                 cp += copy_msg(b" ", &mut cmd[cp..]);
                 cp += copy_msg(trimmed_body, &mut cmd[cp..]);
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::VaultWrite,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     &cmd[..cp],
@@ -5230,9 +5535,6 @@ impl LivedNet {
                 };
             }
             if view.method == HttpMethod::Delete && view.path.len() > 7 {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
                 let kname = &view.path[7..];
                 if 4usize
                     .checked_add(kname.len())
@@ -5247,10 +5549,9 @@ impl LivedNet {
                 let mut cp = 0usize;
                 cp += copy_msg(b"del ", &mut cmd[cp..]);
                 cp += copy_msg(kname, &mut cmd[cp..]);
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::VaultWrite,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     &cmd[..cp],
@@ -5264,13 +5565,9 @@ impl LivedNet {
                 };
             }
             if view.method == HttpMethod::Post {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::VaultWrite,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     trim_ws(view.body),
@@ -5287,6 +5584,7 @@ impl LivedNet {
 
         // 8. CuttleGuard Security Posture & Lockdown (`GET /guard`, `GET /guard/alerts`, `POST /guard`).
         if view.path == b"/guard" || view.path == b"/guard/alerts" {
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             let mut gbuf = [0u8; 384];
             if view.method == HttpMethod::Get {
                 let q = if view.path == b"/guard/alerts" {
@@ -5294,10 +5592,9 @@ impl LivedNet {
                 } else {
                     &b"status"[..]
                 };
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::GuardQuery,
-                    true,
-                    false,
+                    caller,
                     boots,
                     view.path,
                     q,
@@ -5311,13 +5608,9 @@ impl LivedNet {
                 };
             }
             if view.method == HttpMethod::Post {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::GuardControl,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     trim_ws(view.body),
@@ -5334,12 +5627,12 @@ impl LivedNet {
 
         // 9. CuttleChronos Periodic Task Scheduler (`GET /cron`, `POST /cron`).
         if view.path == b"/cron" {
+            let (caller, _) = self.resolve_http_caller(sh, view.headers_raw);
             let mut cbuf = [0u8; 384];
             if view.method == HttpMethod::Get {
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::CronQuery,
-                    true,
-                    false,
+                    caller,
                     boots,
                     view.path,
                     b"list",
@@ -5353,13 +5646,9 @@ impl LivedNet {
                 };
             }
             if view.method == HttpMethod::Post {
-                let authed = extract_session_token(view.headers_raw)
-                    .and_then(|tok| sh.validate_session(tok))
-                    .is_some();
-                return match sh.dispatch_mailbox_op(
+                return match sh.dispatch_mailbox_op_with_caller(
                     IpcOp::CronControl,
-                    true,
-                    authed,
+                    caller,
                     boots,
                     view.path,
                     trim_ws(view.body),
@@ -6564,15 +6853,15 @@ fn split_ws(s: &[u8]) -> (&[u8], &[u8]) {
 #[inline(never)]
 fn serve_vfs_get_response(
     sh: &mut crate::shell::OsShell,
+    caller: crate::shell::ShellCaller,
     boots: u64,
     vfs_path: &[u8],
     out: &mut [u8],
 ) -> usize {
     let mut fbuf = alloc::vec![0u8; crate::vfs::PAGED_VFS_MAX_FILE_BYTES];
-    match sh.dispatch_mailbox_op(
+    match sh.dispatch_mailbox_op_with_caller(
         crate::svc_runtime::IpcOp::VfsRead,
-        true,
-        false,
+        caller,
         boots,
         vfs_path,
         b"",
@@ -13235,5 +13524,362 @@ mod tests {
             "POST /sql must use 4 KiB heap reply buffer (len={})",
             s_post.len()
         );
+    }
+
+    #[test]
+    fn wave2b_http_and_udp_rbac_matrix_across_all_four_node_roles() {
+        use crate::rbac::{compute_login_hmac, Role};
+        use crate::svc_runtime::NodeRole;
+
+        let auth_key = [0x5Au8; 32];
+        let mut resp = alloc::vec![0u8; 20_480];
+
+        let send_http = |net: &mut LivedNet,
+                         sh: &mut crate::shell::OsShell,
+                         method: &str,
+                         path: &str,
+                         sid: Option<&[u8; 32]>,
+                         body: &[u8],
+                         out: &mut [u8]|
+         -> (u16, alloc::string::String) {
+            let mut req = alloc::vec::Vec::new();
+            req.extend_from_slice(alloc::format!("{method} {path} HTTP/1.1\r\nHost: cuttle\r\n").as_bytes());
+            if let Some(tok) = sid {
+                req.extend_from_slice(b"X-Session-Token: ");
+                req.extend_from_slice(tok);
+                req.extend_from_slice(b"\r\n");
+            }
+            if !body.is_empty() || method == "POST" || method == "PUT" {
+                req.extend_from_slice(alloc::format!("Content-Length: {}\r\n", body.len()).as_bytes());
+            }
+            req.extend_from_slice(b"\r\n");
+            req.extend_from_slice(body);
+            let n = net.handle_http_request(&req, 7, Some(sh), out);
+            let text = alloc::string::String::from_utf8_lossy(&out[..n]).into_owned();
+            let code = text
+                .strip_prefix("HTTP/1.1 ")
+                .and_then(|r| r.get(..3))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            (code, text)
+        };
+
+        for node_role in [NodeRole::Full, NodeRole::Wfe, NodeRole::Sql, NodeRole::Shell] {
+            let mut net = LivedNet::with_auth_key(MAC, auth_key);
+            let mut sh = crate::shell::OsShell::new();
+            sh.set_durable_provisioned(true);
+
+            // Provision 4 non-admin roles + credentials before switching node role.
+            sh.users.add_user(None, b"op1", 1000, Role::Operator).unwrap();
+            sh.users.add_user(None, b"aud1", 1001, Role::Auditor).unwrap();
+            sh.users.add_user(None, b"ro1", 1002, Role::ReadOnly).unwrap();
+            sh.users.add_user(None, b"svc1", 1003, Role::Service).unwrap();
+            sh.users
+                .set_password(b"op1", b"OpSecret#1", [0x11; 16], 1000)
+                .unwrap();
+            let svc_api_key = [0x42u8; 32];
+            sh.users.rotate_api_key(b"svc1", svc_api_key).unwrap();
+
+            let sid_admin = sh.try_create_session(b"admin", b"s-admin").unwrap();
+            let sid_op = sh.try_create_session(b"op1", b"s-op").unwrap();
+            let sid_aud = sh.try_create_session(b"aud1", b"s-aud").unwrap();
+            let sid_ro = sh.try_create_session(b"ro1", b"s-ro").unwrap();
+            let sid_svc = sh.try_create_session(b"svc1", b"s-svc").unwrap();
+
+            sh.svc.set_role(node_role, &mut sh.audit);
+            let http_ok = matches!(node_role, NodeRole::Full | NodeRole::Wfe);
+            let full_only = matches!(node_role, NodeRole::Full);
+
+            // 1. `GET /audit` & `GET /audit/verify`: Admin|Auditor -> 200; Operator|ReadOnly|Service -> 403; unauth -> 401; Sql|Shell -> 503.
+            for path in ["/audit", "/audit/verify"] {
+                let (c, _) = send_http(&mut net, &mut sh, "GET", path, None, b"", &mut resp);
+                assert_eq!(c, if http_ok { 401 } else { 503 }, "unauth {path} in {node_role:?}");
+                for sid in [sid_op, sid_ro, sid_svc] {
+                    let (c, _) = send_http(&mut net, &mut sh, "GET", path, Some(&sid), b"", &mut resp);
+                    assert_eq!(c, if http_ok { 403 } else { 503 }, "forbidden {path} in {node_role:?}");
+                }
+                for sid in [sid_admin, sid_aud] {
+                    let (c, txt) = send_http(&mut net, &mut sh, "GET", path, Some(&sid), b"", &mut resp);
+                    assert_eq!(c, if http_ok { 200 } else { 503 }, "allowed {path} in {node_role:?}: {txt}");
+                }
+            }
+
+            // 2. `GET /metrics`: Admin|Operator|Auditor|ReadOnly -> 200; Service -> 403; unauth -> 401; Sql|Shell -> 503.
+            let (c, _) = send_http(&mut net, &mut sh, "GET", "/metrics", None, b"", &mut resp);
+            assert_eq!(c, if http_ok { 401 } else { 503 });
+            let (c, _) = send_http(&mut net, &mut sh, "GET", "/metrics", Some(&sid_svc), b"", &mut resp);
+            assert_eq!(c, if http_ok { 403 } else { 503 });
+            for sid in [sid_admin, sid_op, sid_aud, sid_ro] {
+                let (c, txt) = send_http(&mut net, &mut sh, "GET", "/metrics", Some(&sid), b"", &mut resp);
+                assert_eq!(c, if http_ok { 200 } else { 503 });
+                if http_ok {
+                    assert!(txt.contains("cuttle_sql_queries_total"));
+                    assert!(txt.contains("cuttle_storage_flushes_total"));
+                }
+            }
+
+            // 3. `GET/POST /auth/users`: Admin-only (`IpcOp::UserAdmin`, `svc-http -> svc-sh` -> Full only).
+            let (c, _) = send_http(&mut net, &mut sh, "GET", "/auth/users", None, b"", &mut resp);
+            assert_eq!(c, if full_only { 401 } else { 503 });
+            for sid in [sid_op, sid_aud, sid_ro, sid_svc] {
+                let (c, _) = send_http(&mut net, &mut sh, "GET", "/auth/users", Some(&sid), b"", &mut resp);
+                assert_eq!(c, if full_only { 403 } else { 503 });
+                let (c2, _) = send_http(&mut net, &mut sh, "POST", "/auth/users", Some(&sid), b"add evil admin", &mut resp);
+                assert_eq!(c2, if full_only { 403 } else { 503 });
+            }
+            let (c, txt) = send_http(&mut net, &mut sh, "GET", "/auth/users", Some(&sid_admin), b"", &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+            if full_only {
+                assert!(txt.contains("user=op1 role=operator"));
+            }
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/auth/users", Some(&sid_admin), b"add created1 readonly", &mut resp);
+            assert_eq!(c, if full_only { 201 } else { 503 });
+
+            // 4. `POST /auth/login`: PBKDF2 password + per-user HMAC + bad creds + oversized >256B.
+            let (c, txt) = send_http(&mut net, &mut sh, "POST", "/auth/login", None, b"password op1 OpSecret#1", &mut resp);
+            assert_eq!(c, if http_ok { 200 } else { 503 });
+            if http_ok {
+                assert!(txt.contains("Set-Cookie: sid=") && txt.contains("role=operator"));
+            }
+            let mut hmac_raw = [0u8; 32];
+            compute_login_hmac(&svc_api_key, b"svc1", b"nonce-99", &mut hmac_raw);
+            let mut hmac_hex = [0u8; 64];
+            let hex_chars = b"0123456789abcdef";
+            for (idx, &byte) in hmac_raw.iter().enumerate() {
+                hmac_hex[idx * 2] = hex_chars[(byte >> 4) as usize];
+                hmac_hex[idx * 2 + 1] = hex_chars[(byte & 0x0F) as usize];
+            }
+            let hmac_body = alloc::format!("hmac svc1 nonce-99 {}", core::str::from_utf8(&hmac_hex).unwrap());
+            let (c, txt) = send_http(&mut net, &mut sh, "POST", "/auth/login", None, hmac_body.as_bytes(), &mut resp);
+            assert_eq!(c, if http_ok { 200 } else { 503 });
+            if http_ok {
+                assert!(txt.contains("role=service"));
+            }
+            // Bad password -> 401; oversized >256B -> 400 (no silent truncation).
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/auth/login", None, b"password op1 WrongPass", &mut resp);
+            assert_eq!(c, if http_ok { 401 } else { 503 });
+            let over_login = alloc::vec![b'a'; 260];
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/auth/login", None, &over_login, &mut resp);
+            assert_eq!(c, if http_ok { 400 } else { 503 });
+
+            // 5. `POST /sql` (`CREATE`, `ALTER`, `INSERT`, `REPLACE`): Admin|Operator|Service allowed; ReadOnly|Auditor 403; unauth 401.
+            let sql_create = b"CREATE TABLE t2b (id INT PRIMARY KEY, v TEXT)";
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sql", None, sql_create, &mut resp);
+            assert_eq!(c, if full_only { 401 } else { 503 });
+            for denied in [sid_ro, sid_aud] {
+                let (c, _) = send_http(&mut net, &mut sh, "POST", "/sql", Some(&denied), sql_create, &mut resp);
+                assert_eq!(c, if full_only { 403 } else { 503 });
+            }
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sql", Some(&sid_op), sql_create, &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sql", Some(&sid_svc), b"ALTER TABLE t2b ADD COLUMN tag TEXT", &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sql", Some(&sid_op), b"INSERT INTO t2b VALUES (1, 'a', 'x')", &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sql", Some(&sid_admin), b"REPLACE INTO t2b VALUES (1, 'b', 'y')", &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+
+            // 6. `POST /sh`: RBAC across Admin/Operator/ReadOnly/Auditor/Service + inner command RBAC.
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sh", None, b"status", &mut resp);
+            assert_eq!(c, if full_only { 401 } else { 503 });
+            for denied in [sid_ro, sid_aud, sid_svc] {
+                let (c, _) = send_http(&mut net, &mut sh, "POST", "/sh", Some(&denied), b"status", &mut resp);
+                assert_eq!(c, if full_only { 403 } else { 503 });
+            }
+            // Operator allowed `storage grow` (200), forbidden on `user add`, `group add`, `chown`, `audit verify`, `fw6`.
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sh", Some(&sid_op), b"storage grow", &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+            for op_denied in [
+                b"user add bad readonly" as &[u8],
+                b"group add badg",
+                b"chown 0:0 /etc/motd",
+                b"audit verify",
+                b"fw6 drop 2001:db8::/32",
+            ] {
+                let (c, _) = send_http(&mut net, &mut sh, "POST", "/sh", Some(&sid_op), op_denied, &mut resp);
+                assert_eq!(c, if full_only { 403 } else { 503 }, "op must get 403 for {:?}", core::str::from_utf8(op_denied));
+            }
+            let (c, _) = send_http(&mut net, &mut sh, "POST", "/sh", Some(&sid_admin), b"audit verify", &mut resp);
+            assert_eq!(c, if full_only { 200 } else { 503 });
+
+            // 7. `PUT/DELETE/GET /fs/*` RBAC + POSIX `0600` ownership + `/etc/identity.cttl` protection.
+            let (c, _) = send_http(&mut net, &mut sh, "PUT", "/fs/var/opdoc", None, b"hello", &mut resp);
+            assert_eq!(c, if full_only { 401 } else { 503 });
+            let (c, _) = send_http(&mut net, &mut sh, "PUT", "/fs/var/opdoc", Some(&sid_ro), b"hello", &mut resp);
+            assert_eq!(c, if full_only { 403 } else { 503 });
+            let (c, _) = send_http(&mut net, &mut sh, "PUT", "/fs/var/opdoc", Some(&sid_op), b"op-secret", &mut resp);
+            assert_eq!(c, if full_only { 201 } else { 503 });
+            if full_only {
+                let (c, _) = send_http(&mut net, &mut sh, "POST", "/sh", Some(&sid_op), b"chmod 600 /var/opdoc", &mut resp);
+                assert_eq!(c, 200);
+                // Unauth and non-owner Service get 403 on GET /fs/var/opdoc; owner op1 and Admin get 200.
+                let (c, _) = send_http(&mut net, &mut sh, "GET", "/fs/var/opdoc", None, b"", &mut resp);
+                assert_eq!(c, 403);
+                let (c, _) = send_http(&mut net, &mut sh, "GET", "/fs/var/opdoc", Some(&sid_svc), b"", &mut resp);
+                assert_eq!(c, 403);
+                let (c, _) = send_http(&mut net, &mut sh, "GET", "/fs/var/opdoc", Some(&sid_op), b"", &mut resp);
+                assert_eq!(c, 200);
+                let (c, _) = send_http(&mut net, &mut sh, "GET", "/fs/var/opdoc", Some(&sid_admin), b"", &mut resp);
+                assert_eq!(c, 200);
+                // Non-owner Service cannot DELETE op1's 0600 file; op1 can.
+                let (c, _) = send_http(&mut net, &mut sh, "DELETE", "/fs/var/opdoc", Some(&sid_svc), b"", &mut resp);
+                assert_eq!(c, 403);
+                let (c, _) = send_http(&mut net, &mut sh, "DELETE", "/fs/var/opdoc", Some(&sid_op), b"", &mut resp);
+                assert_eq!(c, 200);
+                // `/etc/identity.cttl` protected on GET/PUT/DELETE for non-admins.
+                let _ = sh.sync_identity_vfs_file();
+                let (c, _) = send_http(&mut net, &mut sh, "GET", "/fs/etc/identity.cttl", Some(&sid_op), b"", &mut resp);
+                assert_eq!(c, 403);
+                let (c, _) = send_http(&mut net, &mut sh, "PUT", "/fs/etc/identity.cttl", Some(&sid_admin), b"x", &mut resp);
+                assert_eq!(c, 403);
+                let (c, _) = send_http(&mut net, &mut sh, "DELETE", "/fs/etc/identity.cttl", Some(&sid_admin), b"", &mut resp);
+                assert_eq!(c, 403);
+            } else {
+                let (c, _) = send_http(&mut net, &mut sh, "DELETE", "/fs/var/opdoc", None, b"", &mut resp);
+                assert_eq!(c, 503);
+            }
+
+            // 8. Unauthenticated UDP `CMD` refuses all enterprise commands & `audit` with `EACCES`.
+            for udp_cmd in [
+                b"CMD audit" as &[u8],
+                b"CMD audit verify",
+                b"CMD user list",
+                b"CMD group list",
+                b"CMD chmod 600 /etc/motd",
+                b"CMD chown 0:0 /etc/motd",
+                b"CMD fw6 status",
+                b"CMD storage grow",
+            ] {
+                let mut ubody = [0u8; 256];
+                let un = net.dispatch_udp_service_payload(UDP_STATUS_PORT, udp_cmd, 7, Some(&mut sh), &mut ubody);
+                let ustr = core::str::from_utf8(&ubody[..un]).unwrap();
+                assert!(
+                    ustr.contains("EACCES"),
+                    "UDP {:?} must refuse unauthenticated in {node_role:?}, got: {ustr}",
+                    core::str::from_utf8(udp_cmd)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave2b_enterprise_audit_ipv4_ipv6_source_ips_live_fw6_drop_and_merged_metrics() {
+        let auth_key = [0x6Bu8; 32];
+        let mut net = LivedNet::with_auth_key(MAC, auth_key);
+        let mut sh = crate::shell::OsShell::new();
+        sh.set_durable_provisioned(true);
+        let sid_admin = sh.try_create_session(b"admin", b"chal-a").unwrap();
+        let sid_str = core::str::from_utf8(&sid_admin).unwrap();
+
+        let mut resp = alloc::vec![0u8; 20_480];
+
+        // 1. Issue authenticated POST /sh over IPv4 and install an IPv6 firewall rule (`fw6 drop 2001:db8:beef::/48`).
+        net.active_http_peer_addr = IpAddr::V4([192, 0, 2, 55]);
+        let fw6_body = b"fw6 drop 2001:db8:beef::/48";
+        let req_v4 = alloc::format!(
+            "POST /sh HTTP/1.1\r\nHost: cuttle\r\nX-Session-Token: {sid_str}\r\nContent-Length: {}\r\n\r\n{}",
+            fw6_body.len(),
+            core::str::from_utf8(fw6_body).unwrap()
+        );
+        let n1 = net.handle_http_request(req_v4.as_bytes(), 9, Some(&mut sh), &mut resp);
+        assert!(core::str::from_utf8(&resp[..n1]).unwrap().starts_with("HTTP/1.1 200 OK"));
+
+        // 2. Issue an unauthenticated GET /audit over IPv6 -> 401 + IPv6 source IP logged in enterprise_audit.
+        let v6_peer = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42];
+        net.active_http_peer_addr = IpAddr::V6(v6_peer);
+        let n2 = net.handle_http_request(
+            b"GET /audit HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+            9,
+            Some(&mut sh),
+            &mut resp,
+        );
+        assert!(core::str::from_utf8(&resp[..n2]).unwrap().starts_with("HTTP/1.1 401"));
+
+        // 3. Export `GET /audit` as Admin -> verify IPv4 (`192.0.2.55`) and IPv6 (`2001:db8::42`) records appear,
+        //    and `GET /audit/verify` returns 200 OK.
+        let req_audit = alloc::format!("GET /audit HTTP/1.1\r\nHost: cuttle\r\nX-Session-Token: {sid_str}\r\n\r\n");
+        let n3 = net.handle_http_request(req_audit.as_bytes(), 9, Some(&mut sh), &mut resp);
+        let s3 = core::str::from_utf8(&resp[..n3]).unwrap();
+        assert!(s3.starts_with("HTTP/1.1 200 OK"));
+        assert!(s3.contains("ip=192.0.2.55"), "missing IPv4 actor IP in audit: {s3}");
+        assert!(s3.contains("2001:0db8:") || s3.contains("2001:db8:"), "missing IPv6 actor IP in audit: {s3}");
+        assert!(s3.contains("outcome=auth_failed"), "missing auth_failed outcome in audit: {s3}");
+
+        let req_ver = alloc::format!("GET /audit/verify HTTP/1.1\r\nHost: cuttle\r\nX-Session-Token: {sid_str}\r\n\r\n");
+        let n4 = net.handle_http_request(req_ver.as_bytes(), 9, Some(&mut sh), &mut resp);
+        assert!(core::str::from_utf8(&resp[..n4]).unwrap().contains("audit: verify=ok"));
+
+        // 4. Verify live IPv6 ICMPv6 Echo from `2001:db8:beef::1` is DROPPED by `sh.fw6`, while `2001:db8:cafe::1` is ALLOWED!
+        let dst_ll = net.ipv6_link_local();
+        let build_icmp6_echo = |src: [u8; 16]| -> alloc::vec::Vec<u8> {
+            let mut icmp = [0u8; 12];
+            icmp[0] = crate::ipv6_svc::ICMPV6_TYPE_ECHO_REQUEST;
+            icmp[4..8].copy_from_slice(&[0x12, 0x34, 0x00, 0x01]);
+            icmp[8..12].copy_from_slice(b"PING");
+            let ck = crate::ipv6_svc::ipv6_pseudo_checksum_zeroing(
+                &src,
+                &dst_ll,
+                crate::ipv6_svc::IPV6_PROTO_ICMPV6,
+                &icmp,
+                Some(2),
+            );
+            icmp[2..4].copy_from_slice(&ck.to_be_bytes());
+            let mut eth = alloc::vec![0u8; 14 + 40 + icmp.len()];
+            eth[0..6].copy_from_slice(&MAC);
+            eth[6..12].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+            eth[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());
+            eth[14] = 0x60;
+            eth[18..20].copy_from_slice(&(icmp.len() as u16).to_be_bytes());
+            eth[20] = crate::ipv6_svc::IPV6_PROTO_ICMPV6;
+            eth[21] = 64;
+            eth[22..38].copy_from_slice(&src);
+            eth[38..54].copy_from_slice(&dst_ll);
+            eth[54..].copy_from_slice(&icmp);
+            eth
+        };
+
+        let blocked_src = [0x20, 0x01, 0x0d, 0xb8, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let allowed_src = [0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut rset = ReplySet::new();
+        net.handle_frame_with_shell(&build_icmp6_echo(blocked_src), 9, &mut sh, &mut rset);
+        assert_eq!(rset.len(), 0, "sh.fw6 drop rule must drop blocked IPv6 traffic");
+
+        let mut rset_ok = ReplySet::new();
+        net.handle_frame_with_shell(&build_icmp6_echo(allowed_src), 9, &mut sh, &mut rset_ok);
+        assert_eq!(rset_ok.len(), 1, "unmatched IPv6 traffic must still receive ICMPv6 Echo Reply");
+
+        // 5. Populate SQL + Storage telemetry and verify `GET /metrics` merges live OsShell + LivedNet metrics.
+        let mut st_snap = crate::state_store::StorageTelemetry::default();
+        st_snap.total_commits = 17;
+        st_snap.io_faults = 2;
+        st_snap.paged.cache_hits = 11;
+        st_snap.paged.cache_misses = 3;
+        sh.set_storage_telemetry(st_snap);
+        let sql_mut_before = sh.db.telemetry().mutations;
+        let sql_q_before = sh.db.telemetry().queries;
+        let mut tmp_out = [0u8; 128];
+        let _ = sh.db.exec(b"INSERT INTO kv VALUES ('m1', 'v1', 1)", &mut tmp_out);
+        let _ = sh.db.exec(b"SELECT * FROM kv", &mut tmp_out);
+
+        let req_met = alloc::format!("GET /metrics HTTP/1.1\r\nHost: cuttle\r\nX-Session-Token: {sid_str}\r\n\r\n");
+        let n5 = net.handle_http_request(req_met.as_bytes(), 9, Some(&mut sh), &mut resp);
+        let s5 = core::str::from_utf8(&resp[..n5]).unwrap();
+        assert!(s5.starts_with("HTTP/1.1 200 OK"));
+        assert!(s5.contains("cuttle_fw6_drops_total 1\n"), "metrics missing fw6_drops: {s5}");
+        assert!(s5.contains("cuttle_storage_reads_total 14\n"), "metrics missing storage_reads (11+3): {s5}");
+        assert!(s5.contains("cuttle_storage_writes_total 17\n"), "metrics missing storage_writes: {s5}");
+        assert!(s5.contains("cuttle_storage_faults_total 2\n"), "metrics missing storage_faults: {s5}");
+        let expected_q = alloc::format!("cuttle_sql_queries_total {}\n", sql_q_before + 1);
+        let expected_m = alloc::format!("cuttle_sql_mutations_total {}\n", sql_mut_before + 1);
+        assert!(s5.contains(&expected_q), "metrics missing sql_queries ({expected_q}): {s5}");
+        assert!(s5.contains(&expected_m), "metrics missing sql_mutations ({expected_m}): {s5}");
+        assert!(s5.contains("cuttle_auth_unauth_rejected_total 1\n"), "metrics missing unauth count: {s5}");
+
+        // 6. Tamper 1 byte in enterprise_audit -> `GET /audit/verify` returns 500 CORRUPT.
+        let entry0 = sh.enterprise_audit.entry_mut_for_test(0).unwrap();
+        entry0.action[0] ^= 0xFF;
+        let n6 = net.handle_http_request(req_ver.as_bytes(), 9, Some(&mut sh), &mut resp);
+        let s6 = core::str::from_utf8(&resp[..n6]).unwrap();
+        assert!(s6.starts_with("HTTP/1.1 500") && s6.contains("audit: verify=CORRUPT"), "expected 500 CORRUPT, got: {s6}");
     }
 }

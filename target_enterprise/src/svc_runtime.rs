@@ -317,7 +317,7 @@ impl ServiceState {
 pub enum IpcOp {
     /// `GET /`, `GET /status`, `GET /healthz` (`svc-http`, public).
     HttpGetStatus = 1,
-    /// `GET /ps`, `/smp`, `/ls`, `/audit`, `/attest`, etc. (`svc-http`, public read-only).
+    /// `GET /ps`, `/smp`, `/ls`, `/attest`, etc. (`svc-http`, public read-only).
     HttpGetTelemetry = 2,
     /// `GET /app`, `GET /dashboard` (`svc-http`, public HTML render; no token leak).
     HttpGetDashboard = 3,
@@ -2522,7 +2522,7 @@ fn ring3_parse_sql_body_for_op(
         || eq_ascii_nocase(verb_bytes, b"DESCRIBE")
     {
         Ring3SqlVerb::Meta
-    } else if eq_ascii_nocase(verb_bytes, b"INSERT") {
+    } else if eq_ascii_nocase(verb_bytes, b"INSERT") || eq_ascii_nocase(verb_bytes, b"REPLACE") {
         Ring3SqlVerb::Insert
     } else if eq_ascii_nocase(verb_bytes, b"UPDATE") {
         Ring3SqlVerb::Update
@@ -3837,6 +3837,23 @@ mod tests {
             .unwrap();
         assert_eq!(sum_exp.sql_verb, Ring3SqlVerb::Explain);
         assert!(!sum_exp.is_mutating);
+
+        // REPLACE INTO parses as mutating Insert (refused on SqlQuery, allowed on SqlMutate).
+        sup.stage_mailbox_request(
+            ServiceId::Sql,
+            b"/sql",
+            b"REPLACE INTO kv VALUES ('k1', 'v1', 1)",
+        )
+        .unwrap();
+        assert_eq!(
+            sup.validate_mailbox_request_prefilter(IpcOp::SqlQuery, &mut audit),
+            Err(ServiceError::Unauthenticated)
+        );
+        let sum_rep = sup
+            .validate_mailbox_request_prefilter(IpcOp::SqlMutate, &mut audit)
+            .unwrap();
+        assert_eq!(sum_rep.sql_verb, Ring3SqlVerb::Insert);
+        assert!(sum_rep.is_mutating);
 
         // Wide 1024-byte SQL query (> old 256B cap, > 512B hw worker page prefix) validates cleanly
         // both with and without the hardware CPL=3 mailbox hook; 2049-byte query returns PayloadTooLarge.

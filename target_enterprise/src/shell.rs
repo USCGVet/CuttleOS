@@ -91,7 +91,9 @@ pub const SHELL_AUDIT_CAP: usize = 32;
 /// Maximum number of IMA trusted binary digests (5 reserved for built-in `/bin/*` + `/sbin/svc-*`, 27 custom).
 pub const SHELL_IMA_CAP: usize = 32;
 /// Maximum number of concurrent authenticated web/control-plane sessions.
-pub const SHELL_MAX_SESSIONS: usize = 4;
+pub const SHELL_MAX_SESSIONS: usize = 16;
+/// Maximum number of SMP logical CPUs tracked in [`OsShell`] telemetry arrays.
+pub const SHELL_MAX_SMP_CPUS: usize = 32;
 /// Maximum number of periodic scheduled jobs in CuttleChronos (`cron`).
 pub const SHELL_MAX_CRON_JOBS: usize = 12;
 /// Interactive console prompt string.
@@ -239,6 +241,14 @@ pub struct WebSession {
     pub user: [u8; 16],
     /// Valid length of `user`.
     pub user_len: u8,
+    /// Authenticated numeric user ID (`0` = bootstrap `admin`).
+    pub uid: u16,
+    /// Primary group ID of the authenticated principal.
+    pub gid: u16,
+    /// RBAC role bound to this session at authentication time.
+    pub role: crate::rbac::Role,
+    /// Per-user session revocation generation captured at login (`must == user.session_revocation_gen`).
+    pub revocation_gen: u32,
     /// Monotonic sequence when this session was created.
     pub created_seq: u64,
     /// Number of authenticated requests served in this session.
@@ -253,6 +263,10 @@ impl WebSession {
             token_hex: [0u8; 32],
             user: [0u8; 16],
             user_len: 0,
+            uid: 0,
+            gid: 0,
+            role: crate::rbac::Role::ReadOnly,
+            revocation_gen: 0,
             created_seq: 0,
             requests: 0,
         }
@@ -261,6 +275,67 @@ impl WebSession {
     /// Principal username slice.
     pub fn user_bytes(&self) -> &[u8] {
         &self.user[..(self.user_len as usize).min(self.user.len())]
+    }
+}
+
+/// Caller identity, RBAC role, and network origin passed into role-enforced
+/// [`OsShell`] dispatchers ([`OsShell::exec_line_as`], [`OsShell::dispatch_mailbox_op_with_caller`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ShellCaller {
+    /// Numeric user ID (`0` = bootstrap admin, `u16::MAX` = unauthenticated).
+    pub uid: u16,
+    /// Primary group ID (`0` = bootstrap admin group, `u16::MAX` = unauthenticated).
+    pub gid: u16,
+    /// Verified RBAC role (`None` = unauthenticated caller).
+    pub role: Option<crate::rbac::Role>,
+    /// Source IP address bytes (`[0..4]` for IPv4 when `!is_ipv6`, `[0..16]` for IPv6).
+    pub src_ip: [u8; 16],
+    /// `true` iff `src_ip` carries a 128-bit IPv6 address.
+    pub is_ipv6: bool,
+    /// `true` when the request arrived through the HTTP/HTTPS gateway (`svc-http`).
+    pub via_http: bool,
+}
+
+impl ShellCaller {
+    /// Local serial/console bootstrap administrator context.
+    pub const fn console_admin() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            role: Some(crate::rbac::Role::Admin),
+            src_ip: [0u8; 16],
+            is_ipv6: false,
+            via_http: false,
+        }
+    }
+
+    /// Unauthenticated caller context carrying source IP metadata.
+    pub const fn unauthenticated(src_ip: [u8; 16], is_ipv6: bool, via_http: bool) -> Self {
+        Self {
+            uid: u16::MAX,
+            gid: u16::MAX,
+            role: None,
+            src_ip,
+            is_ipv6,
+            via_http,
+        }
+    }
+
+    /// Authenticated caller context built from an active [`WebSession`].
+    pub const fn from_session(
+        sess: &WebSession,
+        src_ip: [u8; 16],
+        is_ipv6: bool,
+        via_http: bool,
+    ) -> Self {
+        Self {
+            uid: sess.uid,
+            gid: sess.gid,
+            role: Some(sess.role),
+            src_ip,
+            is_ipv6,
+            via_http,
+        }
     }
 }
 
@@ -312,6 +387,14 @@ pub struct OsShell {
     pub sched: RoundRobin<SHELL_MAX_TASKS>,
     /// Security audit ring recording all administrative commands.
     pub audit: AuditLogImpl<SHELL_AUDIT_CAP>,
+    /// Multi-user RBAC identity, group, PBKDF2 password, and per-user HMAC key directory.
+    pub users: crate::rbac::UserTable,
+    /// Tamper-evident SHA-256 hash-chained per-user enterprise audit log.
+    pub enterprise_audit: crate::rbac::EnterpriseAuditLog64,
+    /// Fixed-size `no_std` enterprise observability counters (Auth, RBAC, VFS, SQL, Storage).
+    pub metrics: crate::metrics::KernelMetrics,
+    /// Live stateless IPv6 5-tuple CIDR packet filter table.
+    pub fw6: crate::ipv6_svc::FirewallV6Table<16>,
     /// Per-PID capability bitmask indexed by `pid as usize` (for `pid < SHELL_MAX_TASKS`).
     pub task_caps: [u64; SHELL_MAX_TASKS],
     /// Per-PID eBPF Seccomp syscall deny bitmask indexed by `pid as usize`
@@ -346,12 +429,12 @@ pub struct OsShell {
     /// 256-bit HMAC-SHA256 device key used to sign live remote attestation quotes
     /// (`attest [nonce]` / `GET /attest`).
     pub attest_key: [u8; DURABLE_DIGEST_LEN],
-    /// Number of online hardware SMP logical processors (`1..=4`).
+    /// Number of online hardware SMP logical processors (`1..=SHELL_MAX_SMP_CPUS`).
     pub smp_cpus_online: u8,
-    /// Per-CPU hardware execution tick counters (`CPU 0..3`).
-    pub smp_cpu_ticks: [u64; 4],
-    /// Per-CPU parallel job completion counters (`CPU 0..3`).
-    pub smp_cpu_jobs: [u64; 4],
+    /// Per-CPU hardware execution tick counters (`CPU 0..SHELL_MAX_SMP_CPUS`).
+    pub smp_cpu_ticks: [u64; SHELL_MAX_SMP_CPUS],
+    /// Per-CPU parallel job completion counters (`CPU 0..SHELL_MAX_SMP_CPUS`).
+    pub smp_cpu_jobs: [u64; SHELL_MAX_SMP_CPUS],
     /// Total hardware interrupt wakeups across Local APIC timer (`0x40`) and Doorbell IPIs (`0x41`).
     pub smp_irq_wakeups: u64,
     /// Total Inter-Processor Interrupt (IPI `0x41`) doorbells sent to wake sleeping AP cores from `HLT`.
@@ -425,6 +508,18 @@ pub struct OsShell {
     paged_anchor: crate::paged_store::PagedAnchor,
     /// Latest Ring-0 heap, slab, and physical-frame utilization snapshot (`mem` / `GET /mem`).
     mem_telemetry: MemTelemetry,
+    /// Latest durable storage & paged block store telemetry snapshot (`storage info` / `GET /metrics`).
+    storage_telemetry: crate::state_store::StorageTelemetry,
+    /// Active caller identity & RBAC role for role-enforced command execution and VFS permissions.
+    active_caller: ShellCaller,
+    /// HTTP status code recorded by the most recent `exec_line` command (for `POST /sh` RBAC mapping).
+    last_shell_http_status: u16,
+    /// Set by `storage grow` when an operator requests online `v1/v2/v3` volume growth.
+    storage_grow_requested: bool,
+    /// Monotonic counter bumped whenever `users`, `groups`, or VFS POSIX modes mutate.
+    identity_dirty_seq: u64,
+    /// Monotonic counter bumped whenever `fw6` rules or default policy mutate.
+    fw6_mutation_seq: u64,
 }
 
 /// Live Ring-0 heap, slab, and physical-frame utilization snapshot surfaced via
@@ -468,6 +563,37 @@ impl MemTelemetry {
     }
 }
 
+const fn zero_storage_telemetry() -> crate::state_store::StorageTelemetry {
+    crate::state_store::StorageTelemetry {
+        commit_seq: 0,
+        total_commits: 0,
+        io_faults: 0,
+        commit_mirror_heals: 0,
+        faulted: false,
+        tpm_anchored: false,
+        tpm_nv_counter: 0,
+        tpm_nv_increments: 0,
+        tpm_unanchored_delta: 0,
+        tpm_retries: 0,
+        tpm_counter_auth_hardened: false,
+        paged: crate::paged_store::PagedStoreTelemetry {
+            format_version: 0,
+            logical_used: 0,
+            logical_max: 0,
+            phys_used: 0,
+            phys_max: 0,
+            resident_cached_pages: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_evictions: 0,
+            cwal_commits: 0,
+            bulk_commits: 0,
+            migrations: 0,
+            pages_healed: 0,
+        },
+    }
+}
+
 impl OsShell {
     /// Construct an unseeded empty shell suitable for `static mut` BSS allocation.
     /// Keys (`seal_key`, `legacy_seal_key`, `attest_key`) start unset (`[0u8; 32]`)
@@ -479,6 +605,10 @@ impl OsShell {
             sessions: [WebSession::empty(); SHELL_MAX_SESSIONS],
             sched: RoundRobin::new(),
             audit: AuditLogImpl::new(),
+            users: crate::rbac::UserTable::new(),
+            enterprise_audit: crate::rbac::EnterpriseAuditLog64::new(),
+            metrics: crate::metrics::KernelMetrics::new(),
+            fw6: crate::ipv6_svc::FirewallV6Table::new(),
             task_caps: [0u64; SHELL_MAX_TASKS],
             seccomp_mask: [0u8; SHELL_MAX_TASKS],
             fw: FirewallTable::new(),
@@ -494,8 +624,8 @@ impl OsShell {
             legacy_seal_key: [0u8; DURABLE_DIGEST_LEN],
             attest_key: [0u8; DURABLE_DIGEST_LEN],
             smp_cpus_online: 4,
-            smp_cpu_ticks: [0u64; 4],
-            smp_cpu_jobs: [0u64; 4],
+            smp_cpu_ticks: [0u64; SHELL_MAX_SMP_CPUS],
+            smp_cpu_jobs: [0u64; SHELL_MAX_SMP_CPUS],
             smp_irq_wakeups: 0,
             smp_ipi_doorbells: 0,
             kthread_switches: [0u64; SHELL_MAX_TASKS],
@@ -531,6 +661,12 @@ impl OsShell {
             paged_max_logical: crate::paged_store::PAGED_MAX_LOGICAL_PAGES,
             paged_anchor: crate::paged_store::PagedAnchor::zero(),
             mem_telemetry: MemTelemetry::zero(),
+            storage_telemetry: zero_storage_telemetry(),
+            active_caller: ShellCaller::console_admin(),
+            last_shell_http_status: 200,
+            storage_grow_requested: false,
+            identity_dirty_seq: 0,
+            fw6_mutation_seq: 0,
         }
     }
 
@@ -599,8 +735,14 @@ impl OsShell {
         self.task_caps[4] = sys_caps;
         self.seccomp_mask = [0u8; SHELL_MAX_TASKS];
         self.smp_cpus_online = 4;
-        self.smp_cpu_ticks = [1, 1, 1, 1];
-        self.smp_cpu_jobs = [1, 1, 1, 1];
+        self.smp_cpu_ticks = [0u64; SHELL_MAX_SMP_CPUS];
+        self.smp_cpu_jobs = [0u64; SHELL_MAX_SMP_CPUS];
+        let mut init_c = 0usize;
+        while init_c < 4 {
+            self.smp_cpu_ticks[init_c] = 1;
+            self.smp_cpu_jobs[init_c] = 1;
+            init_c += 1;
+        }
         self.smp_irq_wakeups = 4;
         self.smp_ipi_doorbells = 1;
         self.kthread_switches = [0u64; SHELL_MAX_TASKS];
@@ -703,8 +845,10 @@ impl OsShell {
         let was_paged = self.is_paged_mode();
         let prev_max_logical = self.paged_max_logical();
         let prev_mem = self.mem_telemetry;
+        let prev_storage = self.storage_telemetry;
         *self = Self::empty();
         self.mem_telemetry = prev_mem;
+        self.storage_telemetry = prev_storage;
         self.seal_key = seal_key;
         self.legacy_seal_key = legacy_seal_key;
         self.attest_key = attest_key;
@@ -789,13 +933,236 @@ impl OsShell {
         pos
     }
 
+    /// Update the live durable storage and [`crate::paged_store::PagedBlockStore`] telemetry snapshot.
+    pub fn set_storage_telemetry(&mut self, snap: crate::state_store::StorageTelemetry) {
+        self.storage_telemetry = snap;
+    }
+
+    /// Read the latest durable storage telemetry snapshot.
+    pub const fn storage_telemetry(&self) -> crate::state_store::StorageTelemetry {
+        self.storage_telemetry
+    }
+
+    /// Returns `true` if an authenticated operator requested online volume growth via `storage grow`.
+    pub const fn is_storage_grow_requested(&self) -> bool {
+        self.storage_grow_requested
+    }
+
+    /// Consume and return any pending `storage grow` request flag.
+    pub fn take_storage_grow_request(&mut self) -> bool {
+        let pending = self.storage_grow_requested;
+        self.storage_grow_requested = false;
+        pending
+    }
+
+    /// Execute online crash-atomic `v1 -> v2 -> v3` volume migration and growth against `store`
+    /// and `dev`, refreshing [`Self::storage_telemetry`] and [`Self::paged_max_logical`].
+    ///
+    /// Refuses fail-closed when `self.durable_provisioned` is `false`.
+    pub fn exec_storage_grow<D: crate::state_store::SectorIo>(
+        &mut self,
+        store: &mut crate::state_store::ShellStore,
+        dev: &mut D,
+        boots: u64,
+    ) -> Result<crate::state_store::Committed, crate::state_store::PersistError> {
+        if !self.durable_provisioned {
+            self.record_audit(28, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+            return Err(crate::state_store::PersistError::Pack(
+                StatePackError::Journal(WalError::PayloadTooLarge),
+            ));
+        }
+        let res = store.migrate_and_grow(dev, self, boots);
+        self.storage_telemetry = store.telemetry(dev.capacity_sectors());
+        if res.is_ok() {
+            self.storage_grow_requested = false;
+            self.sync_paged_budgets();
+        }
+        res
+    }
+
+    /// Build a live [`crate::metrics::KernelMetrics`] snapshot combining shell Auth/RBAC/VFS
+    /// counters with live [`crate::sql::SqlTelemetry`], [`crate::state_store::StorageTelemetry`],
+    /// Ring-0 [`MemTelemetry`], SMP counters, and boot generation.
+    pub fn metrics_snapshot(&self, boots: u64) -> crate::metrics::KernelMetrics {
+        let mut m = self.metrics;
+        let sql = self.db.telemetry();
+        m.sql_queries = sql.queries;
+        m.sql_mutations = sql.mutations;
+        m.sql_errors = sql.errors;
+
+        let st = &self.storage_telemetry;
+        let paged_reads = st.paged.cache_hits.saturating_add(st.paged.cache_misses);
+        let paged_writes = st.paged.cwal_commits.saturating_add(st.paged.bulk_commits);
+        m.storage_reads = m.storage_reads.max(paged_reads);
+        m.storage_writes = m.storage_writes.max(st.total_commits).max(paged_writes);
+        m.storage_flushes = m.storage_flushes.max(self.commit_seq).max(st.total_commits);
+        m.storage_faults = m.storage_faults.max(st.io_faults);
+
+        m.heap_used_bytes = self.mem_telemetry.heap_used_bytes;
+        m.heap_free_bytes = self.mem_telemetry.heap_free_bytes;
+        m.alloc_failures = self.mem_telemetry.alloc_failures;
+        m.cpus_online = self.smp_cpus_online.max(1) as u64;
+        m.smp_irq_wakeups = self.smp_irq_wakeups;
+        m.smp_ipi_doorbells = self.smp_ipi_doorbells;
+        m.boot_count = boots;
+        m
+    }
+
+    /// Returns `true` iff any non-default users, groups, credentials, or VFS POSIX ownership/mode
+    /// overrides exist that require persisting `/etc/identity.cttl` (`CTTLID01`).
+    ///
+    /// At untouched boot defaults this returns `false` so zero extra files and zero extra WAL
+    /// records are emitted (preserving legacy boot-compose counts `inode_count==5` / `records==4`).
+    pub fn has_non_default_identity_state(&self) -> bool {
+        if !self.users.is_default() {
+            return true;
+        }
+        let mut non_default_vfs = false;
+        self.fs.for_each_non_default_meta(|path, _, _, _| {
+            if !bytes_eq(path, crate::rbac::IDENTITY_VFS_PATH) {
+                non_default_vfs = true;
+            }
+        });
+        non_default_vfs
+    }
+
+    /// Synchronize `/etc/identity.cttl` (`CTTLID01`) inside `self.fs` when non-default users,
+    /// groups, or VFS POSIX permissions exist. At untouched boot defaults, emits **0** files
+    /// (and removes any stale `/etc/identity.cttl` if state reverted to defaults).
+    ///
+    /// Returns `Ok(true)` if `/etc/identity.cttl` is present after sync, `Ok(false)` at defaults.
+    pub fn sync_identity_vfs_file(&mut self) -> Result<bool, crate::rbac::RbacError> {
+        use crate::rbac::{
+            RbacError, VfsMetaEntry, IDENTITY_BLOB_MAX_BYTES, IDENTITY_VFS_PATH,
+        };
+        if !self.has_non_default_identity_state() {
+            if self.fs.stat(IDENTITY_VFS_PATH).is_ok() {
+                let _ = self.fs.unlink(IDENTITY_VFS_PATH);
+            }
+            return Ok(false);
+        }
+
+        let mut meta_entries: alloc::vec::Vec<VfsMetaEntry> = alloc::vec::Vec::new();
+        let mut meta_err = false;
+        self.fs.for_each_non_default_meta(|path, uid, gid, mode| {
+            if !bytes_eq(path, IDENTITY_VFS_PATH) {
+                match VfsMetaEntry::from_parts(path, uid, gid, mode) {
+                    Ok(e) => meta_entries.push(e),
+                    Err(_) => meta_err = true,
+                }
+            }
+        });
+        if meta_err {
+            return Err(RbacError::MalformedBlob);
+        }
+
+        let mut blob = alloc::vec![0u8; IDENTITY_BLOB_MAX_BYTES];
+        let blen = self.users.encode_blob(&meta_entries, &mut blob)?;
+        let encoded = &blob[..blen];
+
+        // Skip rewriting if `/etc/identity.cttl` already carries identical bytes.
+        let mut unchanged = false;
+        if let Ok(st) = self.fs.stat(IDENTITY_VFS_PATH)
+            && st.size as usize == blen
+            && let Ok(h) = self.fs.open(IDENTITY_VFS_PATH, FS_O_RDONLY)
+        {
+            let mut existing = alloc::vec![0u8; blen];
+            let rn = self.fs.read(h, 0, &mut existing).unwrap_or(0);
+            let _ = self.fs.close(h);
+            if rn == blen && constant_time_eq_bytes(&existing, encoded) {
+                unchanged = true;
+            }
+            zeroize_secret_bytes(&mut existing);
+        }
+        if !unchanged {
+            if !self.fs.can_replace(IDENTITY_VFS_PATH, blen) {
+                zeroize_secret_bytes(&mut blob);
+                return Err(RbacError::BufferTooSmall);
+            }
+            let h = self
+                .fs
+                .open(IDENTITY_VFS_PATH, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC)
+                .map_err(|_| RbacError::BufferTooSmall)?;
+            let wres = self.fs.write(h, 0, encoded);
+            let _ = self.fs.close(h);
+            match wres {
+                Ok(n) if n == blen => {
+                    let _ = self
+                        .fs
+                        .set_inode_meta_unchecked(IDENTITY_VFS_PATH, 0, 0, 0o600);
+                }
+                _ => {
+                    zeroize_secret_bytes(&mut blob);
+                    return Err(RbacError::BufferTooSmall);
+                }
+            }
+        }
+        zeroize_secret_bytes(&mut blob);
+        Ok(true)
+    }
+
+    /// Restore `self.users` and non-default VFS POSIX `(uid, gid, mode)` metadata from
+    /// `/etc/identity.cttl` (`CTTLID01`) if present. Legacy disks without `/etc/identity.cttl`
+    /// load cleanly with bootstrap `admin` (`uid=0`) and default POSIX modes (`Ok(false)`).
+    pub fn restore_identity_vfs_file(&mut self) -> Result<bool, crate::rbac::RbacError> {
+        use crate::rbac::{
+            RbacError, UserTable, VfsMetaEntry, IDENTITY_BLOB_MAX_BYTES, IDENTITY_VFS_PATH,
+            MAX_VFS_META_RECORDS,
+        };
+        let Ok(st) = self.fs.stat(IDENTITY_VFS_PATH) else {
+            self.users = UserTable::new();
+            self.purge_revoked_sessions();
+            return Ok(false);
+        };
+        let flen = usize::try_from(st.size).map_err(|_| RbacError::PayloadTooLarge)?;
+        if flen > IDENTITY_BLOB_MAX_BYTES {
+            return Err(RbacError::PayloadTooLarge);
+        }
+        let h = self
+            .fs
+            .open(IDENTITY_VFS_PATH, FS_O_RDONLY)
+            .map_err(|_| RbacError::MalformedBlob)?;
+        let mut raw = alloc::vec![0u8; flen];
+        let rn = self.fs.read(h, 0, &mut raw).unwrap_or(0);
+        let _ = self.fs.close(h);
+        if rn != flen {
+            zeroize_secret_bytes(&mut raw);
+            return Err(RbacError::MalformedBlob);
+        }
+        let dummy = VfsMetaEntry {
+            path: [0u8; cuttle_contracts::FS_PATH_MAX],
+            path_len: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0,
+        };
+        let mut meta_out = alloc::vec![dummy; MAX_VFS_META_RECORDS];
+        let decoded = UserTable::decode_blob(&raw, &mut meta_out);
+        zeroize_secret_bytes(&mut raw);
+        let (table, meta_count) = decoded?;
+        self.users = table;
+        let mut i = 0usize;
+        while i < meta_count {
+            let e = &meta_out[i];
+            let _ = self
+                .fs
+                .set_inode_meta_unchecked(e.path_bytes(), e.uid, e.gid, e.mode);
+            i += 1;
+        }
+        let _ = self
+            .fs
+            .set_inode_meta_unchecked(IDENTITY_VFS_PATH, 0, 0, 0o600);
+        self.purge_revoked_sessions();
+        Ok(true)
+    }
+
     /// Re-mark all `SqlDb` and `MemRamFs` pages dirty so a retry after an I/O fault resyncs in full.
     pub fn mark_all_paged_dirty(&mut self) {
         self.db.mark_all_paged_dirty();
         self.fs.mark_all_paged_dirty();
     }
 
-    /// Count `(user_files, user_bytes)` across all non-default VFS inodes.
+    /// Count `(user_files, user_bytes)` across all non-default VFS inodes (excluding internal `/etc/identity.cttl`).
     pub fn user_file_summary(&self) -> (u32, u32) {
         let mut files = 0u32;
         let mut bytes = 0u32;
@@ -803,7 +1170,7 @@ impl OsShell {
         let mut i = 0usize;
         while i < max_ino {
             if let Some((path, data)) = self.fs.inode_data(i) {
-                if !is_default_system_file(path) {
+                if !is_default_system_file(path) && !bytes_eq(path, crate::rbac::IDENTITY_VFS_PATH) {
                     files = files.saturating_add(1);
                     bytes = bytes.saturating_add(data.len() as u32);
                 }
@@ -900,6 +1267,8 @@ impl OsShell {
         const VFS_DIR_PAGE_MAGIC: &[u8; 8] = b"CTTLVFD1";
         const VFS_DATA_PAGE_MAGIC: &[u8; 8] = b"CTTLVDT1";
 
+        self.sync_identity_vfs_file()
+            .map_err(|_| crate::paged_store::PagedStoreError::OutOfPages)?;
         let mut mutated = self.prune_removed_vfs_pages(store)?;
         let mut page_buf = alloc::vec![0u8; PAGED_PAGE_PAYLOAD_BYTES];
         let mut group_idx = 0usize;
@@ -1024,16 +1393,60 @@ impl OsShell {
             self.set_paged_mode(true);
         }
         self.fs.set_paged_page_budget(None);
-        let res = self.load_vfs_from_paged_store_inner(store);
+        let dir_count = store.count_domain_pages(crate::paged_store::PageDomain::VfsDir);
+        let data_count = store.count_domain_pages(crate::paged_store::PageDomain::VfsData);
+        let res = self.load_vfs_from_paged_store_inner_with(
+            dir_count,
+            data_count,
+            &mut |domain, owner_id, out| store.read_owned_page(domain, owner_id, out),
+        );
         self.sync_paged_budgets();
         res
     }
 
-    fn load_vfs_from_paged_store_inner(
+    /// Reconstruct all non-default VFS user files (plus `/etc/identity.cttl` when present) from
+    /// `store`, reloading and AEAD-authenticating evicted clean pages on demand from `dev` via
+    /// [`crate::paged_store::PagedBlockStore::read_owned_page_with_dev`] for `> 8 MiB` `v3` stores.
+    pub fn load_vfs_from_paged_store_with_dev<D: crate::state_store::SectorIo>(
         &mut self,
-        store: &crate::paged_store::PagedBlockStore,
+        store: &mut crate::paged_store::PagedBlockStore,
+        dev: &mut D,
     ) -> Result<(usize, usize), crate::paged_store::PagedStoreError> {
+        if !self.paged_mode {
+            self.set_paged_mode(true);
+        }
+        self.fs.set_paged_page_budget(None);
+        let seal_key = self.seal_key;
+        let dir_count = store.count_domain_pages(crate::paged_store::PageDomain::VfsDir);
+        let data_count = store.count_domain_pages(crate::paged_store::PageDomain::VfsData);
+        let res = self.load_vfs_from_paged_store_inner_with(
+            dir_count,
+            data_count,
+            &mut |domain, owner_id, out| {
+                store.read_owned_page_with_dev(dev, &seal_key, domain, owner_id, out)
+            },
+        );
+        self.sync_paged_budgets();
+        res
+    }
+
+    fn load_vfs_from_paged_store_inner_with<F>(
+        &mut self,
+        expected_dir_pages: usize,
+        expected_data_pages: usize,
+        read_owned: &mut F,
+    ) -> Result<(usize, usize), crate::paged_store::PagedStoreError>
+    where
+        F: FnMut(
+            crate::paged_store::PageDomain,
+            u32,
+            &mut [u8],
+        ) -> Result<Option<usize>, crate::paged_store::PagedStoreError>,
+    {
         use crate::paged_store::{PageDomain, PagedStoreError, PAGED_PAGE_PAYLOAD_BYTES};
+        use crate::rbac::{
+            UserTable, VfsMetaEntry, IDENTITY_VFS_PATH, MAX_VFS_META_RECORDS,
+        };
         const VFS_DIR_GROUPS: usize = 8;
         const VFS_INODES_PER_DIR_PAGE: usize = 12;
         const VFS_DATA_CHUNK_CAP: usize = 4000;
@@ -1053,9 +1466,7 @@ impl OsShell {
 
         let mut group_idx = 0usize;
         while group_idx < VFS_DIR_GROUPS {
-            let Some(dlen) =
-                store.read_owned_page(PageDomain::VfsDir, group_idx as u32, &mut dir_buf)?
-            else {
+            let Some(dlen) = read_owned(PageDomain::VfsDir, group_idx as u32, &mut dir_buf)? else {
                 group_idx += 1;
                 continue;
             };
@@ -1115,10 +1526,16 @@ impl OsShell {
                 prev_slot = Some(slot_idx);
                 let raw_path = &dir_buf[pos + 16..pos + 16 + plen];
                 pos += 16 + plen;
-                let WritablePathPolicy::Allowed(nlen) =
-                    check_writable_vfs_path(raw_path, &mut norm_buf)
-                else {
-                    return Err(PagedStoreError::CorruptOrTampered);
+                let nlen = if bytes_eq(raw_path, IDENTITY_VFS_PATH) {
+                    norm_buf[..raw_path.len()].copy_from_slice(raw_path);
+                    raw_path.len()
+                } else {
+                    let WritablePathPolicy::Allowed(n) =
+                        check_writable_vfs_path(raw_path, &mut norm_buf)
+                    else {
+                        return Err(PagedStoreError::CorruptOrTampered);
+                    };
+                    n
                 };
                 if nlen != plen
                     || &norm_buf[..nlen] != raw_path
@@ -1138,7 +1555,7 @@ impl OsShell {
                     let expected_chunk = (flen - c * VFS_DATA_CHUNK_CAP).min(VFS_DATA_CHUNK_CAP);
                     let owner_id = ((slot_idx as u32) << 8) | (c as u32);
                     let Some(clen_page) =
-                        store.read_owned_page(PageDomain::VfsData, owner_id, &mut chunk_buf)?
+                        read_owned(PageDomain::VfsData, owner_id, &mut chunk_buf)?
                     else {
                         return Err(PagedStoreError::CorruptOrTampered);
                     };
@@ -1158,10 +1575,7 @@ impl OsShell {
                 }
                 if needed_chunks < VFS_MAX_CHUNKS_PER_INODE {
                     let trailing_id = ((slot_idx as u32) << 8) | (needed_chunks as u32);
-                    if store
-                        .read_owned_page(PageDomain::VfsData, trailing_id, &mut chunk_buf)?
-                        .is_some()
-                    {
+                    if read_owned(PageDomain::VfsData, trailing_id, &mut chunk_buf)?.is_some() {
                         return Err(PagedStoreError::CorruptOrTampered);
                     }
                 }
@@ -1178,10 +1592,26 @@ impl OsShell {
             group_idx += 1;
         }
 
-        if store.count_domain_pages(PageDomain::VfsDir) != consumed_dir_pages
-            || store.count_domain_pages(PageDomain::VfsData) != consumed_data_pages
-        {
+        if expected_dir_pages != consumed_dir_pages || expected_data_pages != consumed_data_pages {
             return Err(PagedStoreError::CorruptOrTampered);
+        }
+
+        // Pre-validate `/etc/identity.cttl` (`CTTLID01`) if present before mutating `self.fs` or `self.users`.
+        let mut decoded_identity: Option<(UserTable, alloc::vec::Vec<VfsMetaEntry>, usize)> = None;
+        for (_, path_vec, data_vec, _) in &staged {
+            if bytes_eq(path_vec, IDENTITY_VFS_PATH) {
+                let dummy = VfsMetaEntry {
+                    path: [0u8; cuttle_contracts::FS_PATH_MAX],
+                    path_len: 0,
+                    uid: 0,
+                    gid: 0,
+                    mode: 0,
+                };
+                let mut meta_out = alloc::vec![dummy; MAX_VFS_META_RECORDS];
+                let (tbl, mcnt) = UserTable::decode_blob(data_vec, &mut meta_out)
+                    .map_err(|_| PagedStoreError::CorruptOrTampered)?;
+                decoded_identity = Some((tbl, meta_out, mcnt));
+            }
         }
 
         // Check total pool byte capacity including the 4 boot-seeded system files before mutating `self.fs`.
@@ -1226,6 +1656,24 @@ impl OsShell {
                 .seed_file_at_slot(*slot_idx, path_vec, data_vec, *mtime)
                 .map_err(|_| PagedStoreError::CorruptOrTampered)?;
         }
+
+        if let Some((tbl, meta_out, mcnt)) = decoded_identity {
+            self.users = tbl;
+            let mut mi = 0usize;
+            while mi < mcnt {
+                let e = &meta_out[mi];
+                let _ = self
+                    .fs
+                    .set_inode_meta_unchecked(e.path_bytes(), e.uid, e.gid, e.mode);
+                mi += 1;
+            }
+            let _ = self
+                .fs
+                .set_inode_meta_unchecked(IDENTITY_VFS_PATH, 0, 0, 0o600);
+        } else {
+            self.users = UserTable::new();
+        }
+        self.purge_revoked_sessions();
 
         self.fs.clear_paged_dirty();
         Ok((total_files, total_bytes))
@@ -1391,12 +1839,104 @@ impl OsShell {
         self.record_audit(30, verdict, msg);
     }
 
-    /// Count of currently active authenticated web/control-plane sessions.
+    /// Append a structured, tamper-evident entry to [`Self::enterprise_audit`] using explicit `caller`.
+    pub fn record_enterprise_audit_as(
+        &mut self,
+        caller: ShellCaller,
+        action: &[u8],
+        resource: &[u8],
+        outcome: crate::rbac::AuditOutcome,
+    ) -> u64 {
+        let mut actor_buf = [0u8; crate::rbac::MAX_USERNAME_LEN];
+        let actor_len = if caller.role.is_none() {
+            copy_into(b"anon", &mut actor_buf)
+        } else if let Some(u) = self.users.find_user_by_uid(caller.uid) {
+            copy_into(u.name_bytes(), &mut actor_buf)
+        } else {
+            copy_into(b"admin", &mut actor_buf)
+        };
+        let role = caller.role.unwrap_or(crate::rbac::Role::ReadOnly);
+        self.enterprise_audit.record(
+            self.cmd_seq,
+            caller.uid,
+            &actor_buf[..actor_len],
+            role,
+            caller.src_ip,
+            caller.is_ipv6,
+            action,
+            resource,
+            outcome,
+        )
+    }
+
+    /// Append a structured, tamper-evident entry to [`Self::enterprise_audit`] for the active caller.
+    pub fn record_enterprise_audit(
+        &mut self,
+        action: &[u8],
+        resource: &[u8],
+        outcome: crate::rbac::AuditOutcome,
+    ) -> u64 {
+        let caller = self.active_caller;
+        self.record_enterprise_audit_as(caller, action, resource, outcome)
+    }
+
+    /// Resolve POSIX [`crate::vfs::CallerCreds`] for the active caller context.
+    pub fn active_caller_creds(&self) -> crate::vfs::CallerCreds {
+        self.caller_creds_for(self.active_caller)
+    }
+
+    /// Resolve POSIX [`crate::vfs::CallerCreds`] for an explicit [`ShellCaller`].
+    pub fn caller_creds_for(&self, caller: ShellCaller) -> crate::vfs::CallerCreds {
+        let Some(role) = caller.role else {
+            return crate::vfs::CallerCreds::with_groups(65534, 65534, [0u16; 4], 0, false);
+        };
+        if let Some(u) = self.users.find_user_by_uid(caller.uid) {
+            if u.enabled {
+                return u.to_caller_creds();
+            }
+            return crate::vfs::CallerCreds::with_groups(65534, 65534, [0u16; 4], 0, false);
+        }
+        crate::vfs::CallerCreds::with_groups(
+            caller.uid,
+            caller.gid,
+            [0u16; 4],
+            0,
+            matches!(role, crate::rbac::Role::Admin),
+        )
+    }
+
+    /// Return the HTTP status code recorded by the most recent [`Self::exec_line`] invocation.
+    pub const fn last_shell_http_status(&self) -> u16 {
+        self.last_shell_http_status
+    }
+
+    /// Clear any active [`WebSession`] slots whose owner user was deleted, disabled, or revoked.
+    pub fn purge_revoked_sessions(&mut self) {
+        let mut i = 0usize;
+        while i < SHELL_MAX_SESSIONS {
+            if self.sessions[i].active
+                && self
+                    .users
+                    .verify_session_active(self.sessions[i].uid, self.sessions[i].revocation_gen)
+                    .is_none()
+            {
+                self.sessions[i] = WebSession::empty();
+            }
+            i += 1;
+        }
+    }
+
+    /// Count of currently active (non-revoked, enabled-user) authenticated web/control-plane sessions.
     pub fn active_session_count(&self) -> usize {
         let mut count = 0usize;
         let mut i = 0usize;
         while i < SHELL_MAX_SESSIONS {
-            if self.sessions[i].active {
+            if self.sessions[i].active
+                && self
+                    .users
+                    .verify_session_active(self.sessions[i].uid, self.sessions[i].revocation_gen)
+                    .is_some()
+            {
                 count += 1;
             }
             i += 1;
@@ -1428,20 +1968,26 @@ impl OsShell {
     /// consecutive failures occur.
     pub fn record_login_failure(&mut self) {
         self.failed_login_streak = self.failed_login_streak.saturating_add(1);
+        self.metrics.auth_login_fail = self.metrics.auth_login_fail.wrapping_add(1);
         if self.failed_login_streak >= 5 {
             let shift = (self.login_backoff_level as u32).min(5);
             self.login_cooldown_ticks = 8u32 << shift;
             self.login_backoff_level = self.login_backoff_level.saturating_add(1).min(5);
+            self.metrics.auth_lockouts = self.metrics.auth_lockouts.wrapping_add(1);
             self.record_audit(32, AuditVerdict::Denied, b"shell:session:rate-limit");
         } else {
             self.record_audit(32, AuditVerdict::Denied, b"shell:session:bad-auth");
         }
     }
 
-    /// Attempt to mint a new 128-bit (`32` hex character) authenticated session token for `user`
-    /// derived via `HMAC-SHA256(self.attest_key, "cuttle-session-v1:" || user || seq || challenge)`.
-    /// Refuses and logs an audit denial if `self.attest_key` is unset (`[0u8; 32]`).
-    pub fn try_create_session(&mut self, user: &[u8], challenge: &[u8]) -> Option<[u8; 32]> {
+    /// Mint a new 128-bit (`32` hex character) authenticated session token explicitly bound to
+    /// verified [`crate::rbac::AuthSuccess`] identity metadata (`uid`, `gid`, `role`, `revocation_gen`).
+    pub fn try_create_session_for_auth(
+        &mut self,
+        user: &[u8],
+        auth: crate::rbac::AuthSuccess,
+        challenge: &[u8],
+    ) -> Option<[u8; 32]> {
         if !is_seal_key_set(&self.attest_key) {
             self.record_audit(32, AuditVerdict::Denied, b"shell:session:key-unset");
             return None;
@@ -1449,6 +1995,14 @@ impl OsShell {
         let uname: &[u8] = if user.is_empty() { b"admin" } else { user };
         if uname.len() > 16 {
             self.record_audit(32, AuditVerdict::Denied, b"shell:session:user-too-long");
+            return None;
+        }
+        if self
+            .users
+            .verify_session_active(auth.uid, auth.session_revocation_gen)
+            .is_none()
+        {
+            self.record_audit(32, AuditVerdict::Denied, b"shell:session:user-disabled");
             return None;
         }
         self.failed_login_streak = 0;
@@ -1461,11 +2015,17 @@ impl OsShell {
         let mut oldest_seq = u64::MAX;
         let mut i = 0usize;
         while i < SHELL_MAX_SESSIONS {
-            if !self.sessions[i].active {
-                free_slot = Some(i);
-                break;
-            }
-            if self.sessions[i].created_seq < oldest_seq {
+            let slot_live = self.sessions[i].active
+                && self
+                    .users
+                    .verify_session_active(self.sessions[i].uid, self.sessions[i].revocation_gen)
+                    .is_some();
+            if !slot_live {
+                self.sessions[i] = WebSession::empty();
+                if free_slot.is_none() {
+                    free_slot = Some(i);
+                }
+            } else if self.sessions[i].created_seq < oldest_seq {
                 oldest_seq = self.sessions[i].created_seq;
                 oldest_slot = i;
             }
@@ -1498,11 +2058,52 @@ impl OsShell {
         sess.token_hex = token_hex;
         sess.user[..ulen].copy_from_slice(&uname[..ulen]);
         sess.user_len = ulen as u8;
+        sess.uid = auth.uid;
+        sess.gid = auth.gid;
+        sess.role = auth.role;
+        sess.revocation_gen = auth.session_revocation_gen;
         sess.created_seq = self.session_mint_seq.max(self.cmd_seq);
         sess.requests = 0;
         self.sessions[slot] = sess;
         self.record_audit(32, AuditVerdict::Allowed, b"shell:session:login");
         Some(token_hex)
+    }
+
+    /// Attempt to mint a new 128-bit (`32` hex character) authenticated session token for `user`
+    /// derived via `HMAC-SHA256(self.attest_key, "cuttle-session-v1:" || user || seq || challenge)`.
+    ///
+    /// If `user` exists in [`Self::users`], binds the session to that user's `(uid, gid, role, revocation_gen)`
+    /// and refuses disabled accounts. Legacy callers passing an unlisted username fall back to the
+    /// bootstrap `uid=0` (`admin`) record for backward compatibility with single-key device-HMAC login.
+    /// Refuses and logs an audit denial if `self.attest_key` is unset (`[0u8; 32]`).
+    pub fn try_create_session(&mut self, user: &[u8], challenge: &[u8]) -> Option<[u8; 32]> {
+        let uname: &[u8] = if user.is_empty() { b"admin" } else { user };
+        if uname.len() > 16 {
+            self.record_audit(32, AuditVerdict::Denied, b"shell:session:user-too-long");
+            return None;
+        }
+        let auth = if let Some(u) = self.users.find_user_by_name(uname) {
+            if !u.enabled {
+                self.record_audit(32, AuditVerdict::Denied, b"shell:session:user-disabled");
+                return None;
+            }
+            crate::rbac::AuthSuccess {
+                uid: u.uid,
+                gid: u.gid,
+                role: u.role,
+                session_revocation_gen: u.session_revocation_gen,
+            }
+        } else if let Some(root) = self.users.find_user_by_uid(0) {
+            crate::rbac::AuthSuccess {
+                uid: root.uid,
+                gid: root.gid,
+                role: root.role,
+                session_revocation_gen: root.session_revocation_gen,
+            }
+        } else {
+            return None;
+        };
+        self.try_create_session_for_auth(uname, auth, challenge)
     }
 
     /// Mint a new 128-bit (`32` hex character) authenticated session token for `user`
@@ -1513,8 +2114,9 @@ impl OsShell {
         self.try_create_session(user, challenge).unwrap_or([0u8; 32])
     }
 
-    /// Look up an active session matching `token_hex` in constant time without incrementing
-    /// its `requests` counter.
+    /// Look up an active, non-revoked session matching `token_hex` in constant time without
+    /// incrementing its `requests` counter. Validates `user.enabled` and
+    /// `session.revocation_gen == user.session_revocation_gen` on every lookup.
     pub fn find_session(&self, token_hex: &[u8]) -> Option<usize> {
         let tok = trim_ascii(token_hex);
         if tok.len() != 32 {
@@ -1530,7 +2132,15 @@ impl OsShell {
                     diff |= self.sessions[i].token_hex[k] ^ tok[k];
                     k += 1;
                 }
-                if diff == 0 {
+                if diff == 0
+                    && self
+                        .users
+                        .verify_session_active(
+                            self.sessions[i].uid,
+                            self.sessions[i].revocation_gen,
+                        )
+                        .is_some()
+                {
                     matched = Some(i);
                 }
             }
@@ -1539,8 +2149,8 @@ impl OsShell {
         matched
     }
 
-    /// Validate a 32-character hex session token in constant time and increment its request counter.
-    /// Returns `Some(slot_index)` if valid.
+    /// Validate a 32-character hex session token in constant time (verifying user enabled state
+    /// and `revocation_gen`) and increment its request counter. Returns `Some(slot_index)` if valid.
     pub fn validate_session(&mut self, token_hex: &[u8]) -> Option<usize> {
         if let Some(idx) = self.find_session(token_hex) {
             self.sessions[idx].requests = self.sessions[idx].requests.wrapping_add(1);
@@ -1566,10 +2176,36 @@ impl OsShell {
 
     /// Stage a service request into the target service's [`crate::svc_runtime::IpcMailbox`],
     /// mediate the endpoint across the [`crate::svc_runtime::ServiceSupervisor`] KPTI/Seccomp/IPC
+    /// boundary with explicit RBAC [`ShellCaller`] enforcement, and execute the service handler
+    /// strictly from the target service's mailbox buffer.
+    ///
+    /// Returns `Ok((http_status_code, bytes_written_to_resp_out))` or `Err(ServiceError)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_mailbox_op_with_caller(
+        &mut self,
+        op: crate::svc_runtime::IpcOp,
+        caller: ShellCaller,
+        boots: u64,
+        req_path: &[u8],
+        req_body: &[u8],
+        resp_out: &mut [u8],
+    ) -> Result<(u16, usize), crate::svc_runtime::ServiceError> {
+        self.sync_paged_budgets();
+        let prev_caller = self.active_caller;
+        self.active_caller = caller;
+        let res = self.dispatch_mailbox_op_inner(op, caller, boots, req_path, req_body, resp_out);
+        self.active_caller = prev_caller;
+        self.sync_paged_budgets();
+        res
+    }
+
+    /// Stage a service request into the target service's [`crate::svc_runtime::IpcMailbox`],
+    /// mediate the endpoint across the [`crate::svc_runtime::ServiceSupervisor`] KPTI/Seccomp/IPC
     /// boundary, and execute the service handler (`svc-http`, `svc-sql`, or `svc-sh`) strictly
     /// from the target service's mailbox buffer.
     ///
-    /// Returns `Ok((http_status_code, bytes_written_to_resp_out))` or `Err(ServiceError)`.
+    /// Legacy wrapper delegating to [`Self::dispatch_mailbox_op_with_caller`] with `Role::Admin`
+    /// when `session_verified` is `true` and unauthenticated otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_mailbox_op(
         &mut self,
@@ -1581,61 +2217,112 @@ impl OsShell {
         req_body: &[u8],
         resp_out: &mut [u8],
     ) -> Result<(u16, usize), crate::svc_runtime::ServiceError> {
-        self.sync_paged_budgets();
-        let res = self.dispatch_mailbox_op_inner(
-            op,
-            via_http_gateway,
-            session_verified,
-            boots,
-            req_path,
-            req_body,
-            resp_out,
-        );
-        self.sync_paged_budgets();
-        res
+        let caller = if session_verified {
+            ShellCaller {
+                uid: 0,
+                gid: 0,
+                role: Some(crate::rbac::Role::Admin),
+                src_ip: [0u8; 16],
+                is_ipv6: false,
+                via_http: via_http_gateway,
+            }
+        } else {
+            ShellCaller::unauthenticated([0u8; 16], false, via_http_gateway)
+        };
+        self.dispatch_mailbox_op_with_caller(op, caller, boots, req_path, req_body, resp_out)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_mailbox_op_inner(
         &mut self,
         op: crate::svc_runtime::IpcOp,
-        via_http_gateway: bool,
-        session_verified: bool,
+        caller: ShellCaller,
         boots: u64,
         req_path: &[u8],
         req_body: &[u8],
         resp_out: &mut [u8],
     ) -> Result<(u16, usize), crate::svc_runtime::ServiceError> {
+        use crate::rbac::AuditOutcome;
         use crate::svc_runtime::{
             IpcOp, ServiceError, IPC_MAILBOX_BODY_CAP, IPC_MAILBOX_PATH_CAP,
         };
+        use crate::vfs::VfsPermError;
         use cuttle_contracts::{FS_O_CREATE, FS_O_RDONLY, FS_O_RDWR, FS_O_TRUNC};
+
+        let via_http_gateway = caller.via_http;
+        let session_verified = caller.role.is_some();
 
         if req_path.len() > IPC_MAILBOX_PATH_CAP || req_body.len() > IPC_MAILBOX_BODY_CAP {
             self.record_audit(36, AuditVerdict::Denied, b"svc:ipc:payload-too-large");
+            self.record_enterprise_audit_as(
+                caller,
+                ipc_op_audit_action(op),
+                req_path,
+                AuditOutcome::Error,
+            );
             return Err(ServiceError::PayloadTooLarge);
         }
 
         let target = op.target_service();
         let prev_seq = self.svc.services[target.index()].mailbox.req_seq;
-        // 1. Check role availability (`RoleDisabled`) and session credential requirements
-        //    (`Unauthenticated`) BEFORE staging or pre-filtering the request.
-        self.svc
-            .check_endpoint_access(op, via_http_gateway, session_verified, &mut self.audit)?;
+        // 1. Check role availability (`RoleDisabled`), session authentication (`Unauthenticated`),
+        //    and RBAC authorization (`Forbidden`) BEFORE staging or pre-filtering the request.
+        if let Err(e) = self.svc.check_endpoint_access_with_role(
+            op,
+            caller.role,
+            via_http_gateway,
+            session_verified,
+            &mut self.audit,
+        ) {
+            match e {
+                ServiceError::Unauthenticated => {
+                    self.metrics.auth_unauth_rejected =
+                        self.metrics.auth_unauth_rejected.wrapping_add(1);
+                    self.record_enterprise_audit_as(
+                        caller,
+                        ipc_op_audit_action(op),
+                        req_path,
+                        AuditOutcome::AuthFailed,
+                    );
+                }
+                ServiceError::Forbidden | ServiceError::RoleDisabled => {
+                    self.metrics.rbac_denied = self.metrics.rbac_denied.wrapping_add(1);
+                    self.record_enterprise_audit_as(
+                        caller,
+                        ipc_op_audit_action(op),
+                        req_path,
+                        AuditOutcome::Denied,
+                    );
+                }
+                _ => {
+                    self.record_enterprise_audit_as(
+                        caller,
+                        ipc_op_audit_action(op),
+                        req_path,
+                        AuditOutcome::Denied,
+                    );
+                }
+            }
+            return Err(e);
+        }
 
         // 2. Stage request path & body into the target service's IpcMailbox and run the
-        //    kernel-mode lexical pre-filter BEFORE `mediate_endpoint` increments `requests_served`,
-        //    `ipc_total`, `req_seq`, or `cpl3_runs`.
+        //    kernel-mode lexical pre-filter BEFORE `mediate_endpoint_with_role` increments
+        //    `requests_served`, `ipc_total`, `req_seq`, or `cpl3_runs`.
         self.svc.stage_mailbox_request(target, req_path, req_body)?;
         let _r3_summary = self
             .svc
             .validate_mailbox_request_prefilter(op, &mut self.audit)?;
 
         // 2b. Mediate IPC bus routing (`svc-http -> target`), target service Seccomp/Capability/IMA/KPTI
-        //     invariants, and hardware `CPL=3` stub execution.
-        let resp_tag =
-            self.svc
-                .mediate_endpoint(op, via_http_gateway, session_verified, &mut self.audit)?;
+        //     invariants, RBAC matrix, and hardware `CPL=3` stub execution.
+        let resp_tag = self.svc.mediate_endpoint_with_role(
+            op,
+            caller.role,
+            via_http_gateway,
+            session_verified,
+            &mut self.audit,
+        )?;
         {
             let mb = &self.svc.services[target.index()].mailbox;
             if mb.req_seq != prev_seq.wrapping_add(1)
@@ -1658,6 +2345,7 @@ impl OsShell {
         body_buf[..body_len].copy_from_slice(&mb.req_body[..body_len]);
         let mb_path = &path_buf[..path_len];
         let mb_body = &body_buf[..body_len];
+        let creds = self.caller_creds_for(caller);
 
         let (status_code, resp_len) = match op {
             IpcOp::HttpGetStatus => {
@@ -1669,14 +2357,118 @@ impl OsShell {
             }
             IpcOp::HttpGetTelemetry => {
                 let n = self
-                    .exec_line(mb_body, boots, 0, 0, resp_out)
+                    .exec_line_as(caller, mb_body, boots, 0, 0, resp_out)
                     .bytes_written();
                 (200u16, n)
             }
             IpcOp::HttpGetMemTelemetry => {
                 self.record_audit(24, AuditVerdict::Allowed, b"net:http:mem");
+                self.record_enterprise_audit_as(caller, b"http:mem", mb_path, AuditOutcome::Allowed);
                 let n = self.cmd_mem(resp_out);
                 (200u16, n)
+            }
+            IpcOp::AuditRead => {
+                self.record_audit(13, AuditVerdict::Allowed, b"net:http:audit");
+                let is_verify = bytes_eq(mb_path, b"/audit/verify") || bytes_eq(mb_body, b"verify");
+                if is_verify {
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"audit:verify",
+                        mb_path,
+                        AuditOutcome::Allowed,
+                    );
+                    match self.enterprise_audit.verify_chain() {
+                        Ok(total) => {
+                            let mut pos = 0usize;
+                            pos += copy_into(b"audit: verify=ok entries=", &mut resp_out[pos..]);
+                            pos += dec_u64(self.enterprise_audit.len() as u64, &mut resp_out[pos..]);
+                            pos += copy_into(b" total=", &mut resp_out[pos..]);
+                            pos += dec_u64(total, &mut resp_out[pos..]);
+                            pos += copy_into(b" head=", &mut resp_out[pos..]);
+                            pos += hex_bytes(&self.enterprise_audit.head_hash()[..8], &mut resp_out[pos..]);
+                            pos += copy_into(b"\n", &mut resp_out[pos..]);
+                            (200u16, pos)
+                        }
+                        Err(bad_seq) => {
+                            let mut pos = 0usize;
+                            pos += copy_into(
+                                b"audit: verify=CORRUPT offending_seq=",
+                                &mut resp_out[pos..],
+                            );
+                            pos += dec_u64(bad_seq, &mut resp_out[pos..]);
+                            pos += copy_into(b"\n", &mut resp_out[pos..]);
+                            (500u16, pos)
+                        }
+                    }
+                } else {
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"audit:read",
+                        mb_path,
+                        AuditOutcome::Allowed,
+                    );
+                    match self.enterprise_audit.format_entries(resp_out) {
+                        Ok(n) => (200u16, n),
+                        Err(_) => {
+                            let n = copy_into(
+                                b"error: ENOBUFS (audit output exceeds response buffer)\n",
+                                resp_out,
+                            );
+                            (507u16, n)
+                        }
+                    }
+                }
+            }
+            IpcOp::MetricsRead => {
+                self.record_audit(24, AuditVerdict::Allowed, b"net:http:metrics");
+                self.record_enterprise_audit_as(
+                    caller,
+                    b"metrics:read",
+                    mb_path,
+                    AuditOutcome::Allowed,
+                );
+                let snap = self.metrics_snapshot(boots);
+                match snap.render_prometheus(resp_out) {
+                    Ok(n) => (200u16, n),
+                    Err(_) => {
+                        let n = copy_into(
+                            b"error: ENOBUFS (metrics output exceeds response buffer)\n",
+                            resp_out,
+                        );
+                        (507u16, n)
+                    }
+                }
+            }
+            IpcOp::UserAdmin => {
+                let body_trim = trim_ascii(mb_body);
+                if body_trim.is_empty() {
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"user:admin",
+                        mb_path,
+                        AuditOutcome::Error,
+                    );
+                    let n = copy_into(
+                        b"usage: user <add|del|passwd|key-rotate|enable|disable|unlock|revoke|list> | group <add|del|addmember|list>\n",
+                        resp_out,
+                    );
+                    (400u16, n)
+                } else {
+                    let prev_caller = self.active_caller;
+                    self.active_caller = caller;
+                    self.last_shell_http_status = 200;
+                    let (first, rest) = split_first_word(body_trim);
+                    let n = if bytes_eq(first, b"group") {
+                        self.cmd_group_inner(rest, resp_out)
+                    } else if bytes_eq(first, b"user") {
+                        self.cmd_user_inner(rest, resp_out)
+                    } else {
+                        self.cmd_user_inner(body_trim, resp_out)
+                    };
+                    let code = self.last_shell_http_status;
+                    self.active_caller = prev_caller;
+                    (code, n)
+                }
             }
             IpcOp::HttpGetDashboard => {
                 let sess_idx = if session_verified {
@@ -1731,11 +2523,21 @@ impl OsShell {
                 bpos += dec_u64(self.sessions[s_idx].requests as u64, &mut resp_out[bpos..]);
                 bpos += copy_into(b" sid=", &mut resp_out[bpos..]);
                 bpos += copy_into(&self.sessions[s_idx].token_hex, &mut resp_out[bpos..]);
+                bpos += copy_into(b" uid=", &mut resp_out[bpos..]);
+                bpos += dec_u64(self.sessions[s_idx].uid as u64, &mut resp_out[bpos..]);
+                bpos += copy_into(b" role=", &mut resp_out[bpos..]);
+                bpos += copy_into(self.sessions[s_idx].role.as_bytes(), &mut resp_out[bpos..]);
                 bpos += copy_into(b"\n", &mut resp_out[bpos..]);
                 (200u16, bpos)
             }
             IpcOp::SessionLogout => {
                 let _ = self.revoke_session(mb_body);
+                self.record_enterprise_audit_as(
+                    caller,
+                    b"session:logout",
+                    mb_path,
+                    AuditOutcome::Allowed,
+                );
                 let n = copy_into(b"session: logged out\n", resp_out);
                 (200u16, n)
             }
@@ -1758,6 +2560,12 @@ impl OsShell {
             IpcOp::SqlMutate => {
                 if !self.durable_provisioned {
                     self.record_net_audit(AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"sql:mutate",
+                        mb_path,
+                        AuditOutcome::Denied,
+                    );
                     let n = copy_into(DURABLE_UNPROVISIONED_MSG, resp_out);
                     (503u16, n)
                 } else {
@@ -1772,6 +2580,12 @@ impl OsShell {
                         self.sql_owner_override
                     };
                     let n = self.db.exec_as(owner, mb_body, resp_out);
+                    let outcome = if resp_out[..n].starts_with(b"error:") {
+                        AuditOutcome::Error
+                    } else {
+                        AuditOutcome::Allowed
+                    };
+                    self.record_enterprise_audit_as(caller, b"sql:mutate", mb_path, outcome);
                     (200u16, n)
                 }
             }
@@ -1782,11 +2596,23 @@ impl OsShell {
                     mb_body
                 };
                 let n = self.cmd_vault_inner(arg, resp_out);
+                self.record_enterprise_audit_as(
+                    caller,
+                    b"vault:read",
+                    mb_path,
+                    AuditOutcome::Allowed,
+                );
                 (200u16, n)
             }
             IpcOp::VaultWrite => {
                 if !self.durable_provisioned {
                     self.record_net_audit(AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"vault:write",
+                        mb_path,
+                        AuditOutcome::Denied,
+                    );
                     let n = copy_into(DURABLE_UNPROVISIONED_MSG, resp_out);
                     (503u16, n)
                 } else {
@@ -1794,6 +2620,12 @@ impl OsShell {
                         self.record_net_audit(AuditVerdict::Allowed, b"net:http:vault-write");
                     }
                     let n = self.cmd_vault_inner(mb_body, resp_out);
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"vault:write",
+                        mb_path,
+                        AuditOutcome::Allowed,
+                    );
                     (200u16, n)
                 }
             }
@@ -1804,11 +2636,14 @@ impl OsShell {
                 } else if self.sql_owner_override == crate::sql::SQL_OWNER_CONSOLE {
                     self.sql_owner_override = crate::sql::SQL_OWNER_HTTP_ANON;
                 }
+                self.last_shell_http_status = 200;
                 let n = self
-                    .exec_line(mb_body, boots, 0, 0, resp_out)
+                    .exec_line_as(caller, mb_body, boots, 0, 0, resp_out)
                     .bytes_written();
                 self.sql_owner_override = prev_owner;
-                let code = if !self.durable_provisioned
+                let code = if self.last_shell_http_status != 200 {
+                    self.last_shell_http_status
+                } else if !self.durable_provisioned
                     && n == DURABLE_UNPROVISIONED_MSG.len()
                     && bytes_eq(&resp_out[..n], DURABLE_UNPROVISIONED_MSG)
                 {
@@ -1816,6 +2651,19 @@ impl OsShell {
                 } else {
                     200u16
                 };
+                let (verb, _) = split_first_word(trim_ascii(mb_body));
+                self.record_enterprise_audit_as(
+                    caller,
+                    b"shell:exec",
+                    if verb.is_empty() { mb_path } else { verb },
+                    if code == 401 {
+                        AuditOutcome::AuthFailed
+                    } else if code == 403 || code == 503 {
+                        AuditOutcome::Denied
+                    } else {
+                        AuditOutcome::Allowed
+                    },
+                );
                 (code, n)
             }
             IpcOp::UserElfExec => {
@@ -1824,121 +2672,201 @@ impl OsShell {
                 cpos += copy_into(b"exec ", &mut cmd_line[cpos..]);
                 cpos += copy_into(trim_ascii(mb_body), &mut cmd_line[cpos..]);
                 let n = self
-                    .exec_line(&cmd_line[..cpos], boots, 0, 0, resp_out)
+                    .exec_line_as(caller, &cmd_line[..cpos], boots, 0, 0, resp_out)
                     .bytes_written();
+                self.record_enterprise_audit_as(
+                    caller,
+                    b"elf:exec",
+                    trim_ascii(mb_body),
+                    if resp_out[..n].starts_with(b"error:") {
+                        AuditOutcome::Denied
+                    } else {
+                        AuditOutcome::Allowed
+                    },
+                );
                 (200u16, n)
             }
-            IpcOp::VfsRead => {
-                if let Ok(st) = self.fs.stat(mb_path) {
-                    if usize::try_from(st.size).map_or(true, |sz| sz > resp_out.len()) {
+            IpcOp::VfsRead => match self.fs.open_as(mb_path, FS_O_RDONLY, &creds) {
+                Ok(fh) => {
+                    let too_big = self
+                        .fs
+                        .stat(mb_path)
+                        .is_ok_and(|st| usize::try_from(st.size).is_err() || (st.size as usize) > resp_out.len());
+                    if too_big {
+                        let _ = self.fs.close(fh);
                         let n = copy_into(
                             b"error: EFBIG (file exceeds HTTP response buffer)\n",
                             resp_out,
                         );
                         (413u16, n)
-                    } else if let Ok(fh) = self.fs.open(mb_path, FS_O_RDONLY) {
+                    } else {
                         let flen = self.fs.read(fh, 0, resp_out).unwrap_or(0);
                         let _ = self.fs.close(fh);
+                        self.metrics.vfs_reads = self.metrics.vfs_reads.wrapping_add(1);
                         (200u16, flen)
-                    } else {
-                        let n = copy_into(b"not found\n", resp_out);
-                        (404u16, n)
                     }
-                } else {
+                }
+                Err(VfsPermError::PermissionDenied) => {
+                    self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                    self.record_net_audit(AuditVerdict::Denied, b"net:http:fs-perm");
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"vfs:read",
+                        mb_path,
+                        AuditOutcome::Denied,
+                    );
+                    let n = copy_into(b"error: EACCES (permission denied)\n", resp_out);
+                    (403u16, n)
+                }
+                Err(_) => {
                     let n = copy_into(b"not found\n", resp_out);
                     (404u16, n)
                 }
-            }
+            },
             IpcOp::VfsWrite => {
                 if !self.durable_provisioned {
                     self.record_net_audit(AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"vfs:write",
+                        mb_path,
+                        AuditOutcome::Denied,
+                    );
                     let n = copy_into(DURABLE_UNPROVISIONED_MSG, resp_out);
                     (503u16, n)
                 } else {
                     let mut norm_path = [0u8; cuttle_contracts::FS_PATH_MAX];
                     match check_writable_vfs_path(mb_path, &mut norm_path) {
                         WritablePathPolicy::Protected => {
+                            self.metrics.vfs_perm_denied =
+                                self.metrics.vfs_perm_denied.wrapping_add(1);
                             self.record_net_audit(AuditVerdict::Denied, b"net:http:fs-protected");
+                            self.record_enterprise_audit_as(
+                                caller,
+                                b"vfs:write",
+                                mb_path,
+                                AuditOutcome::Denied,
+                            );
                             let n = copy_into(b"error: immutable system file\n", resp_out);
                             (403u16, n)
                         }
                         WritablePathPolicy::Allowed(nlen) => {
                             let cpath = &norm_path[..nlen];
-                                if !self.fs.can_replace(cpath, mb_body.len()) {
-                                    // Refuse before truncating: the existing file stays as it was.
-                                    self.record_net_audit(AuditVerdict::Error, b"net:http:fs-nospace");
-                                    let n = copy_into(FS_NO_SPACE_MSG, resp_out);
-                                    (507u16, n)
-                                } else {
-                                    match self.fs.open(cpath, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC) {
-                                        Ok(fh) => {
-                                            let wrote = self.fs.write(fh, 0, mb_body);
-                                            let _ = self.fs.close(fh);
-                                            match wrote {
-                                                Ok(written) => {
-                                                    self.record_net_audit(
-                                                        AuditVerdict::Allowed,
-                                                        b"net:http:fs-put",
-                                                    );
-                                                    let mut mpos = 0usize;
-                                                    mpos += copy_into(
-                                                        b"wrote ",
-                                                        &mut resp_out[mpos..],
-                                                    );
-                                                    mpos += dec_u64(
-                                                        written as u64,
-                                                        &mut resp_out[mpos..],
-                                                    );
-                                                    mpos += copy_into(
-                                                        b" bytes to ",
-                                                        &mut resp_out[mpos..],
-                                                    );
-                                                    mpos += copy_into(
-                                                        cpath,
-                                                        &mut resp_out[mpos..],
-                                                    );
-                                                    mpos +=
-                                                        copy_into(b"\n", &mut resp_out[mpos..]);
-                                                    (201u16, mpos)
+                            if let Ok(false) = self.fs.check_perm(cpath, &creds, false, true, false)
+                            {
+                                self.metrics.vfs_perm_denied =
+                                    self.metrics.vfs_perm_denied.wrapping_add(1);
+                                self.record_net_audit(AuditVerdict::Denied, b"net:http:fs-perm");
+                                self.record_enterprise_audit_as(
+                                    caller,
+                                    b"vfs:write",
+                                    cpath,
+                                    AuditOutcome::Denied,
+                                );
+                                let n =
+                                    copy_into(b"error: EACCES (permission denied)\n", resp_out);
+                                (403u16, n)
+                            } else if !self.fs.can_replace(cpath, mb_body.len()) {
+                                // Refuse before truncating: the existing file stays as it was.
+                                self.record_net_audit(AuditVerdict::Error, b"net:http:fs-nospace");
+                                let n = copy_into(FS_NO_SPACE_MSG, resp_out);
+                                (507u16, n)
+                            } else {
+                                match self
+                                    .fs
+                                    .open_as(cpath, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC, &creds)
+                                {
+                                    Ok(fh) => {
+                                        let wrote = self.fs.write(fh, 0, mb_body);
+                                        let _ = self.fs.close(fh);
+                                        match wrote {
+                                            Ok(written) => {
+                                                self.metrics.vfs_writes =
+                                                    self.metrics.vfs_writes.wrapping_add(1);
+                                                if creds.uid != 0 || creds.gid != 0 {
+                                                    self.identity_dirty_seq =
+                                                        self.identity_dirty_seq.wrapping_add(1);
                                                 }
-                                                Err(cuttle_contracts::FsError::NoSpace) => {
-                                                    self.record_net_audit(
-                                                        AuditVerdict::Error,
-                                                        b"net:http:fs-nospace",
-                                                    );
-                                                    let n = copy_into(FS_NO_SPACE_MSG, resp_out);
-                                                    (507u16, n)
-                                                }
-                                                Err(_) => {
-                                                    self.record_net_audit(
-                                                        AuditVerdict::Error,
-                                                        b"net:http:fs-io-err",
-                                                    );
-                                                    let n = copy_into(
-                                                        b"error: write failed\n",
-                                                        resp_out,
-                                                    );
-                                                    self.svc.complete_mailbox_response(
-                                                        target, 500, n,
-                                                    );
-                                                    return Ok((500u16, n));
-                                                }
+                                                self.record_net_audit(
+                                                    AuditVerdict::Allowed,
+                                                    b"net:http:fs-put",
+                                                );
+                                                self.record_enterprise_audit_as(
+                                                    caller,
+                                                    b"vfs:write",
+                                                    cpath,
+                                                    AuditOutcome::Allowed,
+                                                );
+                                                let mut mpos = 0usize;
+                                                mpos +=
+                                                    copy_into(b"wrote ", &mut resp_out[mpos..]);
+                                                mpos += dec_u64(
+                                                    written as u64,
+                                                    &mut resp_out[mpos..],
+                                                );
+                                                mpos += copy_into(
+                                                    b" bytes to ",
+                                                    &mut resp_out[mpos..],
+                                                );
+                                                mpos += copy_into(cpath, &mut resp_out[mpos..]);
+                                                mpos += copy_into(b"\n", &mut resp_out[mpos..]);
+                                                (201u16, mpos)
+                                            }
+                                            Err(cuttle_contracts::FsError::NoSpace) => {
+                                                self.record_net_audit(
+                                                    AuditVerdict::Error,
+                                                    b"net:http:fs-nospace",
+                                                );
+                                                let n = copy_into(FS_NO_SPACE_MSG, resp_out);
+                                                (507u16, n)
+                                            }
+                                            Err(_) => {
+                                                self.record_net_audit(
+                                                    AuditVerdict::Error,
+                                                    b"net:http:fs-io-err",
+                                                );
+                                                let n = copy_into(
+                                                    b"error: write failed\n",
+                                                    resp_out,
+                                                );
+                                                self.svc.complete_mailbox_response(target, 500, n);
+                                                return Ok((500u16, n));
                                             }
                                         }
-                                        Err(cuttle_contracts::FsError::NoSpace) => {
-                                            self.record_net_audit(
-                                                AuditVerdict::Error,
-                                                b"net:http:fs-nospace",
-                                            );
-                                            let n = copy_into(FS_NO_SPACE_MSG, resp_out);
-                                            (507u16, n)
-                                        }
-                                        Err(_) => {
-                                            let n = copy_into(b"error: open failed\n", resp_out);
-                                            (500u16, n)
-                                        }
+                                    }
+                                    Err(VfsPermError::PermissionDenied) => {
+                                        self.metrics.vfs_perm_denied =
+                                            self.metrics.vfs_perm_denied.wrapping_add(1);
+                                        self.record_net_audit(
+                                            AuditVerdict::Denied,
+                                            b"net:http:fs-perm",
+                                        );
+                                        self.record_enterprise_audit_as(
+                                            caller,
+                                            b"vfs:write",
+                                            cpath,
+                                            AuditOutcome::Denied,
+                                        );
+                                        let n = copy_into(
+                                            b"error: EACCES (permission denied)\n",
+                                            resp_out,
+                                        );
+                                        (403u16, n)
+                                    }
+                                    Err(VfsPermError::Fs(cuttle_contracts::FsError::NoSpace)) => {
+                                        self.record_net_audit(
+                                            AuditVerdict::Error,
+                                            b"net:http:fs-nospace",
+                                        );
+                                        let n = copy_into(FS_NO_SPACE_MSG, resp_out);
+                                        (507u16, n)
+                                    }
+                                    Err(_) => {
+                                        let n = copy_into(b"error: open failed\n", resp_out);
+                                        (500u16, n)
                                     }
                                 }
+                            }
                         }
                         WritablePathPolicy::Invalid => {
                             let n = copy_into(b"error: open failed\n", resp_out);
@@ -1950,24 +2878,69 @@ impl OsShell {
             IpcOp::VfsDelete => {
                 if !self.durable_provisioned {
                     self.record_net_audit(AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"vfs:delete",
+                        mb_path,
+                        AuditOutcome::Denied,
+                    );
                     let n = copy_into(DURABLE_UNPROVISIONED_MSG, resp_out);
                     (503u16, n)
                 } else {
                     let mut norm_path = [0u8; cuttle_contracts::FS_PATH_MAX];
                     match check_writable_vfs_path(mb_path, &mut norm_path) {
                         WritablePathPolicy::Protected => {
+                            self.metrics.vfs_perm_denied =
+                                self.metrics.vfs_perm_denied.wrapping_add(1);
                             self.record_net_audit(AuditVerdict::Denied, b"net:http:fs-protected");
+                            self.record_enterprise_audit_as(
+                                caller,
+                                b"vfs:delete",
+                                mb_path,
+                                AuditOutcome::Denied,
+                            );
                             let n = copy_into(b"error: immutable system file\n", resp_out);
                             (403u16, n)
                         }
                         WritablePathPolicy::Allowed(nlen) => {
-                            if self.fs.unlink(&norm_path[..nlen]).is_ok() {
-                                self.record_net_audit(AuditVerdict::Allowed, b"net:http:fs-del");
-                                let n = copy_into(b"removed\n", resp_out);
-                                (200u16, n)
-                            } else {
-                                let n = copy_into(b"not found\n", resp_out);
-                                (404u16, n)
+                            let cpath = &norm_path[..nlen];
+                            match self.fs.unlink_as(cpath, &creds) {
+                                Ok(()) => {
+                                    self.metrics.vfs_writes =
+                                        self.metrics.vfs_writes.wrapping_add(1);
+                                    self.record_net_audit(AuditVerdict::Allowed, b"net:http:fs-del");
+                                    self.record_enterprise_audit_as(
+                                        caller,
+                                        b"vfs:delete",
+                                        cpath,
+                                        AuditOutcome::Allowed,
+                                    );
+                                    let n = copy_into(b"removed\n", resp_out);
+                                    (200u16, n)
+                                }
+                                Err(VfsPermError::PermissionDenied) => {
+                                    self.metrics.vfs_perm_denied =
+                                        self.metrics.vfs_perm_denied.wrapping_add(1);
+                                    self.record_net_audit(
+                                        AuditVerdict::Denied,
+                                        b"net:http:fs-perm",
+                                    );
+                                    self.record_enterprise_audit_as(
+                                        caller,
+                                        b"vfs:delete",
+                                        cpath,
+                                        AuditOutcome::Denied,
+                                    );
+                                    let n = copy_into(
+                                        b"error: EACCES (permission denied)\n",
+                                        resp_out,
+                                    );
+                                    (403u16, n)
+                                }
+                                Err(_) => {
+                                    let n = copy_into(b"not found\n", resp_out);
+                                    (404u16, n)
+                                }
                             }
                         }
                         WritablePathPolicy::Invalid => {
@@ -1984,6 +2957,14 @@ impl OsShell {
                     mb_body
                 };
                 let n = self.cmd_guard_inner(arg, resp_out);
+                if op == IpcOp::GuardControl {
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"guard:ctrl",
+                        arg,
+                        AuditOutcome::Allowed,
+                    );
+                }
                 (200u16, n)
             }
             IpcOp::CronQuery | IpcOp::CronControl => {
@@ -2001,9 +2982,21 @@ impl OsShell {
                 } else {
                     200u16
                 };
+                if op == IpcOp::CronControl {
+                    self.record_enterprise_audit_as(
+                        caller,
+                        b"cron:ctrl",
+                        mb_path,
+                        if code == 200 {
+                            AuditOutcome::Allowed
+                        } else {
+                            AuditOutcome::Denied
+                        },
+                    );
+                }
                 (code, n)
             }
-            IpcOp::TriadRpc | IpcOp::AuditRead | IpcOp::MetricsRead | IpcOp::UserAdmin => {
+            IpcOp::TriadRpc => {
                 return Err(ServiceError::BadRequest);
             }
         };
@@ -2111,6 +3104,8 @@ impl OsShell {
         boots: u64,
         image: &mut crate::state_store::StateImage,
     ) -> Result<usize, StatePackError> {
+        self.sync_identity_vfs_file()
+            .map_err(|_| StatePackError::Filesystem(WalError::OutOfCapacity))?;
         let records = self
             .pack_journal_sectors(boots, &mut image.wal)
             .map_err(StatePackError::Journal)?;
@@ -2301,7 +3296,6 @@ impl OsShell {
             || bytes_eq(cmd, b"stat")
             || bytes_eq(cmd, b"df")
             || bytes_eq(cmd, b"net")
-            || bytes_eq(cmd, b"audit")
             || bytes_eq(cmd, b"seal")
             || bytes_eq(cmd, b"attest")
         {
@@ -2533,6 +3527,8 @@ impl OsShell {
         hasher.update([0xFFu8]);
         hasher.update(self.fs.mutation_seq().to_le_bytes());
         hasher.update(self.db.committed_seq().to_le_bytes());
+        hasher.update(self.identity_dirty_seq.to_le_bytes());
+        hasher.update(self.fw6_mutation_seq.to_le_bytes());
         let mut out = [0u8; DURABLE_DIGEST_LEN];
         out.copy_from_slice(&hasher.finalize());
         out
@@ -2576,7 +3572,11 @@ impl OsShell {
         let mut i = 0usize;
         while i < max_ino {
             if let Some((path, data)) = self.fs.inode_data(i) {
-                if !is_default_system_file(path) && path.len() <= 128 && data.len() <= 256 {
+                if !is_default_system_file(path)
+                    && !bytes_eq(path, crate::rbac::IDENTITY_VFS_PATH)
+                    && path.len() <= 128
+                    && data.len() <= 256
+                {
                     let mut rec = [0u8; 390];
                     rec[0] = b'F';
                     rec[1] = path.len() as u8;
@@ -3277,6 +4277,8 @@ impl OsShell {
         if sectors.is_empty() {
             return Err(WalError::PayloadTooLarge);
         }
+        self.sync_identity_vfs_file()
+            .map_err(|_| WalError::OutOfCapacity)?;
 
         let mut s = 0usize;
         while s < sectors.len() {
@@ -3678,6 +4680,10 @@ impl OsShell {
             }
             idx += 1;
         }
+        if self.restore_identity_vfs_file().is_err() {
+            self.record_audit(21, AuditVerdict::Denied, b"shell:fs:identity-corrupt");
+            return Err(WalError::PayloadTooLarge);
+        }
         Ok((generation, file_count, data_bytes))
     }
 
@@ -3843,7 +4849,8 @@ impl OsShell {
         (0, ShellAction::Continue(0))
     }
 
-    /// Execute one complete command line and write the formatted output into `out`.
+    /// Execute one complete command line as the local console administrator (`uid=0`, `Role::Admin`)
+    /// and write the formatted output into `out`.
     #[inline(never)]
     pub fn exec_line(
         &mut self,
@@ -3853,9 +4860,34 @@ impl OsShell {
         net_tx: u64,
         out: &mut [u8],
     ) -> ShellAction {
+        self.exec_line_as(
+            ShellCaller::console_admin(),
+            raw_line,
+            boots,
+            net_rx,
+            net_tx,
+            out,
+        )
+    }
+
+    /// Execute one complete command line under explicit RBAC/VFS caller identity `caller`
+    /// and write the formatted output into `out`.
+    #[inline(never)]
+    pub fn exec_line_as(
+        &mut self,
+        caller: ShellCaller,
+        raw_line: &[u8],
+        boots: u64,
+        net_rx: u64,
+        net_tx: u64,
+        out: &mut [u8],
+    ) -> ShellAction {
+        let prev_caller = self.active_caller;
+        self.active_caller = caller;
         self.sync_paged_budgets();
         let action = self.exec_line_inner(raw_line, boots, net_rx, net_tx, out);
         self.sync_paged_budgets();
+        self.active_caller = prev_caller;
         action
     }
 
@@ -3868,6 +4900,7 @@ impl OsShell {
         net_tx: u64,
         out: &mut [u8],
     ) -> ShellAction {
+        self.last_shell_http_status = 200;
         let line = trim_ascii(raw_line);
         if line.is_empty() {
             return ShellAction::Continue(0);
@@ -3879,7 +4912,7 @@ impl OsShell {
             if p_idx < SHELL_MAX_TASKS {
                 self.kthread_switches[p_idx] = self.kthread_switches[p_idx].wrapping_add(1);
             }
-            let n_cpus = (self.smp_cpus_online as usize).clamp(1, 4);
+            let n_cpus = (self.smp_cpus_online as usize).clamp(1, SHELL_MAX_SMP_CPUS);
             let cpu_idx = p_idx % n_cpus;
             self.smp_cpu_ticks[cpu_idx] = self.smp_cpu_ticks[cpu_idx].wrapping_add(1);
             self.smp_cpu_jobs[cpu_idx] = self.smp_cpu_jobs[cpu_idx].wrapping_add(1);
@@ -3889,7 +4922,7 @@ impl OsShell {
         if bytes_eq(cmd, b"help") || bytes_eq(cmd, b"?") {
             self.record_audit(1, AuditVerdict::Allowed, b"shell:help");
             let n = copy_into(
-                b"commands: help uname status ps smp threads service spawn kill caps grant revoke syscall seccomp exec ima fw seal attest ls cat write append cp rm stat df sync sql vault guard cron session net audit halt reboot\n",
+                b"commands: help uname status ps smp threads service spawn kill caps grant revoke syscall seccomp exec ima fw fw6 user group chmod chown storage seal attest ls cat write append cp rm stat df sync sql vault guard cron session net audit halt reboot\n",
                 out,
             );
             return ShellAction::Continue(n);
@@ -3922,23 +4955,16 @@ impl OsShell {
         }
 
         if bytes_eq(cmd, b"spawn") {
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::ShellExec,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                let n = copy_into(
-                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::ShellExec,
+                b"shell:spawn",
+                b"spawn",
+                out,
+            ) {
                 return ShellAction::Continue(n);
             }
             if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
                 self.record_audit(5, AuditVerdict::Denied, b"shell:durable:unprovisioned");
                 let n = copy_into(DURABLE_UNPROVISIONED_MSG, out);
                 return ShellAction::Continue(n);
@@ -4009,6 +5035,36 @@ impl OsShell {
 
         if bytes_eq(cmd, b"fw") {
             let n = self.cmd_fw(rest, out);
+            return ShellAction::Continue(n);
+        }
+
+        if bytes_eq(cmd, b"fw6") {
+            let n = self.cmd_fw6(rest, out);
+            return ShellAction::Continue(n);
+        }
+
+        if bytes_eq(cmd, b"user") {
+            let n = self.cmd_user(rest, out);
+            return ShellAction::Continue(n);
+        }
+
+        if bytes_eq(cmd, b"group") {
+            let n = self.cmd_group(rest, out);
+            return ShellAction::Continue(n);
+        }
+
+        if bytes_eq(cmd, b"chmod") {
+            let n = self.cmd_chmod(rest, out);
+            return ShellAction::Continue(n);
+        }
+
+        if bytes_eq(cmd, b"chown") {
+            let n = self.cmd_chown(rest, out);
+            return ShellAction::Continue(n);
+        }
+
+        if bytes_eq(cmd, b"storage") {
+            let n = self.cmd_storage(rest, out);
             return ShellAction::Continue(n);
         }
 
@@ -4134,8 +5190,7 @@ impl OsShell {
         }
 
         if bytes_eq(cmd, b"audit") {
-            self.record_audit(13, AuditVerdict::Allowed, b"shell:audit");
-            let n = self.cmd_audit(out);
+            let n = self.cmd_audit(rest, out);
             return ShellAction::Continue(n);
         }
 
@@ -4251,22 +5306,15 @@ impl OsShell {
 
     fn cmd_smp(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
         let (sub, rest) = split_first_word(trim_ascii(arg));
-        let n_cpus = (self.smp_cpus_online as usize).clamp(1, 4);
+        let n_cpus = (self.smp_cpus_online as usize).clamp(1, SHELL_MAX_SMP_CPUS);
         if bytes_eq(sub, b"run") || bytes_eq(sub, b"dispatch") {
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::ShellExec,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                return copy_into(
-                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::ShellExec,
+                b"shell:smp",
+                b"run",
+                out,
+            ) {
+                return n;
             }
             let count = parse_u32_ascii(trim_ascii(rest)).unwrap_or(4).clamp(1, 64) as usize;
             let mut k = 0usize;
@@ -4312,10 +5360,14 @@ impl OsShell {
             total_sw = total_sw.wrapping_add(self.kthread_switches[s]);
             s += 1;
         }
+        let display_cap = if n_cpus <= 4 { 4 } else { SHELL_MAX_SMP_CPUS };
+        let show_cpus = n_cpus.max(4);
         let mut pos = 0usize;
         pos += copy_into(b"smp: cpus=", &mut out[pos..]);
         pos += dec_u64(n_cpus as u64, &mut out[pos..]);
-        pos += copy_into(b"/4 arch=x86_64-lapic-ipi threads=", &mut out[pos..]);
+        pos += copy_into(b"/", &mut out[pos..]);
+        pos += dec_u64(display_cap as u64, &mut out[pos..]);
+        pos += copy_into(b" arch=x86_64-lapic-ipi threads=", &mut out[pos..]);
         pos += dec_u64(self.active_task_count() as u64, &mut out[pos..]);
         pos += copy_into(b" ctx_switches=", &mut out[pos..]);
         pos += dec_u64(total_sw, &mut out[pos..]);
@@ -4326,7 +5378,7 @@ impl OsShell {
         pos += copy_into(b"\n", &mut out[pos..]);
 
         let mut c = 0usize;
-        while c < 4 {
+        while c < show_cpus {
             pos += copy_into(b"  cpu", &mut out[pos..]);
             pos += dec_u64(c as u64, &mut out[pos..]);
             pos += copy_into(
@@ -4394,20 +5446,13 @@ impl OsShell {
     }
 
     fn cmd_kill(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::ShellExec,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::ShellExec,
+            b"shell:kill",
+            trim_ascii(arg),
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
             self.record_audit(6, AuditVerdict::Denied, b"shell:durable:unprovisioned");
@@ -4461,20 +5506,13 @@ impl OsShell {
     }
 
     fn cmd_grant_revoke(&mut self, arg: &[u8], is_grant: bool, out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::ShellExec,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::ShellExec,
+            if is_grant { b"shell:grant" } else { b"shell:revoke" },
+            trim_ascii(arg),
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
             self.record_audit(17, AuditVerdict::Denied, b"shell:durable:unprovisioned");
@@ -4638,22 +5676,16 @@ impl OsShell {
             return pos;
         }
         if bytes_eq(sub, b"clear") || bytes_eq(sub, b"deny") {
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::ShellExec,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                return copy_into(
-                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::ShellExec,
+                b"shell:seccomp",
+                sub,
+                out,
+            ) {
+                return n;
             }
             if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
                 self.record_audit(27, AuditVerdict::Denied, b"shell:durable:unprovisioned");
                 return copy_into(DURABLE_UNPROVISIONED_MSG, out);
             }
@@ -4730,11 +5762,18 @@ impl OsShell {
     }
 
     fn cmd_ls(&self, out: &mut [u8]) -> usize {
+        let creds = self.active_caller_creds();
         let mut pos = 0usize;
         let max_ino = self.fs.max_inodes();
         let mut i = 0usize;
         while i < max_ino {
             if let Some((path, len)) = self.fs.inode_entry(i) {
+                if bytes_eq(path, crate::rbac::IDENTITY_VFS_PATH)
+                    && !(creds.is_admin || creds.uid == 0)
+                {
+                    i += 1;
+                    continue;
+                }
                 pos += copy_into(path, &mut out[pos..]);
                 pos += copy_into(b" (", &mut out[pos..]);
                 pos += dec_u64(len as u64, &mut out[pos..]);
@@ -4746,13 +5785,24 @@ impl OsShell {
     }
 
     fn cmd_cat(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
         let path = strip_shell_quotes(arg);
         if path.is_empty() {
             self.record_audit(8, AuditVerdict::Error, b"shell:cat:no-arg");
             return copy_into(b"usage: cat <path>\n", out);
         }
-        let h = match self.fs.open(path, FS_O_RDONLY) {
+        let creds = self.active_caller_creds();
+        let h = match self.fs.open_as(path, FS_O_RDONLY, &creds) {
             Ok(h) => h,
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(8, AuditVerdict::Denied, b"shell:cat:perm-denied");
+                self.record_enterprise_audit(b"vfs:read", path, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
             Err(_) => {
                 self.record_audit(8, AuditVerdict::Error, b"shell:cat:not-found");
                 return copy_into(b"error: file not found\n", out);
@@ -4760,6 +5810,7 @@ impl OsShell {
         };
         let n = self.fs.read(h, 0, out).unwrap_or(0);
         let _ = self.fs.close(h);
+        self.metrics.vfs_reads = self.metrics.vfs_reads.wrapping_add(1);
         self.record_audit(8, AuditVerdict::Allowed, b"shell:cat");
         let mut pos = n;
         if n > 0 && out[n - 1] != b'\n' && pos < out.len() {
@@ -4770,6 +5821,9 @@ impl OsShell {
     }
 
     fn cmd_cathex(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
         let (path, off_tok, len_tok) = split_cathex_args(arg);
         if path.is_empty() {
             self.record_audit(8, AuditVerdict::Error, b"shell:cathex:no-arg");
@@ -4797,16 +5851,25 @@ impl OsShell {
             }
             v as usize
         };
-        let st = match self.fs.stat(path) {
-            Ok(s) => s,
+        let creds = self.active_caller_creds();
+        let h = match self.fs.open_as(path, FS_O_RDONLY, &creds) {
+            Ok(h) => h,
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(8, AuditVerdict::Denied, b"shell:cathex:perm-denied");
+                self.record_enterprise_audit(b"vfs:read", path, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
             Err(_) => {
                 self.record_audit(8, AuditVerdict::Error, b"shell:cathex:not-found");
                 return copy_into(b"error: file not found\n", out);
             }
         };
-        let h = match self.fs.open(path, FS_O_RDONLY) {
-            Ok(h) => h,
+        let st = match self.fs.stat(path) {
+            Ok(s) => s,
             Err(_) => {
+                let _ = self.fs.close(h);
                 self.record_audit(8, AuditVerdict::Error, b"shell:cathex:not-found");
                 return copy_into(b"error: file not found\n", out);
             }
@@ -4814,6 +5877,7 @@ impl OsShell {
         let mut raw = [0u8; 192];
         let n = self.fs.read(h, offset, &mut raw[..req_len]).unwrap_or(0);
         let _ = self.fs.close(h);
+        self.metrics.vfs_reads = self.metrics.vfs_reads.wrapping_add(1);
         self.record_audit(8, AuditVerdict::Allowed, b"shell:cathex");
         let mut pos = 0usize;
         pos += copy_into(b"hex len=", &mut out[pos..]);
@@ -4827,22 +5891,19 @@ impl OsShell {
     }
 
     fn cmd_writehex(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::VfsWrite,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::VfsWrite,
+            b"vfs:write",
+            b"writehex",
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(9, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -4858,7 +5919,10 @@ impl OsShell {
         let mut norm_path = [0u8; cuttle_contracts::FS_PATH_MAX];
         let path_policy = check_writable_vfs_path(path, &mut norm_path);
         if path_policy == WritablePathPolicy::Protected {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
             self.record_audit(9, AuditVerdict::Denied, b"shell:writehex:protected");
+            self.record_enterprise_audit(b"vfs:write", path, AuditOutcome::Denied);
             return copy_into(b"error: permission denied (immutable system file)\n", out);
         }
         let mut payload = [0u8; 128];
@@ -4876,6 +5940,14 @@ impl OsShell {
             return copy_into(b"error: cannot open path for write\n", out);
         };
         let cpath = &norm_path[..nlen];
+        let creds = self.active_caller_creds();
+        if let Ok(false) = self.fs.check_perm(cpath, &creds, false, true, false) {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(9, AuditVerdict::Denied, b"shell:writehex:perm-denied");
+            self.record_enterprise_audit(b"vfs:write", cpath, AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (permission denied)\n", out);
+        }
         if offset == 0 {
             if !self.fs.can_replace(cpath, plen) {
                 // Refuse before removing: the existing file stays as it was.
@@ -4898,9 +5970,16 @@ impl OsShell {
         } else {
             FS_O_RDWR | FS_O_CREATE
         };
-        let h = match self.fs.open(cpath, flags) {
+        let h = match self.fs.open_as(cpath, flags, &creds) {
             Ok(h) => h,
-            Err(cuttle_contracts::FsError::NoSpace) => {
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:writehex:perm-denied");
+                self.record_enterprise_audit(b"vfs:write", cpath, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
+            Err(VfsPermError::Fs(cuttle_contracts::FsError::NoSpace)) => {
                 self.record_audit(9, AuditVerdict::Error, b"shell:writehex:nospace");
                 return copy_into(FS_NO_SPACE_MSG, out);
             }
@@ -4927,6 +6006,10 @@ impl OsShell {
             }
         };
         let _ = self.fs.close(h);
+        self.metrics.vfs_writes = self.metrics.vfs_writes.wrapping_add(1);
+        if creds.uid != 0 || creds.gid != 0 {
+            self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+        }
         self.record_audit(9, AuditVerdict::Allowed, b"shell:writehex");
         let mut pos = 0usize;
         pos += copy_into(b"wrote ", &mut out[pos..]);
@@ -4940,22 +6023,19 @@ impl OsShell {
     }
 
     fn cmd_write(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::VfsWrite,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::VfsWrite,
+            b"vfs:write",
+            b"write",
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(9, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -4967,7 +6047,10 @@ impl OsShell {
         let mut norm_path = [0u8; cuttle_contracts::FS_PATH_MAX];
         let cpath = match check_writable_vfs_path(path, &mut norm_path) {
             WritablePathPolicy::Protected => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
                 self.record_audit(9, AuditVerdict::Denied, b"shell:write:protected");
+                self.record_enterprise_audit(b"vfs:write", path, AuditOutcome::Denied);
                 return copy_into(b"error: permission denied (immutable system file)\n", out);
             }
             WritablePathPolicy::Allowed(nlen) => &norm_path[..nlen],
@@ -4980,6 +6063,14 @@ impl OsShell {
             self.record_audit(9, AuditVerdict::Error, b"shell:write:too-large");
             return copy_into(b"error: write payload exceeds maximum length\n", out);
         }
+        let creds = self.active_caller_creds();
+        if let Ok(false) = self.fs.check_perm(cpath, &creds, false, true, false) {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(9, AuditVerdict::Denied, b"shell:write:perm-denied");
+            self.record_enterprise_audit(b"vfs:write", cpath, AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (permission denied)\n", out);
+        }
         let mut payload = [0u8; SHELL_LINE_MAX];
         let mut plen = copy_into(content, &mut payload);
         if plen < payload.len() {
@@ -4991,9 +6082,19 @@ impl OsShell {
             self.record_audit(9, AuditVerdict::Error, b"shell:write:nospace");
             return copy_into(FS_NO_SPACE_MSG, out);
         }
-        let h = match self.fs.open(cpath, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC) {
+        let h = match self
+            .fs
+            .open_as(cpath, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC, &creds)
+        {
             Ok(h) => h,
-            Err(cuttle_contracts::FsError::NoSpace) => {
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:write:perm-denied");
+                self.record_enterprise_audit(b"vfs:write", cpath, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
+            Err(VfsPermError::Fs(cuttle_contracts::FsError::NoSpace)) => {
                 self.record_audit(9, AuditVerdict::Error, b"shell:write:nospace");
                 return copy_into(FS_NO_SPACE_MSG, out);
             }
@@ -5016,6 +6117,10 @@ impl OsShell {
             }
         };
         let _ = self.fs.close(h);
+        self.metrics.vfs_writes = self.metrics.vfs_writes.wrapping_add(1);
+        if creds.uid != 0 || creds.gid != 0 {
+            self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+        }
         self.record_audit(9, AuditVerdict::Allowed, b"shell:write");
         let mut pos = 0usize;
         pos += copy_into(b"wrote ", &mut out[pos..]);
@@ -5027,22 +6132,19 @@ impl OsShell {
     }
 
     fn cmd_append(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::VfsWrite,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::VfsWrite,
+            b"vfs:append",
+            b"append",
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(9, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -5054,7 +6156,10 @@ impl OsShell {
         let mut norm_path = [0u8; cuttle_contracts::FS_PATH_MAX];
         let cpath = match check_writable_vfs_path(path, &mut norm_path) {
             WritablePathPolicy::Protected => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
                 self.record_audit(9, AuditVerdict::Denied, b"shell:append:protected");
+                self.record_enterprise_audit(b"vfs:write", path, AuditOutcome::Denied);
                 return copy_into(b"error: permission denied (immutable system file)\n", out);
             }
             WritablePathPolicy::Allowed(nlen) => &norm_path[..nlen],
@@ -5066,6 +6171,14 @@ impl OsShell {
         if content.len() >= SHELL_LINE_MAX {
             self.record_audit(9, AuditVerdict::Error, b"shell:append:too-large");
             return copy_into(b"error: append payload exceeds maximum length\n", out);
+        }
+        let creds = self.active_caller_creds();
+        if let Ok(false) = self.fs.check_perm(cpath, &creds, false, true, false) {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(9, AuditVerdict::Denied, b"shell:append:perm-denied");
+            self.record_enterprise_audit(b"vfs:write", cpath, AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (permission denied)\n", out);
         }
         let mut payload = [0u8; SHELL_LINE_MAX];
         let mut plen = copy_into(content, &mut payload);
@@ -5087,9 +6200,16 @@ impl OsShell {
             self.record_audit(9, AuditVerdict::Error, b"shell:append:nospace");
             return copy_into(FS_NO_SPACE_MSG, out);
         }
-        let h = match self.fs.open(cpath, FS_O_RDWR | FS_O_CREATE) {
+        let h = match self.fs.open_as(cpath, FS_O_RDWR | FS_O_CREATE, &creds) {
             Ok(h) => h,
-            Err(cuttle_contracts::FsError::NoSpace) => {
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:append:perm-denied");
+                self.record_enterprise_audit(b"vfs:write", cpath, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
+            Err(VfsPermError::Fs(cuttle_contracts::FsError::NoSpace)) => {
                 self.record_audit(9, AuditVerdict::Error, b"shell:append:nospace");
                 return copy_into(FS_NO_SPACE_MSG, out);
             }
@@ -5112,6 +6232,10 @@ impl OsShell {
             }
         };
         let _ = self.fs.close(h);
+        self.metrics.vfs_writes = self.metrics.vfs_writes.wrapping_add(1);
+        if creds.uid != 0 || creds.gid != 0 {
+            self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+        }
         self.record_audit(9, AuditVerdict::Allowed, b"shell:append");
         let mut pos = 0usize;
         pos += copy_into(b"appended ", &mut out[pos..]);
@@ -5125,22 +6249,19 @@ impl OsShell {
     }
 
     fn cmd_cp(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::VfsWrite,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::VfsWrite,
+            b"vfs:cp",
+            b"cp",
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(9, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -5170,7 +6291,10 @@ impl OsShell {
         let mut norm_dst = [0u8; cuttle_contracts::FS_PATH_MAX];
         let dst_cpath = match check_writable_vfs_path(dst_raw, &mut norm_dst) {
             WritablePathPolicy::Protected => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
                 self.record_audit(9, AuditVerdict::Denied, b"shell:cp:protected");
+                self.record_enterprise_audit(b"vfs:write", dst_raw, AuditOutcome::Denied);
                 return copy_into(b"error: permission denied (immutable system file)\n", out);
             }
             WritablePathPolicy::Allowed(nlen) => &norm_dst[..nlen],
@@ -5184,9 +6308,32 @@ impl OsShell {
             return copy_into(b"error: source and destination paths are identical\n", out);
         }
 
+        let creds = self.active_caller_creds();
+        if let Ok(false) = self.fs.check_perm(dst_cpath, &creds, false, true, false) {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(9, AuditVerdict::Denied, b"shell:cp:perm-denied");
+            self.record_enterprise_audit(b"vfs:write", dst_cpath, AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (permission denied)\n", out);
+        }
+        let h_src = match self.fs.open_as(src_cpath, FS_O_RDONLY, &creds) {
+            Ok(h) => h,
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:cp:src-perm-denied");
+                self.record_enterprise_audit(b"vfs:read", src_cpath, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
+            Err(_) => {
+                self.record_audit(9, AuditVerdict::Error, b"shell:cp:not-found");
+                return copy_into(b"error: source file not found\n", out);
+            }
+        };
         let src_st = match self.fs.stat(src_cpath) {
             Ok(s) => s,
             Err(_) => {
+                let _ = self.fs.close(h_src);
                 self.record_audit(9, AuditVerdict::Error, b"shell:cp:not-found");
                 return copy_into(b"error: source file not found\n", out);
             }
@@ -5194,16 +6341,10 @@ impl OsShell {
         let src_len = src_st.size as usize;
         if src_len > crate::vfs::PAGED_VFS_MAX_FILE_BYTES || !self.fs.can_replace(dst_cpath, src_len)
         {
+            let _ = self.fs.close(h_src);
             self.record_audit(9, AuditVerdict::Error, b"shell:cp:nospace");
             return copy_into(FS_NO_SPACE_MSG, out);
         }
-        let h_src = match self.fs.open(src_cpath, FS_O_RDONLY) {
-            Ok(h) => h,
-            Err(_) => {
-                self.record_audit(9, AuditVerdict::Error, b"shell:cp:not-found");
-                return copy_into(b"error: source file not found\n", out);
-            }
-        };
         let mut data_buf = alloc::vec![0u8; src_len];
         let read_n = self.fs.read(h_src, 0, &mut data_buf).unwrap_or(0);
         let _ = self.fs.close(h_src);
@@ -5213,9 +6354,16 @@ impl OsShell {
         }
         let h_dst = match self
             .fs
-            .open(dst_cpath, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC)
+            .open_as(dst_cpath, FS_O_RDWR | FS_O_CREATE | FS_O_TRUNC, &creds)
         {
             Ok(h) => h,
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:cp:perm-denied");
+                self.record_enterprise_audit(b"vfs:write", dst_cpath, AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (permission denied)\n", out);
+            }
             Err(_) => {
                 self.record_audit(9, AuditVerdict::Error, b"shell:cp:open-failed");
                 return copy_into(b"error: cannot open destination path for write\n", out);
@@ -5234,6 +6382,11 @@ impl OsShell {
             }
         };
         let _ = self.fs.close(h_dst);
+        self.metrics.vfs_reads = self.metrics.vfs_reads.wrapping_add(1);
+        self.metrics.vfs_writes = self.metrics.vfs_writes.wrapping_add(1);
+        if creds.uid != 0 || creds.gid != 0 {
+            self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+        }
         self.record_audit(9, AuditVerdict::Allowed, b"shell:cp");
         let mut pos = 0usize;
         pos += copy_into(b"copied ", &mut out[pos..]);
@@ -5245,22 +6398,19 @@ impl OsShell {
     }
 
     fn cmd_rm(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::VfsDelete,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        use crate::rbac::AuditOutcome;
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::VfsDelete,
+            b"vfs:delete",
+            b"rm",
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(10, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -5272,7 +6422,10 @@ impl OsShell {
         let mut norm_path = [0u8; cuttle_contracts::FS_PATH_MAX];
         let cpath = match check_writable_vfs_path(path, &mut norm_path) {
             WritablePathPolicy::Protected => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
                 self.record_audit(10, AuditVerdict::Denied, b"shell:rm:protected");
+                self.record_enterprise_audit(b"vfs:delete", path, AuditOutcome::Denied);
                 return copy_into(b"error: permission denied (immutable system file)\n", out);
             }
             WritablePathPolicy::Allowed(nlen) => &norm_path[..nlen],
@@ -5281,14 +6434,23 @@ impl OsShell {
                 return copy_into(b"error: cannot remove path\n", out);
             }
         };
-        match self.fs.unlink(cpath) {
+        let creds = self.active_caller_creds();
+        match self.fs.unlink_as(cpath, &creds) {
             Ok(()) => {
+                self.metrics.vfs_writes = self.metrics.vfs_writes.wrapping_add(1);
                 self.record_audit(10, AuditVerdict::Allowed, b"shell:rm");
                 let mut pos = 0usize;
                 pos += copy_into(b"removed ", &mut out[pos..]);
                 pos += copy_into(path, &mut out[pos..]);
                 pos += copy_into(b"\n", &mut out[pos..]);
                 pos
+            }
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(10, AuditVerdict::Denied, b"shell:rm:perm-denied");
+                self.record_enterprise_audit(b"vfs:delete", cpath, AuditOutcome::Denied);
+                copy_into(b"error: EACCES (permission denied)\n", out)
             }
             Err(_) => {
                 self.record_audit(10, AuditVerdict::Error, b"shell:rm:not-found");
@@ -5298,10 +6460,24 @@ impl OsShell {
     }
 
     fn cmd_stat(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::AuditOutcome;
+
         let path = strip_shell_quotes(arg);
         if path.is_empty() {
             self.record_audit(11, AuditVerdict::Error, b"shell:stat:no-arg");
             return copy_into(b"usage: stat <path>\n", out);
+        }
+        let creds = self.active_caller_creds();
+        let mut norm = [0u8; cuttle_contracts::FS_PATH_MAX];
+        if let Ok(nlen) = crate::vfs::normalise_path(path, &mut norm)
+            && bytes_eq(&norm[..nlen], crate::rbac::IDENTITY_VFS_PATH)
+            && !(creds.is_admin || creds.uid == 0)
+        {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(11, AuditVerdict::Denied, b"shell:stat:protected");
+            self.record_enterprise_audit(b"vfs:stat", &norm[..nlen], AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (permission denied)\n", out);
         }
         match self.fs.stat(path) {
             Ok(st) => {
@@ -5313,6 +6489,14 @@ impl OsShell {
                 pos += dec_u64(st.size, &mut out[pos..]);
                 pos += copy_into(b" mode=0x", &mut out[pos..]);
                 pos += dec_u64(st.mode as u64, &mut out[pos..]);
+                if let Some((uid, gid, perm)) = self.fs.path_meta(path) {
+                    pos += copy_into(b" perm=0", &mut out[pos..]);
+                    pos += fmt_octal_mode3(perm, &mut out[pos..]);
+                    pos += copy_into(b" uid=", &mut out[pos..]);
+                    pos += dec_u64(uid as u64, &mut out[pos..]);
+                    pos += copy_into(b" gid=", &mut out[pos..]);
+                    pos += dec_u64(gid as u64, &mut out[pos..]);
+                }
                 pos += copy_into(b"\n", &mut out[pos..]);
                 pos
             }
@@ -5357,22 +6541,16 @@ impl OsShell {
     }
 
     fn cmd_sync(&mut self, out: &mut [u8]) -> usize {
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::ShellExec,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::ShellExec,
+            b"shell:sync",
+            b"sync",
+            out,
+        ) {
+            return n;
         }
         if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(29, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -5418,17 +6596,16 @@ impl OsShell {
         } else {
             crate::svc_runtime::IpcOp::SqlMutate
         };
-        if self
-            .svc
-            .mediate_endpoint(op, false, true, &mut self.audit)
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sql disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            op,
+            if is_ro { b"sql:query" } else { b"sql:mutate" },
+            b"sql",
+            out,
+        ) {
+            return n;
         }
         if !is_ro && !self.durable_provisioned {
+            self.last_shell_http_status = 503;
             self.record_audit(31, AuditVerdict::Denied, b"shell:durable:unprovisioned");
             return copy_into(DURABLE_UNPROVISIONED_MSG, out);
         }
@@ -5446,15 +6623,13 @@ impl OsShell {
         } else {
             crate::svc_runtime::IpcOp::VaultRead
         };
-        if self
-            .svc
-            .mediate_endpoint(op, false, true, &mut self.audit)
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            op,
+            if is_write { b"vault:write" } else { b"vault:read" },
+            if sub.is_empty() { b"status" } else { sub },
+            out,
+        ) {
+            return n;
         }
         self.cmd_vault_inner(arg, out)
     }
@@ -5822,15 +6997,13 @@ impl OsShell {
         } else {
             crate::svc_runtime::IpcOp::GuardQuery
         };
-        if self
-            .svc
-            .mediate_endpoint(op, false, true, &mut self.audit)
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            op,
+            if is_ctrl { b"guard:control" } else { b"guard:query" },
+            if sub.is_empty() { b"status" } else { sub },
+            out,
+        ) {
+            return n;
         }
         self.cmd_guard_inner(arg, out)
     }
@@ -6003,15 +7176,13 @@ impl OsShell {
         } else {
             crate::svc_runtime::IpcOp::CronQuery
         };
-        if self
-            .svc
-            .mediate_endpoint(op, false, true, &mut self.audit)
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            op,
+            if is_ctrl { b"cron:control" } else { b"cron:query" },
+            if sub.is_empty() { b"list" } else { sub },
+            out,
+        ) {
+            return n;
         }
         self.cmd_cron_inner(arg, boots, out)
     }
@@ -6436,20 +7607,13 @@ impl OsShell {
             return pos;
         }
         if bytes_eq(sub, b"node") {
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::ShellExec,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                return copy_into(
-                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::ShellExec,
+                b"triad:node",
+                b"node",
+                out,
+            ) {
+                return n;
             }
             let Some(nid) = parse_u32_ascii(trim_ascii(rest)) else {
                 return copy_into(b"usage: triad node <0|1|2>\n", out);
@@ -6490,22 +7654,16 @@ impl OsShell {
             if sql.is_empty() || crate::sql::SqlDb::is_readonly_query(sql) {
                 return copy_into(b"usage: triad propose <mutating-sql>\n", out);
             }
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::SqlMutate,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                return copy_into(
-                    b"error: EACCES (svc-sql disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::SqlMutate,
+                b"triad:propose",
+                b"propose",
+                out,
+            ) {
+                return n;
             }
             if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
                 self.record_audit(34, AuditVerdict::Denied, b"shell:durable:unprovisioned");
                 return copy_into(DURABLE_UNPROVISIONED_MSG, out);
             }
@@ -6595,34 +7753,122 @@ impl OsShell {
         copy_into(b"usage: session [status | create <user> [nonce] | revoke <sid>]\n", out)
     }
 
-    fn cmd_audit(&self, out: &mut [u8]) -> usize {
-        let mut pos = 0usize;
-        pos += copy_into(b"audit_events=", &mut out[pos..]);
-        pos += dec_u64(self.audit.len() as u64, &mut out[pos..]);
-        pos += copy_into(b" watermark=", &mut out[pos..]);
-        pos += dec_u64(self.audit.high_watermark(), &mut out[pos..]);
-        pos += copy_into(b"\n", &mut out[pos..]);
-        for ev in self.audit.iter() {
-            pos += copy_into(b"  id=", &mut out[pos..]);
-            pos += dec_u64(ev.event_id, &mut out[pos..]);
-            pos += copy_into(b" pid=", &mut out[pos..]);
-            pos += dec_u64(ev.task_id as u64, &mut out[pos..]);
-            pos += copy_into(b" verdict=", &mut out[pos..]);
-            let vstr: &[u8] = match ev.verdict {
-                AuditVerdict::Allowed => b"Allowed",
-                AuditVerdict::Denied => b"Denied",
-                AuditVerdict::Error => b"Error",
-            };
-            pos += copy_into(vstr, &mut out[pos..]);
-            pos += copy_into(b" msg=", &mut out[pos..]);
-            let mut mlen = 0usize;
-            while mlen < ev.message.len() && ev.message[mlen] != 0 {
-                mlen += 1;
-            }
-            pos += copy_into(&ev.message[..mlen], &mut out[pos..]);
-            pos += copy_into(b"\n", &mut out[pos..]);
+    fn cmd_audit(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::{AuditOutcome, Role};
+        use crate::svc_runtime::{ServiceId, ServiceState};
+
+        let sh_idx = ServiceId::Shell.index();
+        if !self.svc.role.allows(ServiceId::Shell)
+            || self.svc.services[sh_idx].state == ServiceState::Unloaded
+        {
+            self.last_shell_http_status = 503;
+            self.svc.services[sh_idx].policy_denials =
+                self.svc.services[sh_idx].policy_denials.wrapping_add(1);
+            self.record_audit(13, AuditVerdict::Denied, b"shell:audit:role-disabled");
+            self.record_enterprise_audit(b"audit:read", b"audit", AuditOutcome::Denied);
+            return copy_into(
+                b"error: EACCES (svc-sh disabled by node role or policy)\n",
+                out,
+            );
         }
-        pos
+        match self.active_caller.role {
+            None => {
+                self.last_shell_http_status = 401;
+                self.metrics.auth_unauth_rejected = self.metrics.auth_unauth_rejected.wrapping_add(1);
+                self.record_audit(13, AuditVerdict::Denied, b"shell:audit:unauth");
+                self.record_enterprise_audit(b"audit:read", b"audit", AuditOutcome::AuthFailed);
+                return copy_into(b"error: EACCES (authentication required)\n", out);
+            }
+            Some(r) if !matches!(r, Role::Admin | Role::Auditor) => {
+                self.last_shell_http_status = 403;
+                self.metrics.rbac_denied = self.metrics.rbac_denied.wrapping_add(1);
+                self.record_audit(13, AuditVerdict::Denied, b"shell:audit:forbidden");
+                self.record_enterprise_audit(b"audit:read", b"audit", AuditOutcome::Denied);
+                return copy_into(b"error: EACCES (forbidden: insufficient role)\n", out);
+            }
+            Some(_) => {}
+        }
+
+        let trimmed = trim_ascii(arg);
+        if trimmed.is_empty() {
+            self.record_audit(13, AuditVerdict::Allowed, b"shell:audit");
+            let mut pos = 0usize;
+            pos += copy_into(b"audit_events=", &mut out[pos..]);
+            pos += dec_u64(self.audit.len() as u64, &mut out[pos..]);
+            pos += copy_into(b" watermark=", &mut out[pos..]);
+            pos += dec_u64(self.audit.high_watermark(), &mut out[pos..]);
+            pos += copy_into(b"\n", &mut out[pos..]);
+            for ev in self.audit.iter() {
+                pos += copy_into(b"  id=", &mut out[pos..]);
+                pos += dec_u64(ev.event_id, &mut out[pos..]);
+                pos += copy_into(b" pid=", &mut out[pos..]);
+                pos += dec_u64(ev.task_id as u64, &mut out[pos..]);
+                pos += copy_into(b" verdict=", &mut out[pos..]);
+                let vstr: &[u8] = match ev.verdict {
+                    AuditVerdict::Allowed => b"Allowed",
+                    AuditVerdict::Denied => b"Denied",
+                    AuditVerdict::Error => b"Error",
+                };
+                pos += copy_into(vstr, &mut out[pos..]);
+                pos += copy_into(b" msg=", &mut out[pos..]);
+                let mut mlen = 0usize;
+                while mlen < ev.message.len() && ev.message[mlen] != 0 {
+                    mlen += 1;
+                }
+                pos += copy_into(&ev.message[..mlen], &mut out[pos..]);
+                pos += copy_into(b"\n", &mut out[pos..]);
+            }
+            return pos;
+        }
+
+        let (sub, extra) = split_first_word(trimmed);
+        if !extra.is_empty() {
+            self.last_shell_http_status = 400;
+            self.record_audit(13, AuditVerdict::Error, b"shell:audit:bad-arg");
+            return copy_into(b"usage: audit [verify | enterprise]\n", out);
+        }
+        if bytes_eq(sub, b"verify") {
+            self.record_audit(13, AuditVerdict::Allowed, b"shell:audit:verify");
+            self.record_enterprise_audit(b"audit:verify", b"audit", AuditOutcome::Allowed);
+            return match self.enterprise_audit.verify_chain() {
+                Ok(total) => {
+                    let mut pos = 0usize;
+                    pos += copy_into(b"audit: verify=ok entries=", &mut out[pos..]);
+                    pos += dec_u64(self.enterprise_audit.len() as u64, &mut out[pos..]);
+                    pos += copy_into(b" total=", &mut out[pos..]);
+                    pos += dec_u64(total, &mut out[pos..]);
+                    pos += copy_into(b" head=", &mut out[pos..]);
+                    pos += hex_bytes(&self.enterprise_audit.head_hash()[..8], &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(bad_seq) => {
+                    self.last_shell_http_status = 500;
+                    let mut pos = 0usize;
+                    pos += copy_into(b"audit: verify=CORRUPT offending_seq=", &mut out[pos..]);
+                    pos += dec_u64(bad_seq, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+            };
+        }
+        if bytes_eq(sub, b"enterprise") {
+            self.record_audit(13, AuditVerdict::Allowed, b"shell:audit:enterprise");
+            self.record_enterprise_audit(b"audit:read", b"enterprise", AuditOutcome::Allowed);
+            return match self.enterprise_audit.format_entries(out) {
+                Ok(n) => n,
+                Err(_) => {
+                    self.last_shell_http_status = 507;
+                    copy_into(
+                        b"error: ENOBUFS (audit output exceeds response buffer)\n",
+                        out,
+                    )
+                }
+            };
+        }
+        self.last_shell_http_status = 400;
+        self.record_audit(13, AuditVerdict::Error, b"shell:audit:bad-arg");
+        copy_into(b"usage: audit [verify | enterprise]\n", out)
     }
 
     #[inline(never)]
@@ -6634,20 +7880,13 @@ impl OsShell {
         }
 
         // Gate user ELF execution through `svc-sh` (`IpcOp::UserElfExec`).
-        if self
-            .svc
-            .mediate_endpoint(
-                crate::svc_runtime::IpcOp::UserElfExec,
-                false,
-                true,
-                &mut self.audit,
-            )
-            .is_err()
-        {
-            return copy_into(
-                b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                out,
-            );
+        if let Err(n) = self.check_shell_service_op(
+            crate::svc_runtime::IpcOp::UserElfExec,
+            b"elf:exec",
+            path,
+            out,
+        ) {
+            return n;
         }
 
         // Materialize built-in user-space ELF64 programs (/bin/fib, /bin/sum) on demand.
@@ -6919,22 +8158,16 @@ impl OsShell {
             return pos;
         }
         if bytes_eq(sub, b"enroll") {
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::ShellExec,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                return copy_into(
-                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::ShellExec,
+                b"ima:enroll",
+                b"enroll",
+                out,
+            ) {
+                return n;
             }
             if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
                 self.record_audit(24, AuditVerdict::Denied, b"shell:durable:unprovisioned");
                 return copy_into(DURABLE_UNPROVISIONED_MSG, out);
             }
@@ -7028,22 +8261,16 @@ impl OsShell {
             || bytes_eq(sub, b"drop")
             || bytes_eq(sub, b"allow")
         {
-            if self
-                .svc
-                .mediate_endpoint(
-                    crate::svc_runtime::IpcOp::ShellExec,
-                    false,
-                    true,
-                    &mut self.audit,
-                )
-                .is_err()
-            {
-                return copy_into(
-                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
-                    out,
-                );
+            if let Err(n) = self.check_shell_service_op(
+                crate::svc_runtime::IpcOp::ShellExec,
+                b"fw:mutate",
+                sub,
+                out,
+            ) {
+                return n;
             }
             if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
                 self.record_audit(25, AuditVerdict::Denied, b"shell:durable:unprovisioned");
                 return copy_into(DURABLE_UNPROVISIONED_MSG, out);
             }
@@ -7106,6 +8333,1244 @@ impl OsShell {
         }
         self.record_audit(25, AuditVerdict::Error, b"shell:fw:bad-arg");
         copy_into(b"usage: fw [status | block <ip/prefix> | allow <ip/prefix> | clear]\n", out)
+    }
+
+    fn check_shell_service_op(
+        &mut self,
+        op: crate::svc_runtime::IpcOp,
+        action: &[u8],
+        resource: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), usize> {
+        self.check_shell_cmd_auth(op, &[], action, resource, out)
+    }
+
+    fn check_shell_cmd_auth(
+        &mut self,
+        op: crate::svc_runtime::IpcOp,
+        allow_roles: &[crate::rbac::Role],
+        action: &[u8],
+        resource: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), usize> {
+        use crate::rbac::AuditOutcome;
+        use crate::svc_runtime::{ServiceError, ServiceId};
+
+        let role = self.active_caller.role;
+        let session_verified = role.is_some();
+        match self.svc.mediate_endpoint_with_role(
+            op,
+            role,
+            false,
+            session_verified,
+            &mut self.audit,
+        ) {
+            Ok(_) => {}
+            Err(ServiceError::RoleDisabled) => {
+                self.last_shell_http_status = 503;
+                self.record_enterprise_audit(action, resource, AuditOutcome::Denied);
+                let msg = match op.target_service() {
+                    ServiceId::Sql => b"error: EACCES (svc-sql disabled by node role or policy)\n" as &[u8],
+                    ServiceId::Http => b"error: EACCES (svc-http disabled by node role or policy)\n",
+                    ServiceId::Shell => b"error: EACCES (svc-sh disabled by node role or policy)\n",
+                };
+                return Err(copy_into(msg, out));
+            }
+            Err(ServiceError::Unauthenticated) => {
+                self.last_shell_http_status = 401;
+                self.metrics.auth_unauth_rejected = self.metrics.auth_unauth_rejected.wrapping_add(1);
+                self.record_enterprise_audit(action, resource, AuditOutcome::AuthFailed);
+                return Err(copy_into(b"error: EACCES (authentication required)\n", out));
+            }
+            Err(ServiceError::Forbidden) => {
+                self.last_shell_http_status = 403;
+                self.metrics.rbac_denied = self.metrics.rbac_denied.wrapping_add(1);
+                self.record_enterprise_audit(action, resource, AuditOutcome::Denied);
+                return Err(copy_into(b"error: EACCES (forbidden: insufficient role)\n", out));
+            }
+            Err(_) => {
+                self.last_shell_http_status = 403;
+                self.record_enterprise_audit(action, resource, AuditOutcome::Denied);
+                return Err(copy_into(
+                    b"error: EACCES (svc-sh disabled by node role or policy)\n",
+                    out,
+                ));
+            }
+        }
+        if !allow_roles.is_empty() {
+            match role {
+                None => {
+                    self.last_shell_http_status = 401;
+                    self.metrics.auth_unauth_rejected = self.metrics.auth_unauth_rejected.wrapping_add(1);
+                    self.record_enterprise_audit(action, resource, AuditOutcome::AuthFailed);
+                    return Err(copy_into(b"error: EACCES (authentication required)\n", out));
+                }
+                Some(r) if !allow_roles.contains(&r) => {
+                    self.last_shell_http_status = 403;
+                    self.metrics.rbac_denied = self.metrics.rbac_denied.wrapping_add(1);
+                    self.record_enterprise_audit(action, resource, AuditOutcome::Denied);
+                    return Err(copy_into(
+                        b"error: EACCES (forbidden: insufficient role)\n",
+                        out,
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn cmd_user(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::Role;
+        let (sub, _) = split_first_word(trim_ascii(arg));
+        if let Err(n) = self.check_shell_cmd_auth(
+            crate::svc_runtime::IpcOp::UserAdmin,
+            &[Role::Admin],
+            b"user:admin",
+            if sub.is_empty() { b"user" } else { sub },
+            out,
+        ) {
+            return n;
+        }
+        self.cmd_user_inner(arg, out)
+    }
+
+    #[inline(never)]
+    fn cmd_user_inner(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::{
+            AuditOutcome, RbacError, Role, MAX_PASSWORD_LEN, MAX_USERS, PBKDF2_DEFAULT_ITERS,
+            PBKDF2_SALT_LEN,
+        };
+
+        let trimmed = trim_ascii(arg);
+        if trimmed.is_empty() {
+            self.last_shell_http_status = 400;
+            self.record_audit(38, AuditVerdict::Error, b"shell:user:bad-arg");
+            return copy_into(
+                b"usage: user <add|del|passwd|key-rotate|enable|disable|unlock|revoke|list>\n",
+                out,
+            );
+        }
+        let (sub, rest) = split_first_word(trimmed);
+
+        if bytes_eq(sub, b"list") {
+            if !rest.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: user list\n", out);
+            }
+            self.record_audit(38, AuditVerdict::Allowed, b"shell:user:list");
+            self.record_enterprise_audit(b"user:list", b"users", AuditOutcome::Allowed);
+            let mut pos = 0usize;
+            pos += copy_into(b"users: count=", &mut out[pos..]);
+            pos += dec_u64(self.users.user_count() as u64, &mut out[pos..]);
+            pos += copy_into(b"/", &mut out[pos..]);
+            pos += dec_u64(MAX_USERS as u64, &mut out[pos..]);
+            pos += copy_into(b"\n", &mut out[pos..]);
+            let users = self.users.users();
+            let mut i = 0usize;
+            while i < MAX_USERS {
+                let u = &users[i];
+                if u.used {
+                    pos += copy_into(b"  uid=", &mut out[pos..]);
+                    pos += dec_u64(u.uid as u64, &mut out[pos..]);
+                    pos += copy_into(b" gid=", &mut out[pos..]);
+                    pos += dec_u64(u.gid as u64, &mut out[pos..]);
+                    pos += copy_into(b" user=", &mut out[pos..]);
+                    pos += copy_into(u.name_bytes(), &mut out[pos..]);
+                    pos += copy_into(b" role=", &mut out[pos..]);
+                    pos += copy_into(u.role.as_bytes(), &mut out[pos..]);
+                    pos += copy_into(
+                        if u.enabled {
+                            b" enabled=true"
+                        } else {
+                            b" enabled=false"
+                        },
+                        &mut out[pos..],
+                    );
+                    pos += copy_into(
+                        if u.locked_until_tick != 0 {
+                            b" locked=true"
+                        } else {
+                            b" locked=false"
+                        },
+                        &mut out[pos..],
+                    );
+                    pos += copy_into(
+                        if u.has_password {
+                            b" pw=true"
+                        } else {
+                            b" pw=false"
+                        },
+                        &mut out[pos..],
+                    );
+                    pos += copy_into(
+                        if u.has_api_key {
+                            b" key=true"
+                        } else {
+                            b" key=false"
+                        },
+                        &mut out[pos..],
+                    );
+                    pos += copy_into(b" key_gen=", &mut out[pos..]);
+                    pos += dec_u64(u.key_gen as u64, &mut out[pos..]);
+                    pos += copy_into(b" rev=", &mut out[pos..]);
+                    pos += dec_u64(u.session_revocation_gen as u64, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                }
+                i += 1;
+            }
+            return pos;
+        }
+
+        // All remaining `user` subcommands mutate identity state and require durable provisioning.
+        if bytes_eq(sub, b"add")
+            || bytes_eq(sub, b"del")
+            || bytes_eq(sub, b"passwd")
+            || bytes_eq(sub, b"key-rotate")
+            || bytes_eq(sub, b"enable")
+            || bytes_eq(sub, b"disable")
+            || bytes_eq(sub, b"unlock")
+            || bytes_eq(sub, b"revoke")
+        {
+            if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
+                self.record_audit(38, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                self.record_enterprise_audit(b"user:admin", sub, AuditOutcome::Denied);
+                return copy_into(DURABLE_UNPROVISIONED_MSG, out);
+            }
+        } else {
+            self.last_shell_http_status = 400;
+            self.record_audit(38, AuditVerdict::Error, b"shell:user:bad-arg");
+            return copy_into(
+                b"usage: user <add|del|passwd|key-rotate|enable|disable|unlock|revoke|list>\n",
+                out,
+            );
+        }
+
+        if bytes_eq(sub, b"add") {
+            let (name, r1) = split_first_word(rest);
+            let (role_tok, r2) = split_first_word(r1);
+            let (gid_tok, extra) = split_first_word(r2);
+            if name.is_empty() || role_tok.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: user add <name> <role> [gid]\n", out);
+            }
+            let Some(role) = Role::from_bytes(role_tok) else {
+                self.last_shell_http_status = 400;
+                return copy_into(
+                    b"error: EINVAL (role must be admin|operator|auditor|readonly|service)\n",
+                    out,
+                );
+            };
+            let gid = if gid_tok.is_empty() {
+                0u16
+            } else {
+                let Some(g) = parse_u16_ascii(gid_tok) else {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid numeric gid)\n", out);
+                };
+                g
+            };
+            return match self.users.add_user(None, name, gid, role) {
+                Ok(uid) => {
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.last_shell_http_status = 201;
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:user:add");
+                    self.record_enterprise_audit(b"user:add", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"user: added uid=", &mut out[pos..]);
+                    pos += dec_u64(uid as u64, &mut out[pos..]);
+                    pos += copy_into(b" gid=", &mut out[pos..]);
+                    pos += dec_u64(gid as u64, &mut out[pos..]);
+                    pos += copy_into(b" name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b" role=", &mut out[pos..]);
+                    pos += copy_into(role.as_bytes(), &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::AlreadyExists) => {
+                    self.last_shell_http_status = 409;
+                    self.record_enterprise_audit(b"user:add", name, AuditOutcome::Error);
+                    copy_into(b"error: EEXIST (user already exists)\n", out)
+                }
+                Err(RbacError::TableFull) => {
+                    self.last_shell_http_status = 507;
+                    self.record_enterprise_audit(b"user:add", name, AuditOutcome::Error);
+                    copy_into(b"error: ENOSPC (user table full)\n", out)
+                }
+                Err(RbacError::NameTooLong) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: ENAMETOOLONG (username exceeds 16 bytes)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (invalid username)\n", out)
+                }
+            };
+        }
+
+        if bytes_eq(sub, b"del") {
+            let (name, extra) = split_first_word(rest);
+            if name.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: user del <name>\n", out);
+            }
+            return match self.users.delete_user(name) {
+                Ok(()) => {
+                    self.purge_revoked_sessions();
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:user:del");
+                    self.record_enterprise_audit(b"user:del", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"user: deleted name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::ProtectedBootstrap) => {
+                    self.last_shell_http_status = 403;
+                    self.record_enterprise_audit(b"user:del", name, AuditOutcome::Denied);
+                    copy_into(b"error: EPERM (cannot delete bootstrap admin)\n", out)
+                }
+                Err(RbacError::NotFound) => {
+                    self.last_shell_http_status = 404;
+                    copy_into(b"error: ENOENT (user not found)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (invalid user delete request)\n", out)
+                }
+            };
+        }
+
+        if bytes_eq(sub, b"passwd") {
+            let (name, r1) = split_first_word(rest);
+            let (password, r2) = split_first_word(r1);
+            let (iters_tok, extra) = split_first_word(r2);
+            if name.is_empty() || password.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: user passwd <name> <password> [iters]\n", out);
+            }
+            if password.len() > MAX_PASSWORD_LEN {
+                self.last_shell_http_status = 400;
+                return copy_into(b"error: EINVAL (password exceeds 128 bytes)\n", out);
+            }
+            let iters = if iters_tok.is_empty() {
+                PBKDF2_DEFAULT_ITERS
+            } else {
+                let Some(v) = parse_u32_ascii(iters_tok) else {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid iteration count)\n", out);
+                };
+                v
+            };
+            let mut salt_dig = [0u8; DURABLE_DIGEST_LEN];
+            let mut hasher = Sha256::new();
+            hasher.update(b"cuttle-pbkdf2-salt-v1:");
+            hasher.update(self.seal_key);
+            hasher.update(self.boot_gen.to_le_bytes());
+            hasher.update(self.cmd_seq.to_le_bytes());
+            hasher.update(self.identity_dirty_seq.to_le_bytes());
+            hasher.update(self.vault_entropy_pool.to_le_bytes());
+            hasher.update((password.len() as u64).to_le_bytes());
+            hasher.update(name);
+            salt_dig.copy_from_slice(&hasher.finalize());
+            let mut salt = [0u8; PBKDF2_SALT_LEN];
+            salt.copy_from_slice(&salt_dig[..PBKDF2_SALT_LEN]);
+            zeroize_secret_bytes(&mut salt_dig);
+
+            let res = self.users.set_password(name, password, salt, iters);
+            zeroize_secret_bytes(&mut salt);
+            return match res {
+                Ok(()) => {
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.mix_vault_entropy(self.identity_dirty_seq ^ (iters as u64));
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:user:passwd");
+                    self.record_enterprise_audit(b"user:passwd", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"user: password updated name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b" iters=", &mut out[pos..]);
+                    pos += dec_u64(iters as u64, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::NotFound) => {
+                    self.last_shell_http_status = 404;
+                    copy_into(b"error: ENOENT (user not found)\n", out)
+                }
+                Err(RbacError::InvalidIterations) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (iterations must be 1000..=100000)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (invalid password)\n", out)
+                }
+            };
+        }
+
+        if bytes_eq(sub, b"key-rotate") {
+            let (name, r1) = split_first_word(rest);
+            let (hex_tok, extra) = split_first_word(r1);
+            if name.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: user key-rotate <name> [hex64]\n", out);
+            }
+            let mut new_key = [0u8; crate::rbac::API_KEY_LEN];
+            if !hex_tok.is_empty() {
+                if hex_tok.len() != 64
+                    || decode_hex_slice(hex_tok, &mut new_key) != Some(32)
+                    || !is_seal_key_set(&new_key)
+                {
+                    zeroize_secret_bytes(&mut new_key);
+                    self.last_shell_http_status = 400;
+                    return copy_into(
+                        b"error: EINVAL (expected 64-hex non-zero 256-bit key)\n",
+                        out,
+                    );
+                }
+            } else {
+                let mut hasher = Sha256::new();
+                hasher.update(b"cuttle-user-key-rotate-v1:");
+                hasher.update(self.seal_key);
+                hasher.update(self.attest_key);
+                hasher.update(self.boot_gen.to_le_bytes());
+                hasher.update(self.cmd_seq.to_le_bytes());
+                hasher.update(self.identity_dirty_seq.to_le_bytes());
+                hasher.update(self.vault_entropy_pool.to_le_bytes());
+                hasher.update(name);
+                new_key.copy_from_slice(&hasher.finalize());
+                if !is_seal_key_set(&new_key) {
+                    new_key[0] = 1;
+                }
+            }
+            let res = self.users.rotate_api_key(name, new_key);
+            return match res {
+                Ok(kgen) => {
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.mix_vault_entropy(self.identity_dirty_seq ^ (kgen as u64));
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:user:key-rotate");
+                    self.record_enterprise_audit(b"user:key-rotate", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"user: key-rotated name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b" key_gen=", &mut out[pos..]);
+                    pos += dec_u64(kgen as u64, &mut out[pos..]);
+                    pos += copy_into(b" key=", &mut out[pos..]);
+                    pos += hex_bytes(&new_key, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    zeroize_secret_bytes(&mut new_key);
+                    pos
+                }
+                Err(RbacError::NotFound) => {
+                    zeroize_secret_bytes(&mut new_key);
+                    self.last_shell_http_status = 404;
+                    copy_into(b"error: ENOENT (user not found)\n", out)
+                }
+                Err(_) => {
+                    zeroize_secret_bytes(&mut new_key);
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (invalid key material)\n", out)
+                }
+            };
+        }
+
+        if bytes_eq(sub, b"enable") || bytes_eq(sub, b"disable") {
+            let enable = bytes_eq(sub, b"enable");
+            let (name, extra) = split_first_word(rest);
+            if name.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(
+                    if enable {
+                        b"usage: user enable <name>\n"
+                    } else {
+                        b"usage: user disable <name>\n"
+                    },
+                    out,
+                );
+            }
+            return match self.users.set_enabled(name, enable) {
+                Ok(()) => {
+                    if !enable {
+                        self.purge_revoked_sessions();
+                    }
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.record_audit(
+                        38,
+                        AuditVerdict::Allowed,
+                        if enable {
+                            b"shell:user:enable"
+                        } else {
+                            b"shell:user:disable"
+                        },
+                    );
+                    self.record_enterprise_audit(
+                        if enable {
+                            b"user:enable"
+                        } else {
+                            b"user:disable"
+                        },
+                        name,
+                        AuditOutcome::Allowed,
+                    );
+                    let mut pos = 0usize;
+                    pos += copy_into(
+                        if enable {
+                            b"user: enabled name="
+                        } else {
+                            b"user: disabled name="
+                        },
+                        &mut out[pos..],
+                    );
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::ProtectedBootstrap) => {
+                    self.last_shell_http_status = 403;
+                    self.record_enterprise_audit(b"user:disable", name, AuditOutcome::Denied);
+                    copy_into(b"error: EPERM (cannot disable bootstrap admin)\n", out)
+                }
+                Err(RbacError::NotFound) => {
+                    self.last_shell_http_status = 404;
+                    copy_into(b"error: ENOENT (user not found)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (user update failed)\n", out)
+                }
+            };
+        }
+
+        if bytes_eq(sub, b"unlock") {
+            let (name, extra) = split_first_word(rest);
+            if name.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: user unlock <name>\n", out);
+            }
+            return match self.users.unlock_user(name) {
+                Ok(()) => {
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:user:unlock");
+                    self.record_enterprise_audit(b"user:unlock", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"user: unlocked name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::NotFound) => {
+                    self.last_shell_http_status = 404;
+                    copy_into(b"error: ENOENT (user not found)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (user unlock failed)\n", out)
+                }
+            };
+        }
+
+        // `user revoke <name>`
+        let (name, extra) = split_first_word(rest);
+        if name.is_empty() || !extra.is_empty() {
+            self.last_shell_http_status = 400;
+            return copy_into(b"usage: user revoke <name>\n", out);
+        }
+        match self.users.revoke_user_sessions(name) {
+            Ok(rev_gen) => {
+                self.purge_revoked_sessions();
+                self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                self.record_audit(38, AuditVerdict::Allowed, b"shell:user:revoke");
+                self.record_enterprise_audit(b"user:revoke", name, AuditOutcome::Allowed);
+                let mut pos = 0usize;
+                pos += copy_into(b"user: sessions revoked name=", &mut out[pos..]);
+                pos += copy_into(name, &mut out[pos..]);
+                pos += copy_into(b" rev_gen=", &mut out[pos..]);
+                pos += dec_u64(rev_gen as u64, &mut out[pos..]);
+                pos += copy_into(b"\n", &mut out[pos..]);
+                pos
+            }
+            Err(RbacError::NotFound) => {
+                self.last_shell_http_status = 404;
+                copy_into(b"error: ENOENT (user not found)\n", out)
+            }
+            Err(_) => {
+                self.last_shell_http_status = 400;
+                copy_into(b"error: EINVAL (user revoke failed)\n", out)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_group(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::Role;
+        let (sub, _) = split_first_word(trim_ascii(arg));
+        if let Err(n) = self.check_shell_cmd_auth(
+            crate::svc_runtime::IpcOp::UserAdmin,
+            &[Role::Admin],
+            b"group:admin",
+            if sub.is_empty() { b"group" } else { sub },
+            out,
+        ) {
+            return n;
+        }
+        self.cmd_group_inner(arg, out)
+    }
+
+    #[inline(never)]
+    fn cmd_group_inner(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::{AuditOutcome, RbacError, MAX_GROUPS};
+
+        let trimmed = trim_ascii(arg);
+        if trimmed.is_empty() {
+            self.last_shell_http_status = 400;
+            self.record_audit(38, AuditVerdict::Error, b"shell:group:bad-arg");
+            return copy_into(b"usage: group <add|del|addmember|list>\n", out);
+        }
+        let (sub, rest) = split_first_word(trimmed);
+
+        if bytes_eq(sub, b"list") {
+            if !rest.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: group list\n", out);
+            }
+            self.record_audit(38, AuditVerdict::Allowed, b"shell:group:list");
+            self.record_enterprise_audit(b"group:list", b"groups", AuditOutcome::Allowed);
+            let mut pos = 0usize;
+            pos += copy_into(b"groups: count=", &mut out[pos..]);
+            pos += dec_u64(self.users.group_count() as u64, &mut out[pos..]);
+            pos += copy_into(b"/", &mut out[pos..]);
+            pos += dec_u64(MAX_GROUPS as u64, &mut out[pos..]);
+            pos += copy_into(b"\n", &mut out[pos..]);
+            let groups = self.users.groups();
+            let mut i = 0usize;
+            while i < MAX_GROUPS {
+                let g = &groups[i];
+                if g.used {
+                    pos += copy_into(b"  gid=", &mut out[pos..]);
+                    pos += dec_u64(g.gid as u64, &mut out[pos..]);
+                    pos += copy_into(b" name=", &mut out[pos..]);
+                    pos += copy_into(g.name_bytes(), &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                }
+                i += 1;
+            }
+            return pos;
+        }
+
+        if bytes_eq(sub, b"add") || bytes_eq(sub, b"del") || bytes_eq(sub, b"addmember") {
+            if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
+                self.record_audit(38, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                self.record_enterprise_audit(b"group:admin", sub, AuditOutcome::Denied);
+                return copy_into(DURABLE_UNPROVISIONED_MSG, out);
+            }
+        } else {
+            self.last_shell_http_status = 400;
+            self.record_audit(38, AuditVerdict::Error, b"shell:group:bad-arg");
+            return copy_into(b"usage: group <add|del|addmember|list>\n", out);
+        }
+
+        if bytes_eq(sub, b"add") {
+            let (name, r1) = split_first_word(rest);
+            let (gid_tok, extra) = split_first_word(r1);
+            if name.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: group add <name> [gid]\n", out);
+            }
+            let gid_opt = if gid_tok.is_empty() {
+                None
+            } else {
+                let Some(g) = parse_u16_ascii(gid_tok) else {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid numeric gid)\n", out);
+                };
+                Some(g)
+            };
+            return match self.users.add_group(gid_opt, name) {
+                Ok(gid) => {
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.last_shell_http_status = 201;
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:group:add");
+                    self.record_enterprise_audit(b"group:add", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"group: added gid=", &mut out[pos..]);
+                    pos += dec_u64(gid as u64, &mut out[pos..]);
+                    pos += copy_into(b" name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::AlreadyExists) => {
+                    self.last_shell_http_status = 409;
+                    copy_into(b"error: EEXIST (group already exists)\n", out)
+                }
+                Err(RbacError::TableFull) => {
+                    self.last_shell_http_status = 507;
+                    copy_into(b"error: ENOSPC (group table full)\n", out)
+                }
+                Err(RbacError::NameTooLong) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: ENAMETOOLONG (group name exceeds 16 bytes)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (invalid group name)\n", out)
+                }
+            };
+        }
+
+        if bytes_eq(sub, b"del") {
+            let (name, extra) = split_first_word(rest);
+            if name.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: group del <name>\n", out);
+            }
+            return match self.users.delete_group(name) {
+                Ok(()) => {
+                    self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                    self.record_audit(38, AuditVerdict::Allowed, b"shell:group:del");
+                    self.record_enterprise_audit(b"group:del", name, AuditOutcome::Allowed);
+                    let mut pos = 0usize;
+                    pos += copy_into(b"group: deleted name=", &mut out[pos..]);
+                    pos += copy_into(name, &mut out[pos..]);
+                    pos += copy_into(b"\n", &mut out[pos..]);
+                    pos
+                }
+                Err(RbacError::ProtectedBootstrap) => {
+                    self.last_shell_http_status = 403;
+                    copy_into(b"error: EPERM (cannot delete bootstrap group)\n", out)
+                }
+                Err(RbacError::NotFound) => {
+                    self.last_shell_http_status = 404;
+                    copy_into(b"error: ENOENT (group not found)\n", out)
+                }
+                Err(_) => {
+                    self.last_shell_http_status = 400;
+                    copy_into(b"error: EINVAL (group delete failed)\n", out)
+                }
+            };
+        }
+
+        // `group addmember <group_or_gid> <user>`
+        let (grp_tok, r1) = split_first_word(rest);
+        let (user_tok, extra) = split_first_word(r1);
+        if grp_tok.is_empty() || user_tok.is_empty() || !extra.is_empty() {
+            self.last_shell_http_status = 400;
+            return copy_into(b"usage: group addmember <group|gid> <user>\n", out);
+        }
+        let gid = if let Some(g) = parse_u16_ascii(grp_tok) {
+            g
+        } else if let Some(rec) = self.users.find_group_by_name(grp_tok) {
+            rec.gid
+        } else {
+            self.last_shell_http_status = 404;
+            return copy_into(b"error: ENOENT (group not found)\n", out);
+        };
+        match self.users.add_user_to_group(user_tok, gid) {
+            Ok(()) => {
+                self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                self.record_audit(38, AuditVerdict::Allowed, b"shell:group:addmember");
+                self.record_enterprise_audit(b"group:addmember", user_tok, AuditOutcome::Allowed);
+                let mut pos = 0usize;
+                pos += copy_into(b"group: added member user=", &mut out[pos..]);
+                pos += copy_into(user_tok, &mut out[pos..]);
+                pos += copy_into(b" gid=", &mut out[pos..]);
+                pos += dec_u64(gid as u64, &mut out[pos..]);
+                pos += copy_into(b"\n", &mut out[pos..]);
+                pos
+            }
+            Err(RbacError::NotFound) => {
+                self.last_shell_http_status = 404;
+                copy_into(b"error: ENOENT (user or group not found)\n", out)
+            }
+            Err(RbacError::TableFull) => {
+                self.last_shell_http_status = 507;
+                copy_into(b"error: ENOSPC (user supplementary group limit reached)\n", out)
+            }
+            Err(_) => {
+                self.last_shell_http_status = 400;
+                copy_into(b"error: EINVAL (invalid group membership request)\n", out)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_chmod(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::{AuditOutcome, Role, IDENTITY_VFS_PATH};
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_cmd_auth(
+            crate::svc_runtime::IpcOp::VfsWrite,
+            &[Role::Admin, Role::Operator, Role::Service],
+            b"vfs:chmod",
+            b"chmod",
+            out,
+        ) {
+            return n;
+        }
+        if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
+            self.record_audit(9, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+            return copy_into(DURABLE_UNPROVISIONED_MSG, out);
+        }
+        let trimmed = trim_ascii(arg);
+        let (mode_tok, rest) = split_first_word(trimmed);
+        let (path_raw, extra) = split_shell_path(rest);
+        if mode_tok.is_empty() || path_raw.is_empty() || !trim_ascii(extra).is_empty() {
+            self.last_shell_http_status = 400;
+            self.record_audit(9, AuditVerdict::Error, b"shell:chmod:bad-args");
+            return copy_into(b"usage: chmod <octal:000..=777> <path>\n", out);
+        }
+        let Some(mode) = parse_octal_mode_strict(mode_tok) else {
+            self.last_shell_http_status = 400;
+            self.record_audit(9, AuditVerdict::Error, b"shell:chmod:bad-mode");
+            return copy_into(b"error: EINVAL (mode must be octal 000..=777)\n", out);
+        };
+        let mut norm = [0u8; cuttle_contracts::FS_PATH_MAX];
+        let Ok(nlen) = crate::vfs::normalise_path(path_raw, &mut norm) else {
+            self.last_shell_http_status = 400;
+            return copy_into(b"error: EINVAL (invalid path)\n", out);
+        };
+        let cpath = &norm[..nlen];
+        if bytes_eq(cpath, IDENTITY_VFS_PATH) {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(9, AuditVerdict::Denied, b"shell:chmod:protected");
+            self.record_enterprise_audit(b"vfs:chmod", cpath, AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (protected identity store)\n", out);
+        }
+        let creds = self.active_caller_creds();
+        match self.fs.chmod(cpath, mode, &creds) {
+            Ok(()) => {
+                self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Allowed, b"shell:chmod");
+                self.record_enterprise_audit(b"vfs:chmod", cpath, AuditOutcome::Allowed);
+                let mut pos = 0usize;
+                pos += copy_into(b"chmod: path=", &mut out[pos..]);
+                pos += copy_into(cpath, &mut out[pos..]);
+                pos += copy_into(b" mode=0", &mut out[pos..]);
+                pos += fmt_octal_mode3(mode, &mut out[pos..]);
+                pos += copy_into(b"\n", &mut out[pos..]);
+                pos
+            }
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:chmod:perm-denied");
+                self.record_enterprise_audit(b"vfs:chmod", cpath, AuditOutcome::Denied);
+                copy_into(b"error: EACCES (permission denied)\n", out)
+            }
+            Err(VfsPermError::Fs(cuttle_contracts::FsError::NotFound)) => {
+                self.last_shell_http_status = 404;
+                copy_into(b"error: ENOENT (path not found)\n", out)
+            }
+            Err(_) => {
+                self.last_shell_http_status = 400;
+                copy_into(b"error: EINVAL (chmod failed)\n", out)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_chown(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::{AuditOutcome, Role, IDENTITY_VFS_PATH};
+        use crate::vfs::VfsPermError;
+
+        if let Err(n) = self.check_shell_cmd_auth(
+            crate::svc_runtime::IpcOp::UserAdmin,
+            &[Role::Admin],
+            b"vfs:chown",
+            b"chown",
+            out,
+        ) {
+            return n;
+        }
+        if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
+            self.record_audit(9, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+            return copy_into(DURABLE_UNPROVISIONED_MSG, out);
+        }
+        let trimmed = trim_ascii(arg);
+        let (owner_tok, rest) = split_first_word(trimmed);
+        let (path_raw, extra) = split_shell_path(rest);
+        if owner_tok.is_empty() || path_raw.is_empty() || !trim_ascii(extra).is_empty() {
+            self.last_shell_http_status = 400;
+            self.record_audit(9, AuditVerdict::Error, b"shell:chown:bad-args");
+            return copy_into(b"usage: chown <uid>[:<gid>] <path>\n", out);
+        }
+        let mut colon_pos: Option<usize> = None;
+        let mut k = 0usize;
+        while k < owner_tok.len() {
+            if owner_tok[k] == b':' {
+                if colon_pos.is_some() {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid uid:gid specifier)\n", out);
+                }
+                colon_pos = Some(k);
+            }
+            k += 1;
+        }
+        let (uid, gid_opt) = match colon_pos {
+            Some(c) => {
+                let Some(u) = parse_u16_ascii(&owner_tok[..c]) else {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid uid)\n", out);
+                };
+                let Some(g) = parse_u16_ascii(&owner_tok[c + 1..]) else {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid gid)\n", out);
+                };
+                (u, Some(g))
+            }
+            None => {
+                let Some(u) = parse_u16_ascii(owner_tok) else {
+                    self.last_shell_http_status = 400;
+                    return copy_into(b"error: EINVAL (invalid uid)\n", out);
+                };
+                (u, None)
+            }
+        };
+        let mut norm = [0u8; cuttle_contracts::FS_PATH_MAX];
+        let Ok(nlen) = crate::vfs::normalise_path(path_raw, &mut norm) else {
+            self.last_shell_http_status = 400;
+            return copy_into(b"error: EINVAL (invalid path)\n", out);
+        };
+        let cpath = &norm[..nlen];
+        if bytes_eq(cpath, IDENTITY_VFS_PATH) {
+            self.last_shell_http_status = 403;
+            self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+            self.record_audit(9, AuditVerdict::Denied, b"shell:chown:protected");
+            self.record_enterprise_audit(b"vfs:chown", cpath, AuditOutcome::Denied);
+            return copy_into(b"error: EACCES (protected identity store)\n", out);
+        }
+        let Some((_, cur_gid, _)) = self.fs.path_meta(cpath) else {
+            self.last_shell_http_status = 404;
+            return copy_into(b"error: ENOENT (path not found)\n", out);
+        };
+        let target_gid = gid_opt.unwrap_or(cur_gid);
+        let creds = self.active_caller_creds();
+        match self.fs.chown(cpath, uid, target_gid, &creds) {
+            Ok(()) => {
+                self.identity_dirty_seq = self.identity_dirty_seq.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Allowed, b"shell:chown");
+                self.record_enterprise_audit(b"vfs:chown", cpath, AuditOutcome::Allowed);
+                let mut pos = 0usize;
+                pos += copy_into(b"chown: path=", &mut out[pos..]);
+                pos += copy_into(cpath, &mut out[pos..]);
+                pos += copy_into(b" uid=", &mut out[pos..]);
+                pos += dec_u64(uid as u64, &mut out[pos..]);
+                pos += copy_into(b" gid=", &mut out[pos..]);
+                pos += dec_u64(target_gid as u64, &mut out[pos..]);
+                pos += copy_into(b"\n", &mut out[pos..]);
+                pos
+            }
+            Err(VfsPermError::PermissionDenied) => {
+                self.last_shell_http_status = 403;
+                self.metrics.vfs_perm_denied = self.metrics.vfs_perm_denied.wrapping_add(1);
+                self.record_audit(9, AuditVerdict::Denied, b"shell:chown:perm-denied");
+                self.record_enterprise_audit(b"vfs:chown", cpath, AuditOutcome::Denied);
+                copy_into(b"error: EACCES (permission denied)\n", out)
+            }
+            Err(VfsPermError::Fs(cuttle_contracts::FsError::NotFound)) => {
+                self.last_shell_http_status = 404;
+                copy_into(b"error: ENOENT (path not found)\n", out)
+            }
+            Err(_) => {
+                self.last_shell_http_status = 400;
+                copy_into(b"error: EINVAL (chown failed)\n", out)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_fw6(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::ipv6_svc::{parse_rule_v6, Ipv6Error};
+        use crate::rbac::{AuditOutcome, Role};
+
+        let trimmed = trim_ascii(arg);
+        let (sub, rest) = split_first_word(trimmed);
+        if let Err(n) = self.check_shell_cmd_auth(
+            crate::svc_runtime::IpcOp::ShellExec,
+            &[Role::Admin],
+            b"fw6:admin",
+            if sub.is_empty() { b"status" } else { sub },
+            out,
+        ) {
+            return n;
+        }
+        if sub.is_empty() || bytes_eq(sub, b"status") || bytes_eq(sub, b"list") {
+            if !rest.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: fw6 [status|list|clear|default <allow|drop|reject>|[add] <allow|drop|reject> <src_cidr> ...]\n", out);
+            }
+            self.record_audit(25, AuditVerdict::Allowed, b"shell:fw6:status");
+            self.record_enterprise_audit(b"fw6:status", b"fw6", AuditOutcome::Allowed);
+            let rules = self.fw6.as_slice();
+            let mut pos = 0usize;
+            pos += copy_into(b"fw6: rules=", &mut out[pos..]);
+            pos += dec_u64(rules.len() as u64, &mut out[pos..]);
+            pos += copy_into(b" default=", &mut out[pos..]);
+            pos += copy_into(
+                match self.fw6.default_action() {
+                    FilterAction::Accept => b"allow\n",
+                    FilterAction::Drop => b"drop\n",
+                    FilterAction::Reject => b"reject\n",
+                },
+                &mut out[pos..],
+            );
+            let mut i = 0usize;
+            while i < rules.len() {
+                let r = &rules[i];
+                pos += copy_into(b"  rule[", &mut out[pos..]);
+                pos += dec_u64(i as u64, &mut out[pos..]);
+                pos += copy_into(b"] src=", &mut out[pos..]);
+                pos += fmt_ipv6_addr(r.src_ip, &mut out[pos..]);
+                pos += copy_into(b"/", &mut out[pos..]);
+                pos += dec_u64(r.src_prefix as u64, &mut out[pos..]);
+                if r.dst_prefix > 0 {
+                    pos += copy_into(b" dst=", &mut out[pos..]);
+                    pos += fmt_ipv6_addr(r.dst_ip, &mut out[pos..]);
+                    pos += copy_into(b"/", &mut out[pos..]);
+                    pos += dec_u64(r.dst_prefix as u64, &mut out[pos..]);
+                }
+                if r.proto != 0 {
+                    pos += copy_into(b" proto=", &mut out[pos..]);
+                    pos += dec_u64(r.proto as u64, &mut out[pos..]);
+                }
+                if r.dst_port_start != 0 || r.dst_port_end != 0 {
+                    pos += copy_into(b" dport=", &mut out[pos..]);
+                    pos += dec_u64(r.dst_port_start as u64, &mut out[pos..]);
+                    if r.dst_port_end != r.dst_port_start {
+                        pos += copy_into(b"-", &mut out[pos..]);
+                        pos += dec_u64(r.dst_port_end as u64, &mut out[pos..]);
+                    }
+                }
+                pos += copy_into(
+                    match r.action {
+                        FilterAction::Accept => b" action=allow\n",
+                        FilterAction::Drop => b" action=drop\n",
+                        FilterAction::Reject => b" action=reject\n",
+                    },
+                    &mut out[pos..],
+                );
+                i += 1;
+            }
+            return pos;
+        }
+
+        if !self.durable_provisioned {
+            self.last_shell_http_status = 503;
+            self.record_audit(25, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+            self.record_enterprise_audit(b"fw6:mutate", sub, AuditOutcome::Denied);
+            return copy_into(DURABLE_UNPROVISIONED_MSG, out);
+        }
+
+        if bytes_eq(sub, b"clear") {
+            if !rest.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: fw6 clear\n", out);
+            }
+            self.fw6.clear();
+            self.fw6_mutation_seq = self.fw6_mutation_seq.wrapping_add(1);
+            self.record_audit(25, AuditVerdict::Allowed, b"shell:fw6:clear");
+            self.record_enterprise_audit(b"fw6:clear", b"fw6", AuditOutcome::Allowed);
+            return copy_into(b"fw6: cleared all rules\n", out);
+        }
+
+        if bytes_eq(sub, b"default") {
+            let (act_tok, extra) = split_first_word(rest);
+            if act_tok.is_empty() || !extra.is_empty() {
+                self.last_shell_http_status = 400;
+                return copy_into(b"usage: fw6 default <allow|drop|reject>\n", out);
+            }
+            let act = if act_tok.eq_ignore_ascii_case(b"allow")
+                || act_tok.eq_ignore_ascii_case(b"accept")
+            {
+                FilterAction::Accept
+            } else if act_tok.eq_ignore_ascii_case(b"drop")
+                || act_tok.eq_ignore_ascii_case(b"block")
+            {
+                FilterAction::Drop
+            } else if act_tok.eq_ignore_ascii_case(b"reject") {
+                FilterAction::Reject
+            } else {
+                self.last_shell_http_status = 400;
+                return copy_into(b"error: EINVAL (expected allow|drop|reject)\n", out);
+            };
+            self.fw6.set_default_action(act);
+            self.fw6_mutation_seq = self.fw6_mutation_seq.wrapping_add(1);
+            self.record_audit(25, AuditVerdict::Allowed, b"shell:fw6:default");
+            self.record_enterprise_audit(b"fw6:default", act_tok, AuditOutcome::Allowed);
+            let mut pos = 0usize;
+            pos += copy_into(b"fw6: default=", &mut out[pos..]);
+            pos += copy_into(
+                match act {
+                    FilterAction::Accept => b"allow\n",
+                    FilterAction::Drop => b"drop\n",
+                    FilterAction::Reject => b"reject\n",
+                },
+                &mut out[pos..],
+            );
+            return pos;
+        }
+
+        let rule_str = if bytes_eq(sub, b"add") { rest } else { trimmed };
+        let rule = match parse_rule_v6(rule_str) {
+            Ok(r) => r,
+            Err(_) => {
+                self.last_shell_http_status = 400;
+                self.record_audit(25, AuditVerdict::Error, b"shell:fw6:bad-rule");
+                return copy_into(
+                    b"error: EINVAL (usage: fw6 [add] <allow|drop|reject> <src_cidr> [dst <cidr>] [proto <tcp|udp|icmpv6|any>] [sport <p|a-b>] [dport <p|a-b>])\n",
+                    out,
+                );
+            }
+        };
+        match self.fw6.insert(rule) {
+            Ok(()) => {
+                self.fw6_mutation_seq = self.fw6_mutation_seq.wrapping_add(1);
+                self.record_audit(25, AuditVerdict::Allowed, b"shell:fw6:add");
+                self.record_enterprise_audit(b"fw6:add", sub, AuditOutcome::Allowed);
+                let mut pos = 0usize;
+                pos += copy_into(b"fw6: added rules=", &mut out[pos..]);
+                pos += dec_u64(self.fw6.len() as u64, &mut out[pos..]);
+                pos += copy_into(b" src=", &mut out[pos..]);
+                pos += fmt_ipv6_addr(rule.src_ip, &mut out[pos..]);
+                pos += copy_into(b"/", &mut out[pos..]);
+                pos += dec_u64(rule.src_prefix as u64, &mut out[pos..]);
+                pos += copy_into(
+                    match rule.action {
+                        FilterAction::Accept => b" action=allow\n",
+                        FilterAction::Drop => b" action=drop\n",
+                        FilterAction::Reject => b" action=reject\n",
+                    },
+                    &mut out[pos..],
+                );
+                pos
+            }
+            Err(Ipv6Error::TableFull) => {
+                self.last_shell_http_status = 507;
+                self.record_audit(25, AuditVerdict::Error, b"shell:fw6:full");
+                copy_into(b"error: ENOSPC (IPv6 firewall rule table full)\n", out)
+            }
+            Err(_) => {
+                self.last_shell_http_status = 400;
+                copy_into(b"error: EINVAL (invalid IPv6 firewall rule)\n", out)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn cmd_storage(&mut self, arg: &[u8], out: &mut [u8]) -> usize {
+        use crate::rbac::{AuditOutcome, Role};
+
+        let trimmed = trim_ascii(arg);
+        let (sub, extra) = split_first_word(trimmed);
+        if let Err(n) = self.check_shell_cmd_auth(
+            crate::svc_runtime::IpcOp::ShellExec,
+            &[Role::Admin, Role::Operator],
+            b"storage:cmd",
+            if sub.is_empty() { b"storage" } else { sub },
+            out,
+        ) {
+            return n;
+        }
+        if !extra.is_empty() {
+            self.last_shell_http_status = 400;
+            return copy_into(b"usage: storage <info | grow>\n", out);
+        }
+        if bytes_eq(sub, b"info") {
+            self.record_audit(28, AuditVerdict::Allowed, b"shell:storage:info");
+            self.record_enterprise_audit(b"storage:info", b"storage", AuditOutcome::Allowed);
+            let st = &self.storage_telemetry;
+            let mut pos = 0usize;
+            pos += copy_into(b"storage: mode=", &mut out[pos..]);
+            pos += copy_into(
+                if self.paged_mode || st.paged.format_version > 0 {
+                    b"paged"
+                } else {
+                    b"inline"
+                },
+                &mut out[pos..],
+            );
+            pos += copy_into(b" provisioned=", &mut out[pos..]);
+            pos += copy_into(
+                if self.durable_provisioned {
+                    b"true"
+                } else {
+                    b"false"
+                },
+                &mut out[pos..],
+            );
+            pos += copy_into(b" format_v=", &mut out[pos..]);
+            pos += dec_u64(st.paged.format_version as u64, &mut out[pos..]);
+            pos += copy_into(b" commit_seq=", &mut out[pos..]);
+            pos += dec_u64(self.commit_seq.max(st.commit_seq), &mut out[pos..]);
+            pos += copy_into(b" logical_pages=", &mut out[pos..]);
+            pos += dec_u64(st.paged.logical_used as u64, &mut out[pos..]);
+            pos += copy_into(b"/", &mut out[pos..]);
+            pos += dec_u64(
+                st.paged.logical_max.max(self.paged_max_logical) as u64,
+                &mut out[pos..],
+            );
+            pos += copy_into(b" phys_pages=", &mut out[pos..]);
+            pos += dec_u64(st.paged.phys_used as u64, &mut out[pos..]);
+            pos += copy_into(b"/", &mut out[pos..]);
+            pos += dec_u64(st.paged.phys_max as u64, &mut out[pos..]);
+            pos += copy_into(b" cache_hits=", &mut out[pos..]);
+            pos += dec_u64(st.paged.cache_hits, &mut out[pos..]);
+            pos += copy_into(b" cache_misses=", &mut out[pos..]);
+            pos += dec_u64(st.paged.cache_misses, &mut out[pos..]);
+            pos += copy_into(b" evictions=", &mut out[pos..]);
+            pos += dec_u64(st.paged.cache_evictions, &mut out[pos..]);
+            pos += copy_into(b" io_faults=", &mut out[pos..]);
+            pos += dec_u64(st.io_faults, &mut out[pos..]);
+            pos += copy_into(b" tpm_anchored=", &mut out[pos..]);
+            pos += copy_into(
+                if st.tpm_anchored { b"true" } else { b"false" },
+                &mut out[pos..],
+            );
+            pos += copy_into(b" grow_pending=", &mut out[pos..]);
+            pos += copy_into(
+                if self.storage_grow_requested {
+                    b"true\n"
+                } else {
+                    b"false\n"
+                },
+                &mut out[pos..],
+            );
+            return pos;
+        }
+        if bytes_eq(sub, b"grow") {
+            if !self.durable_provisioned {
+                self.last_shell_http_status = 503;
+                self.record_audit(28, AuditVerdict::Denied, b"shell:durable:unprovisioned");
+                self.record_enterprise_audit(b"storage:grow", b"storage", AuditOutcome::Denied);
+                return copy_into(DURABLE_UNPROVISIONED_MSG, out);
+            }
+            self.storage_grow_requested = true;
+            self.record_audit(28, AuditVerdict::Allowed, b"shell:storage:grow");
+            self.record_enterprise_audit(b"storage:grow", b"storage", AuditOutcome::Allowed);
+            let mut pos = 0usize;
+            pos += copy_into(b"storage: grow=requested mode=", &mut out[pos..]);
+            pos += copy_into(
+                if self.paged_mode { b"paged" } else { b"inline" },
+                &mut out[pos..],
+            );
+            pos += copy_into(b" format_v=", &mut out[pos..]);
+            pos += dec_u64(self.storage_telemetry.paged.format_version as u64, &mut out[pos..]);
+            pos += copy_into(b" phys_max=", &mut out[pos..]);
+            pos += dec_u64(self.storage_telemetry.paged.phys_max as u64, &mut out[pos..]);
+            pos += copy_into(b"\n", &mut out[pos..]);
+            return pos;
+        }
+        self.last_shell_http_status = 400;
+        self.record_audit(28, AuditVerdict::Error, b"shell:storage:bad-arg");
+        copy_into(b"usage: storage <info | grow>\n", out)
     }
 
     #[inline(never)]
@@ -7815,10 +10280,111 @@ fn check_writable_vfs_path(
         return WritablePathPolicy::Invalid;
     }
     let norm = &norm_out[..nlen];
-    if is_default_system_file(norm) {
+    if is_default_system_file(norm) || bytes_eq(norm, crate::rbac::IDENTITY_VFS_PATH) {
         return WritablePathPolicy::Protected;
     }
     WritablePathPolicy::Allowed(nlen)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    crate::rbac::constant_time_eq_slice(a, b)
+}
+
+fn ipc_op_audit_action(op: crate::svc_runtime::IpcOp) -> &'static [u8] {
+    use crate::svc_runtime::IpcOp;
+    match op {
+        IpcOp::HttpGetStatus => b"http:status",
+        IpcOp::HttpGetTelemetry => b"http:telemetry",
+        IpcOp::HttpGetDashboard => b"http:dashboard",
+        IpcOp::SessionLogin => b"auth:login",
+        IpcOp::SessionWhoami => b"session:whoami",
+        IpcOp::SessionLogout => b"session:logout",
+        IpcOp::SqlQuery => b"sql:query",
+        IpcOp::SqlMutate => b"sql:mutate",
+        IpcOp::ShellExec => b"shell:exec",
+        IpcOp::UserElfExec => b"elf:exec",
+        IpcOp::VfsRead => b"vfs:read",
+        IpcOp::VfsWrite => b"vfs:write",
+        IpcOp::VfsDelete => b"vfs:delete",
+        IpcOp::VaultRead => b"vault:read",
+        IpcOp::VaultWrite => b"vault:write",
+        IpcOp::GuardQuery => b"guard:query",
+        IpcOp::GuardControl => b"guard:control",
+        IpcOp::CronQuery => b"cron:query",
+        IpcOp::CronControl => b"cron:control",
+        IpcOp::TriadRpc => b"triad:rpc",
+        IpcOp::HttpGetMemTelemetry => b"http:mem",
+        IpcOp::AuditRead => b"audit:read",
+        IpcOp::MetricsRead => b"metrics:read",
+        IpcOp::UserAdmin => b"user:admin",
+    }
+}
+
+fn parse_u16_ascii(s: &[u8]) -> Option<u16> {
+    let v = parse_u32_ascii(s)?;
+    u16::try_from(v).ok()
+}
+
+fn parse_octal_mode_strict(s: &[u8]) -> Option<u16> {
+    if s.len() != 3 && s.len() != 4 {
+        return None;
+    }
+    if s.len() == 4 && s[0] != b'0' {
+        return None;
+    }
+    let digits = if s.len() == 4 { &s[1..] } else { s };
+    let mut acc: u16 = 0;
+    let mut i = 0usize;
+    while i < digits.len() {
+        let b = digits[i];
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        acc = (acc << 3) | ((b - b'0') as u16);
+        i += 1;
+    }
+    if acc > cuttle_contracts::FS_MODE_PERM_MASK {
+        return None;
+    }
+    Some(acc)
+}
+
+fn fmt_octal_mode3(mode: u16, out: &mut [u8]) -> usize {
+    if out.len() < 3 {
+        return 0;
+    }
+    let m = mode & cuttle_contracts::FS_MODE_PERM_MASK;
+    out[0] = b'0' + ((m >> 6) & 7) as u8;
+    out[1] = b'0' + ((m >> 3) & 7) as u8;
+    out[2] = b'0' + (m & 7) as u8;
+    3
+}
+
+fn fmt_ipv6_addr(ip: [u8; 16], out: &mut [u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pos = 0usize;
+    let mut g = 0usize;
+    while g < 8 {
+        if g > 0 {
+            pos += copy_into(b":", &mut out[pos..]);
+        }
+        let word = u16::from_be_bytes([ip[g * 2], ip[g * 2 + 1]]);
+        let mut started = false;
+        let mut shift = 12i32;
+        while shift >= 0 {
+            let nib = ((word >> shift) & 0xF) as usize;
+            if nib != 0 || started || shift == 0 {
+                if pos < out.len() {
+                    out[pos] = HEX[nib];
+                    pos += 1;
+                }
+                started = true;
+            }
+            shift -= 4;
+        }
+        g += 1;
+    }
+    pos
 }
 
 fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -10874,5 +13440,500 @@ mod tests {
         let mut seal = [0xAAu8; DURABLE_DIGEST_LEN];
         compute_fs_partition_seal(&[0x11; 32], &[], &mut seal);
         assert_eq!(seal, [0u8; DURABLE_DIGEST_LEN]);
+    }
+
+    #[test]
+    fn wave2b_boot_default_invariant_zero_extra_files_wal_records_and_df_preserved() {
+        let mut sh = OsShell::new();
+        sh.set_durable_provisioned(true);
+
+        // Boot defaults: `users.is_default() == true`, zero extra identity state, zero `/etc/identity.cttl`.
+        assert!(sh.users.is_default());
+        assert!(!sh.has_non_default_identity_state());
+        assert!(sh.fs.stat(crate::rbac::IDENTITY_VFS_PATH).is_err());
+
+        // Emulate `banners_compose.rs:895-913` exact boot compose sequence -> `inode_count==5 && audit.len()==5`.
+        let mut sh_boot = OsShell::empty();
+        sh_boot.seal_key = [0x22; 32];
+        sh_boot.attest_key = [0x33; 32];
+        sh_boot.seed_defaults_for_boot(1);
+        sh_boot.set_durable_provisioned(true);
+        let mut out = [0u8; 256];
+        let a1 = sh_boot.exec_line(b"write /var/boot.ok ready", 1, 0, 0, &mut out);
+        assert_eq!(&out[..a1.bytes_written()], b"wrote 6 bytes to /var/boot.ok\n");
+        let a2 = sh_boot.exec_line(b"cat /var/boot.ok", 1, 0, 0, &mut out);
+        assert_eq!(&out[..a2.bytes_written()], b"ready\n");
+        let a3 = sh_boot.exec_line(b"spawn", 1, 0, 0, &mut out);
+        assert_eq!(&out[..a3.bytes_written()], b"spawned pid=5\n");
+        let a4 = sh_boot.exec_line(b"kill 1", 1, 0, 0, &mut out);
+        assert_eq!(
+            &out[..a4.bytes_written()],
+            b"error: permission denied (protected system task)\n"
+        );
+        let _ = sh_boot.exec_line(b"status", 1, 0, 0, &mut out);
+        assert_eq!(sh_boot.fs.inode_count(), 5);
+        assert_eq!(sh_boot.audit.len(), 5);
+        assert!(sh_boot.users.is_default());
+        assert_eq!(sh_boot.sync_identity_vfs_file(), Ok(false));
+        assert_eq!(sh_boot.fs.inode_count(), 5);
+        assert_eq!(sh_boot.audit.len(), 5);
+
+        // Exact `df` output format pinned by `qemu_smoke.rs` / `banners_compose.rs`.
+        let n_df = sh_boot.exec_line(b"df", 1, 0, 0, &mut out).bytes_written();
+        let df_str = core::str::from_utf8(&out[..n_df]).unwrap();
+        assert!(
+            df_str.starts_with("fs: magic=CTTLFS01 inodes=5/24 pool_bytes=")
+                && df_str.ends_with("/10240 part_sectors=32\n"),
+            "unexpected inline df output: {df_str}"
+        );
+
+        // `pack_disk_image` with F + T + W + Q must still emit exactly 4 WAL records.
+        let mut sh_wal = OsShell::new();
+        sh_wal.set_durable_provisioned(true);
+        let _ = sh_wal.exec_line(b"write /var/k ok", 1, 0, 0, &mut out);
+        let _ = sh_wal.exec_line(b"spawn", 1, 0, 0, &mut out);
+        let _ = sh_wal.exec_line(b"fw block 198.51.100.0/24", 1, 0, 0, &mut out);
+        sh_wal.auth_seq = 1;
+        let mut hdr = [0u8; 512];
+        let mut wal = [0u8; 512];
+        let records = sh_wal.pack_disk_image(1, &mut hdr, &mut wal).expect("pack");
+        assert_eq!(records, 4, "boot-default WAL must emit exactly 4 records (F+T+W+Q)");
+        assert!(sh_wal.fs.stat(crate::rbac::IDENTITY_VFS_PATH).is_err());
+
+        // Paged `df` format preserved too.
+        sh_boot.set_paged_mode(true);
+        let n_pdf = sh_boot.exec_line(b"df", 1, 0, 0, &mut out).bytes_written();
+        let pdf_str = core::str::from_utf8(&out[..n_pdf]).unwrap();
+        assert!(
+            pdf_str.starts_with("fs: magic=CTTLPGS1 inodes=5/96 pool_bytes=")
+                && pdf_str.contains("/262144 tx_lsn=0\n"),
+            "unexpected paged df output: {pdf_str}"
+        );
+    }
+
+    #[test]
+    fn wave2b_smp_32_cpus_and_16_sessions_capacity() {
+        let mut sh = OsShell::new();
+        sh.set_durable_provisioned(true);
+
+        // 1. 4-CPU display preserved, 32-CPU widening works without panic/truncation.
+        let mut out = [0u8; 4096];
+        let n4 = sh.exec_line(b"smp", 1, 0, 0, &mut out).bytes_written();
+        let s4 = core::str::from_utf8(&out[..n4]).unwrap();
+        assert!(s4.contains("smp: cpus=4/4 arch=x86_64-lapic-ipi"));
+
+        sh.smp_cpus_online = 32;
+        let n32_run = sh.exec_line(b"smp run 32", 1, 0, 0, &mut out).bytes_written();
+        let s32_run = core::str::from_utf8(&out[..n32_run]).unwrap();
+        assert!(s32_run.contains("32 parallel jobs across 32 cores"));
+        for c in 0..SHELL_MAX_SMP_CPUS {
+            assert!(sh.smp_cpu_ticks[c] > 0, "cpu {c} ticks not updated");
+            assert!(sh.smp_cpu_jobs[c] > 0, "cpu {c} jobs not updated");
+        }
+        let n32 = sh.exec_line(b"smp", 1, 0, 0, &mut out).bytes_written();
+        let s32 = core::str::from_utf8(&out[..n32]).unwrap();
+        assert!(s32.contains("smp: cpus=32/32 arch=x86_64-lapic-ipi"));
+        assert!(s32.contains("cpu31 [AP  apic=31]: online"));
+
+        // 2. Raise session capacity to 16 concurrent active sessions.
+        assert_eq!(SHELL_MAX_SESSIONS, 16);
+        let mut tokens = alloc::vec::Vec::new();
+        for i in 0..SHELL_MAX_SESSIONS {
+            let chal = alloc::format!("chal-{i}");
+            let sid = sh
+                .try_create_session(b"admin", chal.as_bytes())
+                .expect("session slot");
+            tokens.push(sid);
+        }
+        assert_eq!(sh.active_session_count(), 16);
+        for tok in &tokens {
+            assert!(sh.validate_session(tok).is_some());
+        }
+    }
+
+    #[test]
+    fn wave2b_shell_commands_rbac_and_all_four_node_roles() {
+        use crate::rbac::Role;
+        use crate::svc_runtime::NodeRole;
+
+        // 1. All enterprise commands and `audit` MUST NOT be classified as unauthenticated UDP read-only.
+        for cmd in [
+            b"audit" as &[u8],
+            b"audit verify",
+            b"audit enterprise",
+            b"user list",
+            b"user add bob operator",
+            b"group list",
+            b"chmod 644 /etc/motd",
+            b"chown 0:0 /etc/motd",
+            b"fw6 status",
+            b"fw6 drop 2001:db8::/32",
+            b"storage info",
+            b"storage grow",
+        ] {
+            assert!(
+                !OsShell::is_readonly_command(cmd),
+                "command must not be unauthenticated read-only: {:?}",
+                core::str::from_utf8(cmd)
+            );
+        }
+
+        // 2. Test all 4 NodeRoles (`Full`, `Wfe`, `Sql`, `Shell`) × unauth & every RBAC role.
+        let mut out = [0u8; 2048];
+        for node_role in [NodeRole::Full, NodeRole::Wfe, NodeRole::Sql, NodeRole::Shell] {
+            let mut sh = OsShell::new();
+            sh.set_durable_provisioned(true);
+            let _ = sh.exec_line(b"write /var/shared hello", 1, 0, 0, &mut out);
+            let uid_op = sh.users.add_user(None, b"op1", 1000, Role::Operator).unwrap();
+            let uid_aud = sh.users.add_user(None, b"aud1", 1001, Role::Auditor).unwrap();
+            let uid_ro = sh.users.add_user(None, b"ro1", 1002, Role::ReadOnly).unwrap();
+            let uid_svc = sh.users.add_user(None, b"svc1", 1003, Role::Service).unwrap();
+            // Create a file owned by op1 for owner-chmod test.
+            let _ = sh.exec_line(b"write /var/opfile mine", 1, 0, 0, &mut out);
+            let _ = sh.fs.chown(b"/var/opfile", uid_op, 1000, &crate::vfs::CallerCreds::root());
+
+            sh.svc.set_role(node_role, &mut sh.audit);
+            let sh_enabled = matches!(node_role, NodeRole::Full | NodeRole::Shell);
+
+            let unauth = ShellCaller::unauthenticated([10, 0, 2, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, false);
+            let c_admin = ShellCaller { uid: 0, gid: 0, role: Some(Role::Admin), src_ip: [0; 16], is_ipv6: false, via_http: false };
+            let c_op = ShellCaller { uid: uid_op, gid: 1000, role: Some(Role::Operator), src_ip: [0; 16], is_ipv6: false, via_http: false };
+            let c_aud = ShellCaller { uid: uid_aud, gid: 1001, role: Some(Role::Auditor), src_ip: [0; 16], is_ipv6: false, via_http: false };
+            let c_ro = ShellCaller { uid: uid_ro, gid: 1002, role: Some(Role::ReadOnly), src_ip: [0; 16], is_ipv6: false, via_http: false };
+            let c_svc = ShellCaller { uid: uid_svc, gid: 1003, role: Some(Role::Service), src_ip: [0; 16], is_ipv6: false, via_http: false };
+
+            // Admin-only commands: `user`, `group`, `chown`, `fw6`.
+            for admin_cmd in [
+                b"user list" as &[u8],
+                b"group list",
+                b"chown 0:0 /var/shared",
+                b"fw6 status",
+            ] {
+                let _ = sh.exec_line_as(unauth, admin_cmd, 1, 0, 0, &mut out);
+                assert_eq!(sh.last_shell_http_status(), if sh_enabled { 401 } else { 503 });
+
+                for non_admin in [c_op, c_aud, c_ro, c_svc] {
+                    let _ = sh.exec_line_as(non_admin, admin_cmd, 1, 0, 0, &mut out);
+                    assert_eq!(sh.last_shell_http_status(), if sh_enabled { 403 } else { 503 });
+                }
+
+                let _ = sh.exec_line_as(c_admin, admin_cmd, 1, 0, 0, &mut out);
+                assert_eq!(sh.last_shell_http_status(), if sh_enabled { 200 } else { 503 });
+            }
+
+            // `audit verify`: Admin & Auditor allowed; Operator/ReadOnly/Service 403; unauth 401; Wfe/Sql 503.
+            let _ = sh.exec_line_as(unauth, b"audit verify", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), if sh_enabled { 401 } else { 503 });
+            for denied in [c_op, c_ro, c_svc] {
+                let _ = sh.exec_line_as(denied, b"audit verify", 1, 0, 0, &mut out);
+                assert_eq!(sh.last_shell_http_status(), if sh_enabled { 403 } else { 503 });
+            }
+            for allowed in [c_admin, c_aud] {
+                let n = sh.exec_line_as(allowed, b"audit verify", 1, 0, 0, &mut out).bytes_written();
+                assert_eq!(sh.last_shell_http_status(), if sh_enabled { 200 } else { 503 });
+                if sh_enabled {
+                    assert!(core::str::from_utf8(&out[..n]).unwrap().contains("audit: verify=ok"));
+                }
+            }
+
+            // `storage info` & `storage grow`: Admin & Operator allowed; Auditor/ReadOnly/Service 403; unauth 401.
+            for st_cmd in [b"storage info" as &[u8], b"storage grow"] {
+                let _ = sh.exec_line_as(unauth, st_cmd, 1, 0, 0, &mut out);
+                assert_eq!(sh.last_shell_http_status(), if sh_enabled { 401 } else { 503 });
+                for denied in [c_aud, c_ro, c_svc] {
+                    let _ = sh.exec_line_as(denied, st_cmd, 1, 0, 0, &mut out);
+                    assert_eq!(sh.last_shell_http_status(), if sh_enabled { 403 } else { 503 });
+                }
+                for allowed in [c_admin, c_op] {
+                    let _ = sh.exec_line_as(allowed, st_cmd, 1, 0, 0, &mut out);
+                    assert_eq!(sh.last_shell_http_status(), if sh_enabled { 200 } else { 503 });
+                }
+            }
+            // `storage grow` must fail closed with 503 when `!durable_provisioned`.
+            sh.set_durable_provisioned(false);
+            let _ = sh.exec_line_as(c_admin, b"storage grow", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), 503);
+            sh.set_durable_provisioned(true);
+
+            // `chmod`: owner (op1) allowed on `/var/opfile`, denied (403) on root-owned `/var/shared`;
+            // ReadOnly/Auditor denied (403), unauth denied (401), Admin allowed on both.
+            let _ = sh.exec_line_as(unauth, b"chmod 600 /var/opfile", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), if sh_enabled { 401 } else { 503 });
+            let _ = sh.exec_line_as(c_ro, b"chmod 600 /var/opfile", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), if sh_enabled { 403 } else { 503 });
+            let _ = sh.exec_line_as(c_op, b"chmod 600 /var/shared", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), if sh_enabled { 403 } else { 503 });
+            let _ = sh.exec_line_as(c_op, b"chmod 600 /var/opfile", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), if sh_enabled { 200 } else { 503 });
+            let _ = sh.exec_line_as(c_admin, b"chmod 640 /var/shared", 1, 0, 0, &mut out);
+            assert_eq!(sh.last_shell_http_status(), if sh_enabled { 200 } else { 503 });
+        }
+    }
+
+    #[test]
+    fn wave2b_identity_persistence_inline_paged_eviction_revocation_and_audit_tamper() {
+        use crate::rbac::{compute_login_hmac, RbacError, Role};
+        use crate::state_store::testdisk::MemDisk;
+        use crate::state_store::SectorIo;
+
+        let mut sh = OsShell::new();
+        sh.set_durable_provisioned(true);
+        let mut out = [0u8; 2048];
+
+        // 1. Create group, users, password, API key, owned file, chmod & chown.
+        let n = sh.exec_line(b"group add devs 2000", 1, 0, 0, &mut out).bytes_written();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("gid=2000"));
+        let n = sh.exec_line(b"user add alice operator 2000", 1, 0, 0, &mut out).bytes_written();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("name=alice role=operator"));
+        let n = sh.exec_line(b"user add bob auditor", 1, 0, 0, &mut out).bytes_written();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("name=bob role=auditor"));
+        let n = sh.exec_line(b"group addmember devs bob", 1, 0, 0, &mut out).bytes_written();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("added member user=bob gid=2000"));
+
+        let n = sh.exec_line(b"user passwd alice OldPass#1 1000", 1, 0, 0, &mut out).bytes_written();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("password updated"));
+        let key1_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+        let kr1_cmd = alloc::format!("user key-rotate alice {key1_hex}");
+        let n = sh.exec_line(kr1_cmd.as_bytes(), 1, 0, 0, &mut out).bytes_written();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("key_gen=2"));
+
+        let alice_uid = sh.users.find_user_by_name(b"alice").unwrap().uid;
+        let bob_uid = sh.users.find_user_by_name(b"bob").unwrap().uid;
+        let c_alice = ShellCaller { uid: alice_uid, gid: 2000, role: Some(Role::Operator), src_ip: [0; 16], is_ipv6: false, via_http: false };
+        let c_bob = ShellCaller { uid: bob_uid, gid: 0, role: Some(Role::Auditor), src_ip: [0; 16], is_ipv6: false, via_http: false };
+
+        let _ = sh.exec_line_as(c_alice, b"write /var/secret top-secret", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 200);
+        let _ = sh.exec_line_as(c_alice, b"chmod 600 /var/secret", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 200);
+
+        // Non-owner bob cannot read 0600 file; non-admin cannot read or modify `/etc/identity.cttl`.
+        let _ = sh.exec_line_as(c_bob, b"cat /var/secret", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+        assert_eq!(sh.sync_identity_vfs_file(), Ok(true));
+        let _ = sh.exec_line_as(c_alice, b"cat /etc/identity.cttl", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+        let _ = sh.exec_line_as(c_alice, b"stat /etc/identity.cttl", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+        let _ = sh.exec_line_as(c_alice, b"chmod 644 /etc/identity.cttl", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+        let n_ls = sh.exec_line_as(c_alice, b"ls", 1, 0, 0, &mut out).bytes_written();
+        assert!(!core::str::from_utf8(&out[..n_ls]).unwrap().contains("identity.cttl"));
+
+        // 2. Inline `pack_state_image` -> reload into fresh `OsShell` -> verify users/groups/modes restored.
+        let mut img = crate::state_store::StateImage::zeroed();
+        sh.pack_state_image(2, &mut img).expect("pack state image");
+
+        let mut sh2 = OsShell::new();
+        sh2.set_durable_provisioned(true);
+        sh2.unpack_state_image(&img).expect("unpack state image");
+        assert!(sh2.users.find_user_by_name(b"alice").is_some());
+        assert!(sh2.users.find_user_by_name(b"bob").is_some());
+        assert!(sh2.users.find_group_by_name(b"devs").is_some());
+        assert_eq!(sh2.fs.path_meta(b"/var/secret"), Some((alice_uid, 2000, 0o600)));
+        assert!(sh2.users.verify_password(b"alice", b"OldPass#1", 10).is_ok());
+
+        // 3. Legacy disk without `/etc/identity.cttl` loads cleanly back to bootstrap `admin`.
+        let mut legacy_sh = OsShell::new();
+        legacy_sh.set_durable_provisioned(true);
+        let mut legacy_img = crate::state_store::StateImage::zeroed();
+        legacy_sh.pack_state_image(3, &mut legacy_img).expect("pack legacy");
+        let mut sh_leg = OsShell::new();
+        sh_leg.users.add_user(None, b"stale", 0, Role::ReadOnly).unwrap();
+        sh_leg.unpack_state_image(&legacy_img).expect("unpack legacy");
+        assert!(sh_leg.users.is_default());
+
+        // 4. Paged persistence on 16 MiB v3 `MemDisk` + clean cache eviction + `load_vfs_from_paged_store_with_dev` (#79).
+        let mut disk = MemDisk::new(32_768); // 16 MiB -> v3 paged layout
+        let mut pstore = crate::paged_store::PagedBlockStore::new();
+        pstore.configure_for_sectors(disk.capacity_sectors());
+        pstore.set_cache_max_pages(1); // force clean cache eviction!
+        let max_log = pstore.active_max_logical(disk.capacity_sectors());
+        let mut sh_p = OsShell::new();
+        sh_p.set_paged_mode(true);
+        sh_p.set_durable_provisioned(true);
+        sh_p.unpack_state_image(&img).expect("seed paged shell");
+        let _ = sh_p.sync_vfs_to_paged_store(&mut pstore, max_log).expect("sync vfs");
+        let _ = pstore
+            .commit_dirty(&mut disk, &sh_p.seal_key, 4)
+            .expect("commit paged v3");
+        // Verify clean pages were evicted from the 1-page RAM cache.
+        assert!(pstore.telemetry(disk.capacity_sectors()).cache_evictions > 0);
+        let mut sh_reloaded = OsShell::new();
+        sh_reloaded.set_paged_mode(true);
+        sh_reloaded.set_durable_provisioned(true);
+        let (r_files, _) = sh_reloaded
+            .load_vfs_from_paged_store_with_dev(&mut pstore, &mut disk)
+            .expect("reload evicted pages from dev");
+        assert!(r_files >= 1);
+        assert!(pstore.telemetry(disk.capacity_sectors()).cache_misses > 0);
+        assert!(sh_reloaded.users.find_user_by_name(b"alice").is_some());
+        assert_eq!(sh_reloaded.fs.path_meta(b"/var/secret"), Some((alice_uid, 2000, 0o600)));
+
+        // 5. Password rotation, key rotation, immediate session revocation & disable/unlock.
+        let auth_a = sh2.users.verify_password(b"alice", b"OldPass#1", 11).unwrap();
+        let sid_alice = sh2.try_create_session_for_auth(b"alice", auth_a, b"n1").unwrap();
+        let sid_bob = sh2.try_create_session(b"bob", b"n2").unwrap();
+        assert!(sh2.validate_session(&sid_alice).is_some());
+        assert!(sh2.validate_session(&sid_bob).is_some());
+
+        // Rotate password -> old fails, new passes.
+        let _ = sh2.exec_line(b"user passwd alice NewPass#2 1000", 2, 0, 0, &mut out);
+        assert!(sh2.users.verify_password(b"alice", b"OldPass#1", 12).is_err());
+        assert!(sh2.users.verify_password(b"alice", b"NewPass#2", 12).is_ok());
+
+        // Rotate API key -> old HMAC fails, new HMAC passes.
+        let mut mac_old = [0u8; 32];
+        compute_login_hmac(&[0x11; 32], b"alice", b"nonce-a", &mut mac_old);
+        assert!(sh2.users.verify_hmac_login(b"alice", b"nonce-a", &mac_old, None, 13).is_ok());
+        let key2_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+        let kr2_cmd = alloc::format!("user key-rotate alice {key2_hex}");
+        let _ = sh2.exec_line(kr2_cmd.as_bytes(), 2, 0, 0, &mut out);
+        assert!(sh2.users.verify_hmac_login(b"alice", b"nonce-a", &mac_old, None, 14).is_err());
+        let mut mac_new = [0u8; 32];
+        compute_login_hmac(&[0x22; 32], b"alice", b"nonce-a", &mut mac_new);
+        assert!(sh2.users.verify_hmac_login(b"alice", b"nonce-a", &mac_new, None, 15).is_ok());
+
+        // Revoke alice -> alice's live session immediately dies, bob's stays alive!
+        let _ = sh2.exec_line(b"user revoke alice", 2, 0, 0, &mut out);
+        assert!(sh2.validate_session(&sid_alice).is_none());
+        assert!(sh2.validate_session(&sid_bob).is_some());
+
+        // Disable alice -> new session killed + login refused; enable -> login restored.
+        let auth_a2 = sh2.users.verify_password(b"alice", b"NewPass#2", 16).unwrap();
+        let sid_alice2 = sh2.try_create_session_for_auth(b"alice", auth_a2, b"n3").unwrap();
+        assert!(sh2.validate_session(&sid_alice2).is_some());
+        let _ = sh2.exec_line(b"user disable alice", 2, 0, 0, &mut out);
+        assert!(sh2.validate_session(&sid_alice2).is_none());
+        assert_eq!(
+            sh2.users.verify_password(b"alice", b"NewPass#2", 17),
+            Err(RbacError::AccountDisabled)
+        );
+        let _ = sh2.exec_line(b"user enable alice", 2, 0, 0, &mut out);
+        // Trigger 5 failures -> AccountLocked, then `user unlock alice`.
+        for t in 20..25 {
+            let _ = sh2.users.verify_password(b"alice", b"wrong", t);
+        }
+        assert_eq!(
+            sh2.users.verify_password(b"alice", b"NewPass#2", 26),
+            Err(RbacError::AccountLocked)
+        );
+        let _ = sh2.exec_line(b"user unlock alice", 2, 0, 0, &mut out);
+        assert!(sh2.users.verify_password(b"alice", b"NewPass#2", 27).is_ok());
+
+        // 6. Enterprise audit chain verifies cleanly, then 1-byte tamper fails with CORRUPT (500).
+        let nv = sh2.exec_line(b"audit verify", 2, 0, 0, &mut out).bytes_written();
+        assert_eq!(sh2.last_shell_http_status(), 200);
+        assert!(core::str::from_utf8(&out[..nv]).unwrap().contains("audit: verify=ok"));
+
+        let first = sh2.enterprise_audit.entry_mut_for_test(0).unwrap();
+        first.actor[0] ^= 0x01;
+        let nv_bad = sh2.exec_line(b"audit verify", 2, 0, 0, &mut out).bytes_written();
+        assert_eq!(sh2.last_shell_http_status(), 500);
+        assert!(core::str::from_utf8(&out[..nv_bad]).unwrap().contains("audit: verify=CORRUPT"));
+    }
+
+    #[test]
+    fn wave2b_parser_edge_cases_zero_silent_truncation() {
+        let mut sh = OsShell::new();
+        sh.set_durable_provisioned(true);
+        let mut out = [0u8; 512];
+        let _ = sh.exec_line(b"write /var/f data", 1, 0, 0, &mut out);
+        let fp_before = sh.durable_fingerprint();
+
+        let bad_cmds: &[&[u8]] = &[
+            b"user",
+            b"user bogus",
+            b"user list extra",
+            b"user add",
+            b"user add onlyname",
+            b"user add name_exceeding_16b admin",
+            b"user add bad!name admin",
+            b"user add ok badrole",
+            b"user add ok admin 99999",
+            b"user add ok admin 0 trailing",
+            b"user del",
+            b"user del admin extra",
+            b"user passwd admin",
+            b"user passwd admin pw 999",
+            b"user passwd admin pw 100001",
+            b"user passwd admin pw 1000 trailing",
+            b"user key-rotate admin deadbeef",
+            b"user key-rotate admin 0000000000000000000000000000000000000000000000000000000000000000",
+            b"user enable",
+            b"user disable admin extra",
+            b"user unlock",
+            b"user revoke",
+            b"group",
+            b"group bogus",
+            b"group list extra",
+            b"group add group_name_over16",
+            b"group add devs 99999",
+            b"group add devs 100 extra",
+            b"group del",
+            b"group addmember onlygroup",
+            b"chmod",
+            b"chmod 888 /var/f",
+            b"chmod 1777 /var/f",
+            b"chmod 64 /var/f",
+            b"chmod 06444 /var/f",
+            b"chmod abc /var/f",
+            b"chmod 644 /var/f trailing",
+            b"chown",
+            b"chown 99999 /var/f",
+            b"chown 1000: /var/f",
+            b"chown :1000 /var/f",
+            b"chown 1:2:3 /var/f",
+            b"chown abc /var/f",
+            b"chown 0:0 /var/f trailing",
+            b"fw6 bogus",
+            b"fw6 status extra",
+            b"fw6 clear extra",
+            b"fw6 default bogus",
+            b"fw6 drop not-an-ip/64",
+            b"fw6 drop 2001:db8::/129",
+            b"fw6 drop 2001:db8::/32 dport 99999",
+            b"storage",
+            b"storage bogus",
+            b"storage info extra",
+            b"storage grow extra",
+            b"audit bogus",
+            b"audit verify extra",
+        ];
+
+        for cmd in bad_cmds {
+            let n = sh.exec_line(cmd, 1, 0, 0, &mut out).bytes_written();
+            let msg = core::str::from_utf8(&out[..n]).unwrap();
+            assert_eq!(
+                sh.last_shell_http_status(),
+                400,
+                "expected 400 for malformed {:?}, got status={} msg={msg}",
+                core::str::from_utf8(cmd),
+                sh.last_shell_http_status()
+            );
+            assert!(
+                msg.starts_with("error:") || msg.starts_with("usage:"),
+                "expected explicit error/usage for {:?}, got: {msg}",
+                core::str::from_utf8(cmd)
+            );
+        }
+
+        // Oversized password (>128 bytes) must be rejected without silent truncation.
+        let mut over_pw = alloc::vec::Vec::from(&b"user passwd admin "[..]);
+        over_pw.extend_from_slice(&[b'x'; 129]);
+        let n = sh.exec_line(&over_pw, 1, 0, 0, &mut out).bytes_written();
+        assert_eq!(sh.last_shell_http_status(), 400);
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("exceeds 128 bytes"));
+
+        // Bootstrap admin cannot be deleted or disabled.
+        let _ = sh.exec_line(b"user del admin", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+        let _ = sh.exec_line(b"user disable admin", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+        let _ = sh.exec_line(b"group del admin", 1, 0, 0, &mut out);
+        assert_eq!(sh.last_shell_http_status(), 403);
+
+        // None of the refused commands may mutate durable state.
+        assert_eq!(sh.durable_fingerprint(), fp_before);
     }
 }
