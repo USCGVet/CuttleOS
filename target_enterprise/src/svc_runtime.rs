@@ -357,6 +357,12 @@ pub enum IpcOp {
     TriadRpc = 20,
     /// `GET /mem` authenticated Ring-0 heap, slab, and physical-frame telemetry (`svc-http`, requires valid session `sid`).
     HttpGetMemTelemetry = 21,
+    /// `GET /audit` authenticated tamper-evident audit log export (`svc-http`, gated to `Auditor`/`Admin`).
+    AuditRead = 22,
+    /// `GET /metrics` authenticated OpenMetrics/Prometheus telemetry (`svc-http`, requires valid session `sid`).
+    MetricsRead = 23,
+    /// Multi-user account, group, credential, and RBAC administration (`svc-http -> svc-sh` IPC, `Admin`-only).
+    UserAdmin = 24,
 }
 
 impl IpcOp {
@@ -367,6 +373,9 @@ impl IpcOp {
             IpcOp::SessionWhoami
                 | IpcOp::SessionLogout
                 | IpcOp::HttpGetMemTelemetry
+                | IpcOp::AuditRead
+                | IpcOp::MetricsRead
+                | IpcOp::UserAdmin
                 | IpcOp::SqlMutate
                 | IpcOp::ShellExec
                 | IpcOp::UserElfExec
@@ -387,6 +396,8 @@ impl IpcOp {
             | IpcOp::HttpGetTelemetry
             | IpcOp::HttpGetDashboard
             | IpcOp::HttpGetMemTelemetry
+            | IpcOp::AuditRead
+            | IpcOp::MetricsRead
             | IpcOp::SessionLogin
             | IpcOp::SessionWhoami
             | IpcOp::SessionLogout
@@ -402,7 +413,8 @@ impl IpcOp {
             | IpcOp::VaultWrite
             | IpcOp::GuardControl
             | IpcOp::CronControl
-            | IpcOp::TriadRpc => ServiceId::Shell,
+            | IpcOp::TriadRpc
+            | IpcOp::UserAdmin => ServiceId::Shell,
         }
     }
 
@@ -413,6 +425,8 @@ impl IpcOp {
             | IpcOp::HttpGetTelemetry
             | IpcOp::HttpGetDashboard
             | IpcOp::HttpGetMemTelemetry
+            | IpcOp::AuditRead
+            | IpcOp::MetricsRead
             | IpcOp::SessionLogin
             | IpcOp::SessionWhoami
             | IpcOp::SessionLogout
@@ -428,7 +442,8 @@ impl IpcOp {
             IpcOp::VfsWrite
             | IpcOp::VfsDelete
             | IpcOp::VaultRead
-            | IpcOp::VaultWrite => SvcSyscall::Open,
+            | IpcOp::VaultWrite
+            | IpcOp::UserAdmin => SvcSyscall::Open,
         }
     }
 }
@@ -440,6 +455,8 @@ pub enum ServiceError {
     RoleDisabled,
     /// Endpoint requires an authenticated session token (`sid`) (`401 Unauthorized`).
     Unauthenticated,
+    /// Caller is authenticated, but their RBAC [`crate::rbac::Role`] lacks permission for this operation (`403 Forbidden`).
+    Forbidden,
     /// Service attempted an operation outside its declared `cap_mask` (`403` / `EPERM`).
     CapabilityDenied,
     /// Service attempted a syscall blocked by its eBPF Seccomp allowlist (`403` / `EACCES`).
@@ -450,7 +467,7 @@ pub enum ServiceError {
     KptiIsolationFailed,
     /// Service eBPF handler trapped or corrupted its stack canary (`EFAULT`).
     SandboxTrap,
-    /// Incoming request path (`> 64` bytes) or body (`> 256` bytes) exceeds [`IpcMailbox`] capacity (`413` / `E2BIG`).
+    /// Incoming request path (`> 64` bytes) or body (`> 2048` bytes) exceeds [`IpcMailbox`] capacity (`413` / `E2BIG`).
     PayloadTooLarge,
     /// Incoming request path or body failed lexical pre-filter validation (`400 Bad Request` / `EINVAL`).
     BadRequest,
@@ -490,7 +507,7 @@ pub const SVC_RING3_STUB_LEN: usize = 32;
 /// Maximum byte length of a staged request path inside [`IpcMailbox`].
 pub const IPC_MAILBOX_PATH_CAP: usize = 64;
 /// Maximum byte length of a staged request body inside [`IpcMailbox`].
-pub const IPC_MAILBOX_BODY_CAP: usize = 256;
+pub const IPC_MAILBOX_BODY_CAP: usize = 2048;
 
 /// SQL statement verb classified inside the isolated `svc-sql` Ring-3 (`CPL=3`)
 /// user-space parser before the Ring-0 [`crate::sql::SqlDb`] engine is invoked.
@@ -519,6 +536,10 @@ pub enum Ring3SqlVerb {
     Rollback = 9,
     /// `.tables`, `SHOW TABLES`, `.schema`, or `DESCRIBE` read-only introspection.
     Meta = 10,
+    /// `ALTER TABLE ...` schema mutation.
+    Alter = 11,
+    /// `EXPLAIN ...` read-only query plan introspection.
+    Explain = 12,
     /// Unrecognized SQL verb (treated conservatively as mutating).
     Unknown = 255,
 }
@@ -1089,24 +1110,21 @@ impl ServiceSupervisor {
         Ok(())
     }
 
-    /// Gate and dispatch a high-level service endpoint / IPC operation (`op`) across the
-    /// service policy & isolation boundary:
+    /// Check role availability (`RoleDisabled`), session credentials (`Unauthenticated`),
+    /// and RBAC role authorization (`Forbidden`) before staging or pre-filtering an incoming
+    /// mailbox request:
     ///
     /// 1. Verifies that the entry service (`svc-http` for network requests) and target service
     ///    (`svc-http`, `svc-sql`, or `svc-sh`) are provisioned under the current [`NodeRole`]
     ///    (returning [`ServiceError::RoleDisabled`] -> `503` if disabled by role).
     /// 2. Enforces the standing endpoint credential gate (`op.requires_session() => session_verified`,
     ///    returning [`ServiceError::Unauthenticated`] -> `401` if missing).
-    /// 3. If `target != ServiceId::Http`, mediates an authenticated inter-service [`IpcMessage`]
-    ///    from `svc-http` to `target` over [`IpcBus`] (checking `SvcSyscall::IpcSend` + `SVC_CAP_IPC`).
-    /// 4. Mediates the target service's required syscall and capability (`NetIo`, `StorageIo`,
-    ///    `Exec`, or `Open`) and executes the target service's ELF64 eBPF policy program with
-    ///    an in-stack [`StackCanaryImpl`] guard.
-    /// Check role availability (`RoleDisabled`) and session credential requirements (`Unauthenticated`)
-    /// before staging or pre-filtering an incoming mailbox request.
-    pub fn check_endpoint_access<const N: usize>(
+    /// 3. Enforces RBAC role authorization (`role.allows(op)`, returning
+    ///    [`ServiceError::Forbidden`] -> `403` when authenticated with an insufficient role).
+    pub fn check_endpoint_access_with_role<const N: usize>(
         &mut self,
         op: IpcOp,
+        role: Option<crate::rbac::Role>,
         via_http_gateway: bool,
         session_verified: bool,
         audit: &mut AuditLogImpl<N>,
@@ -1135,27 +1153,58 @@ impl ServiceSupervisor {
         }
 
         // 2. Standing Rule (Step 6): Refuse unauthenticated calls to credentialed endpoints BEFORE touching service state.
-        if op.requires_session() && !session_verified {
+        if op.requires_session() && (!session_verified || role.is_none()) {
             self.services[target_idx].policy_denials =
                 self.services[target_idx].policy_denials.wrapping_add(1);
             record_svc_audit(audit, 45, AuditVerdict::Denied, b"svc:auth:unauthenticated");
             return Err(ServiceError::Unauthenticated);
         }
 
+        // 3. Enterprise RBAC role authorization check (`403 Forbidden`).
+        if let Some(caller_role) = role
+            && !caller_role.allows(op)
+        {
+            self.services[target_idx].policy_denials =
+                self.services[target_idx].policy_denials.wrapping_add(1);
+            record_svc_audit(audit, 45, AuditVerdict::Denied, b"svc:rbac:forbidden");
+            return Err(ServiceError::Forbidden);
+        }
+
         Ok(())
     }
 
-    /// Mediate an external HTTP/TCP/TLS endpoint or service entry point.
-    pub fn mediate_endpoint<const N: usize>(
+    /// Check role availability (`RoleDisabled`) and session credential requirements (`Unauthenticated`)
+    /// before staging or pre-filtering an incoming mailbox request.
+    ///
+    /// Legacy wrapper delegating to [`ServiceSupervisor::check_endpoint_access_with_role`]
+    /// with `Role::Admin` when `session_verified` is `true`.
+    pub fn check_endpoint_access<const N: usize>(
         &mut self,
         op: IpcOp,
+        via_http_gateway: bool,
+        session_verified: bool,
+        audit: &mut AuditLogImpl<N>,
+    ) -> Result<(), ServiceError> {
+        let role = if session_verified {
+            Some(crate::rbac::Role::Admin)
+        } else {
+            None
+        };
+        self.check_endpoint_access_with_role(op, role, via_http_gateway, session_verified, audit)
+    }
+
+    /// Mediate an external HTTP/TCP/TLS endpoint or service entry point with explicit RBAC [`crate::rbac::Role`] enforcement.
+    pub fn mediate_endpoint_with_role<const N: usize>(
+        &mut self,
+        op: IpcOp,
+        role: Option<crate::rbac::Role>,
         via_http_gateway: bool,
         session_verified: bool,
         audit: &mut AuditLogImpl<N>,
     ) -> Result<u64, ServiceError> {
         let target = op.target_service();
         let target_idx = target.index();
-        self.check_endpoint_access(op, via_http_gateway, session_verified, audit)?;
+        self.check_endpoint_access_with_role(op, role, via_http_gateway, session_verified, audit)?;
 
         // 3. When arriving over HTTP/HTTPS, `svc-http` must be loaded and allowed `NetIo`.
         if via_http_gateway {
@@ -1219,12 +1268,31 @@ impl ServiceSupervisor {
         Ok(ret)
     }
 
+    /// Mediate an external HTTP/TCP/TLS endpoint or service entry point.
+    ///
+    /// Legacy wrapper delegating to [`ServiceSupervisor::mediate_endpoint_with_role`]
+    /// with `Role::Admin` when `session_verified` is `true`.
+    pub fn mediate_endpoint<const N: usize>(
+        &mut self,
+        op: IpcOp,
+        via_http_gateway: bool,
+        session_verified: bool,
+        audit: &mut AuditLogImpl<N>,
+    ) -> Result<u64, ServiceError> {
+        let role = if session_verified {
+            Some(crate::rbac::Role::Admin)
+        } else {
+            None
+        };
+        self.mediate_endpoint_with_role(op, role, via_http_gateway, session_verified, audit)
+    }
+
     /// Stage an incoming request path and body into `svc`'s [`IpcMailbox`] prior to
     /// or immediately after endpoint mediation so the target service handler reads
     /// exclusively from its isolated mailbox buffer.
     ///
     /// Rejects any `path` exceeding [`IPC_MAILBOX_PATH_CAP`] (`64` bytes) or `body`
-    /// exceeding [`IPC_MAILBOX_BODY_CAP`] (`256` bytes) with [`ServiceError::PayloadTooLarge`]
+    /// exceeding [`IPC_MAILBOX_BODY_CAP`] (`2048` bytes) with [`ServiceError::PayloadTooLarge`]
     /// instead of silently truncating.
     pub fn stage_mailbox_request(
         &mut self,
@@ -1422,6 +1490,7 @@ impl ServiceSupervisor {
                             | IpcOp::VaultWrite
                             | IpcOp::GuardControl
                             | IpcOp::CronControl
+                            | IpcOp::UserAdmin
                     );
                     (toks, Ring3SqlVerb::None, mutating)
                 }
@@ -1496,14 +1565,18 @@ impl ServiceSupervisor {
             worker_code[0] = 0x0F;
             worker_code[1] = 0x0B;
         }
-        let expected_fnv = compute_ring3_mailbox_fnv1a(svc, seed, path, body);
+        // The hardware `CPL=3` worker mailbox page stages up to 512 body bytes (`0x50..0x250`,
+        // canary at `0x260`), while the Ring-0 pre-filter validates the full `IPC_MAILBOX_BODY_CAP`
+        // (`2048` B). Hash the exact 512-byte prefix staged into the hardware worker page.
+        let hw_body = &body[..body.len().min(512)];
+        let expected_fnv = compute_ring3_mailbox_fnv1a(svc, seed, path, hw_body);
         match hook(
             svc,
             &worker_code[..worker_len],
             canary,
             is_vfs_op,
             path,
-            body,
+            hw_body,
             expected_fnv,
         ) {
             Ring3MailboxHwVerdict::Ok(hw_fnv) => {
@@ -2347,6 +2420,12 @@ pub fn ring3_parse_sql_body(body: &[u8]) -> Option<(u8, Ring3SqlVerb, bool)> {
     ring3_parse_sql_body_for_op(body, false)
 }
 
+/// Alias for [`ring3_parse_sql_body`]: tokenize and classify a Ring-3 SQL request
+/// (including `ALTER` as mutating and `EXPLAIN` as read-only).
+pub fn parse_ring3_sql_request(body: &[u8]) -> Option<(u8, Ring3SqlVerb, bool)> {
+    ring3_parse_sql_body_for_op(body, false)
+}
+
 fn ring3_parse_sql_body_for_op(
     body: &[u8],
     allow_empty_as_tables: bool,
@@ -2459,10 +2538,14 @@ fn ring3_parse_sql_body_for_op(
         Ring3SqlVerb::Commit
     } else if eq_ascii_nocase(verb_bytes, b"ROLLBACK") {
         Ring3SqlVerb::Rollback
+    } else if eq_ascii_nocase(verb_bytes, b"ALTER") {
+        Ring3SqlVerb::Alter
+    } else if eq_ascii_nocase(verb_bytes, b"EXPLAIN") {
+        Ring3SqlVerb::Explain
     } else {
         return None;
     };
-    let is_mutating = !is_ro;
+    let is_mutating = !(is_ro || verb == Ring3SqlVerb::Explain);
 
     let toks = ring3_count_sql_tokens(trimmed);
     if toks == 0 {
@@ -3610,6 +3693,190 @@ mod tests {
                 &mut resp,
             ),
             Err(ServiceError::SandboxTrap)
+        );
+    }
+
+    #[test]
+    fn rbac_role_and_unauthenticated_refusal_matrix_across_all_node_roles() {
+        use crate::rbac::Role;
+
+        let mut audit: AuditLogImpl<64> = AuditLogImpl::new();
+        let node_roles = [NodeRole::Full, NodeRole::Wfe, NodeRole::Sql, NodeRole::Shell];
+        let ops = [
+            IpcOp::AuditRead,
+            IpcOp::MetricsRead,
+            IpcOp::UserAdmin,
+            IpcOp::SqlQuery,
+            IpcOp::SqlMutate,
+            IpcOp::VfsWrite,
+            IpcOp::VfsDelete,
+            IpcOp::ShellExec,
+            IpcOp::TriadRpc,
+            IpcOp::VaultRead,
+            IpcOp::VaultWrite,
+            IpcOp::HttpGetMemTelemetry,
+        ];
+
+        for node_role in node_roles {
+            let mut sup = ServiceSupervisor::empty();
+            sup.init_role(node_role, 2026);
+
+            for op in ops {
+                let target = op.target_service();
+                for via_http in [false, true] {
+                    let role_enabled =
+                        node_role.allows(target) && (!via_http || node_role.allows(ServiceId::Http));
+
+                    // 1. Unauthenticated caller MUST be refused (`RoleDisabled` if service unloaded,
+                    //    `Unauthenticated` if op requires a session, `Ok` only for public `SqlQuery`).
+                    let unauth = sup.mediate_endpoint_with_role(op, None, via_http, false, &mut audit);
+                    if !role_enabled {
+                        assert_eq!(
+                            unauth,
+                            Err(ServiceError::RoleDisabled),
+                            "unauth node={node_role:?} op={op:?} gw={via_http}"
+                        );
+                    } else if op.requires_session() {
+                        assert_eq!(
+                            unauth,
+                            Err(ServiceError::Unauthenticated),
+                            "unauth node={node_role:?} op={op:?} gw={via_http}"
+                        );
+                    } else {
+                        assert!(
+                            unauth.is_ok(),
+                            "public op {op:?} on node={node_role:?} gw={via_http} should pass"
+                        );
+                    }
+
+                    // 2. Claiming `session_verified=true` with `role=None` on a protected op MUST still fail closed (`Unauthenticated`).
+                    if role_enabled && op.requires_session() {
+                        assert_eq!(
+                            sup.mediate_endpoint_with_role(op, None, via_http, true, &mut audit),
+                            Err(ServiceError::Unauthenticated),
+                            "missing role on protected op={op:?} must return Unauthenticated"
+                        );
+                    }
+
+                    // 3. Authenticated caller with EACH RBAC role MUST enforce `Forbidden` vs `Ok`:
+                    for rbac_role in Role::ALL {
+                        let res = sup.mediate_endpoint_with_role(
+                            op,
+                            Some(rbac_role),
+                            via_http,
+                            true,
+                            &mut audit,
+                        );
+                        if !role_enabled {
+                            assert_eq!(
+                                res,
+                                Err(ServiceError::RoleDisabled),
+                                "node={node_role:?} rbac={rbac_role:?} op={op:?} gw={via_http}"
+                            );
+                        } else if !rbac_role.allows(op) {
+                            assert_eq!(
+                                res,
+                                Err(ServiceError::Forbidden),
+                                "insufficient role node={node_role:?} rbac={rbac_role:?} op={op:?} gw={via_http}"
+                            );
+                        } else {
+                            assert!(
+                                res.is_ok(),
+                                "authorized node={node_role:?} rbac={rbac_role:?} op={op:?} gw={via_http} got {res:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring3_sql_alter_explain_and_2048b_mailbox_body_cap() {
+        assert_eq!(IPC_MAILBOX_BODY_CAP, 2048);
+
+        // ALTER is mutating; EXPLAIN is read-only.
+        let (toks_alt, verb_alt, mut_alt) =
+            parse_ring3_sql_request(b"ALTER TABLE kv ADD COLUMN tag TEXT DEFAULT 'x'").unwrap();
+        assert_eq!(verb_alt, Ring3SqlVerb::Alter);
+        assert!(mut_alt);
+        assert!(toks_alt >= 7);
+
+        let (toks_exp, verb_exp, mut_exp) =
+            parse_ring3_sql_request(b"EXPLAIN SELECT * FROM kv WHERE k = 'a'").unwrap();
+        assert_eq!(verb_exp, Ring3SqlVerb::Explain);
+        assert!(!mut_exp);
+        assert!(toks_exp >= 8);
+
+        let mut sup = ServiceSupervisor::empty();
+        let mut audit: AuditLogImpl<32> = AuditLogImpl::new();
+        sup.init_role(NodeRole::Full, 0xABCD_1234);
+
+        // ALTER on read-only SqlQuery channel is refused; ALTER on SqlMutate passes pre-filter.
+        sup.stage_mailbox_request(
+            ServiceId::Sql,
+            b"/sql",
+            b"ALTER TABLE kv ADD COLUMN owner INT",
+        )
+        .unwrap();
+        assert_eq!(
+            sup.validate_mailbox_request_prefilter(IpcOp::SqlQuery, &mut audit),
+            Err(ServiceError::Unauthenticated)
+        );
+        let sum_alt = sup
+            .validate_mailbox_request_prefilter(IpcOp::SqlMutate, &mut audit)
+            .unwrap();
+        assert_eq!(sum_alt.sql_verb, Ring3SqlVerb::Alter);
+        assert!(sum_alt.is_mutating);
+
+        // EXPLAIN passes read-only SqlQuery channel.
+        sup.stage_mailbox_request(ServiceId::Sql, b"/sql", b"EXPLAIN SELECT * FROM kv")
+            .unwrap();
+        let sum_exp = sup
+            .validate_mailbox_request_prefilter(IpcOp::SqlQuery, &mut audit)
+            .unwrap();
+        assert_eq!(sum_exp.sql_verb, Ring3SqlVerb::Explain);
+        assert!(!sum_exp.is_mutating);
+
+        // Wide 1024-byte SQL query (> old 256B cap, > 512B hw worker page prefix) validates cleanly
+        // both with and without the hardware CPL=3 mailbox hook; 2049-byte query returns PayloadTooLarge.
+        let mut wide_sql = [b' '; 1024];
+        let prefix = b"SELECT k FROM kv WHERE k = '";
+        wide_sql[..prefix.len()].copy_from_slice(prefix);
+        let mut idx = prefix.len();
+        while idx < 1023 {
+            wide_sql[idx] = b'a';
+            idx += 1;
+        }
+        wide_sql[1023] = b'\'';
+
+        fn mock_hw_512(
+            _svc: ServiceId,
+            _code: &[u8],
+            _canary: u32,
+            _is_vfs: bool,
+            _path: &[u8],
+            body: &[u8],
+            expected_fnv: u64,
+        ) -> Ring3MailboxHwVerdict {
+            if body.len() > 512 {
+                return Ring3MailboxHwVerdict::RejectedBody;
+            }
+            Ring3MailboxHwVerdict::Ok(expected_fnv)
+        }
+        sup.set_ring3_mailbox_hw_hook(mock_hw_512);
+        sup.stage_mailbox_request(ServiceId::Sql, b"/sql", &wide_sql)
+            .unwrap();
+        let sum_wide = sup
+            .validate_mailbox_request_prefilter(IpcOp::SqlQuery, &mut audit)
+            .unwrap();
+        assert_eq!(sum_wide.sql_verb, Ring3SqlVerb::Select);
+        assert!(!sum_wide.is_mutating);
+
+        let oversized = [b'a'; IPC_MAILBOX_BODY_CAP + 1];
+        assert_eq!(
+            sup.stage_mailbox_request(ServiceId::Sql, b"/sql", &oversized),
+            Err(ServiceError::PayloadTooLarge)
         );
     }
 }

@@ -6158,6 +6158,13 @@ fn build_service_error_response(err: crate::svc_runtime::ServiceError, out: &mut
             out,
         )
         .unwrap_or(0),
+        ServiceError::Forbidden => HttpImpl::build_response(
+            403,
+            b"text/plain",
+            b"error: EACCES (insufficient RBAC role)\n",
+            out,
+        )
+        .unwrap_or(0),
         ServiceError::CapabilityDenied
         | ServiceError::SeccompDenied
         | ServiceError::ImaVerificationFailed

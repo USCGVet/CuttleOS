@@ -89,6 +89,7 @@ pub mod power;
 pub mod proc_vm;
 pub mod quota;
 pub mod random;
+pub mod rbac;
 pub mod slab_alloc;
 pub mod smp;
 pub mod sntp;

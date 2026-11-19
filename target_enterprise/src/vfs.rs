@@ -46,8 +46,9 @@
 
 use alloc::vec::Vec;
 use cuttle_contracts::{
-    FileStat, Filesystem, FsError, FsHandle, Vfs, FS_MAX_MOUNTS, FS_NAME_MAX, FS_O_ACCMODE,
-    FS_O_CREATE, FS_O_EXCL, FS_O_RDONLY, FS_O_RDWR, FS_O_TRUNC, FS_O_WRONLY, FS_PATH_MAX,
+    FileStat, Filesystem, FsError, FsHandle, Vfs, FS_MAX_MOUNTS, FS_MODE_FILE, FS_MODE_PERM_MASK,
+    FS_NAME_MAX, FS_O_ACCMODE, FS_O_CREATE, FS_O_EXCL, FS_O_RDONLY, FS_O_RDWR, FS_O_TRUNC,
+    FS_O_WRONLY, FS_PATH_MAX,
 };
 
 /// Maximum number of VFS inodes supported when [`MemRamFs::is_paged_mode`] is active.
@@ -309,6 +310,148 @@ fn strip_mount_prefix<'a>(path: &'a [u8], mount_point: &[u8]) -> &'a [u8] {
 }
 
 // ============================================================
+// POSIX-style VFS ownership & permission enforcement
+// ============================================================
+
+/// Caller credentials evaluated by permission-checked [`MemRamFs`] operations
+/// (`open_as`, `unlink_as`, `chmod`, `chown`, `check_perm`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CallerCreds {
+    /// Effective user ID (`0` = root/admin).
+    pub uid: u16,
+    /// Effective primary group ID.
+    pub gid: u16,
+    /// Supplementary group IDs (up to 4).
+    pub extra_gids: [u16; 4],
+    /// Count of valid entries in `extra_gids` (`0..=4`).
+    pub extra_gid_count: u8,
+    /// Administrative privilege flag (`Role::Admin` or `uid == 0`).
+    pub is_admin: bool,
+}
+
+impl CallerCreds {
+    /// Construct administrative (`uid=0, gid=0, is_admin=true`) credentials.
+    pub const fn root() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            extra_gids: [0u16; 4],
+            extra_gid_count: 0,
+            is_admin: true,
+        }
+    }
+
+    /// Construct non-privileged (unless `uid == 0`) user credentials with no supplementary groups.
+    pub const fn user(uid: u16, gid: u16) -> Self {
+        Self {
+            uid,
+            gid,
+            extra_gids: [0u16; 4],
+            extra_gid_count: 0,
+            is_admin: uid == 0,
+        }
+    }
+
+    /// Construct user credentials with explicit supplementary groups and admin flag.
+    pub const fn with_groups(
+        uid: u16,
+        gid: u16,
+        extra_gids: [u16; 4],
+        extra_gid_count: u8,
+        is_admin: bool,
+    ) -> Self {
+        Self {
+            uid,
+            gid,
+            extra_gids,
+            extra_gid_count,
+            is_admin: is_admin || uid == 0,
+        }
+    }
+
+    /// Returns `true` iff `self` belongs to `target_gid` (primary or supplementary).
+    pub const fn in_group(&self, target_gid: u16) -> bool {
+        if self.gid == target_gid {
+            return true;
+        }
+        let cnt = if (self.extra_gid_count as usize) > 4 {
+            4
+        } else {
+            self.extra_gid_count as usize
+        };
+        let mut i = 0usize;
+        while i < cnt {
+            if self.extra_gids[i] == target_gid {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// Error returned by POSIX permission-checked [`MemRamFs`] operations without modifying
+/// the locked [`cuttle_contracts::FsError`] discriminant table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VfsPermError {
+    /// Caller lacks required POSIX `rwx` permission or ownership/admin authority (`EACCES`/`EPERM`).
+    PermissionDenied,
+    /// Underlying filesystem error.
+    Fs(FsError),
+}
+
+impl From<FsError> for VfsPermError {
+    fn from(err: FsError) -> Self {
+        VfsPermError::Fs(err)
+    }
+}
+
+/// Default POSIX permission mode assigned to a newly seeded or created regular file
+/// based on its normalized absolute path:
+/// - `/bin/*` and `/sbin/*` -> `0o755`
+/// - `/etc/identity.cttl` -> `0o600`
+/// - all other regular files -> `0o644`
+pub fn default_mode_for_path(norm_path: &[u8]) -> u16 {
+    if bytes_eq(norm_path, b"/etc/identity.cttl") {
+        0o600
+    } else if path_has_prefix(norm_path, b"/bin") || path_has_prefix(norm_path, b"/sbin") {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+/// Evaluate standard POSIX owner/group/other permission precedence against `(inode_uid, inode_gid, inode_mode)`.
+///
+/// - Admin (`creds.is_admin || creds.uid == 0`) always passes.
+/// - Otherwise selects strictly ONE class in order: owner (`uid == inode_uid`), else group
+///   (`creds.in_group(inode_gid)`), else other, and checks all requested `r`/`w`/`x` bits.
+pub const fn check_inode_perm(
+    inode_uid: u16,
+    inode_gid: u16,
+    inode_mode: u16,
+    creds: &CallerCreds,
+    want_r: bool,
+    want_w: bool,
+    want_x: bool,
+) -> bool {
+    if creds.is_admin || creds.uid == 0 {
+        return true;
+    }
+    let class_bits: u16 = if creds.uid == inode_uid {
+        (inode_mode >> 6) & 0o7
+    } else if creds.in_group(inode_gid) {
+        (inode_mode >> 3) & 0o7
+    } else {
+        inode_mode & 0o7
+    };
+    let req: u16 = (if want_r { 0o4 } else { 0 })
+        | (if want_w { 0o2 } else { 0 })
+        | (if want_x { 0o1 } else { 0 });
+    (class_bits & req) == req
+}
+
+// ============================================================
 // MemRamFs — in-memory reference Filesystem impl
 // ============================================================
 
@@ -333,6 +476,12 @@ struct RamInode {
     /// Modification time in Unix seconds (caller-supplied at create
     /// time; the ramfs has no clock source of its own).
     mtime: u64,
+    /// Owner user ID (`0` = root/admin).
+    uid: u16,
+    /// Owner group ID (`0` = admin group).
+    gid: u16,
+    /// POSIX permission bits (`0o000..=0o777`).
+    mode: u16,
 }
 
 const EMPTY_INODE: RamInode = RamInode {
@@ -343,6 +492,9 @@ const EMPTY_INODE: RamInode = RamInode {
     data_len: 0,
     capacity: 0,
     mtime: 0,
+    uid: 0,
+    gid: 0,
+    mode: 0o644,
 };
 
 /// Per-open-file table entry.
@@ -823,6 +975,9 @@ impl<const I: usize, const P: usize> MemRamFs<I, P> {
             slot.data_len = contents.len() as u32;
             slot.capacity = cap as u32;
             slot.mtime = mtime;
+            slot.uid = 0;
+            slot.gid = 0;
+            slot.mode = default_mode_for_path(&norm[..n]);
             self.mark_inode_dirty(idx);
             self.mutation_seq = self.mutation_seq.wrapping_add(1);
             return Ok(idx as u32);
@@ -855,6 +1010,9 @@ impl<const I: usize, const P: usize> MemRamFs<I, P> {
         slot.data_len = contents.len() as u32;
         slot.capacity = cap as u32;
         slot.mtime = mtime;
+        slot.uid = 0;
+        slot.gid = 0;
+        slot.mode = default_mode_for_path(&norm[..n]);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(idx as u32)
     }
@@ -909,6 +1067,9 @@ impl<const I: usize, const P: usize> MemRamFs<I, P> {
         slot.data_len = dlen as u32;
         slot.capacity = dlen as u32;
         slot.mtime = mtime;
+        slot.uid = 0;
+        slot.gid = 0;
+        slot.mode = default_mode_for_path(&norm[..n]);
         self.mark_inode_dirty(slot_idx);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(())
@@ -1026,6 +1187,250 @@ impl<const I: usize, const P: usize> MemRamFs<I, P> {
             return None;
         }
         Some(self.inode_at(idx).mtime)
+    }
+
+    /// Inspect POSIX ownership and permission metadata `(uid, gid, mode)` of an occupied
+    /// inode slot (`0..max_inodes()`).
+    pub fn inode_meta(&self, idx: usize) -> Option<(u16, u16, u16)> {
+        if idx >= self.inode_slots_len() || !self.inode_at(idx).used {
+            return None;
+        }
+        let ino = self.inode_at(idx);
+        Some((ino.uid, ino.gid, ino.mode))
+    }
+
+    /// Look up POSIX ownership and permission metadata `(uid, gid, mode)` by path.
+    pub fn path_meta(&self, path: &[u8]) -> Option<(u16, u16, u16)> {
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm).ok()?;
+        let idx = self.find_inode(&norm[..n])?;
+        self.inode_meta(idx)
+    }
+
+    /// Restore persisted `(uid, gid, mode)` onto an existing file during boot/state reload.
+    /// Rejects modes exceeding `0o777` with [`FsError::BadPath`].
+    pub fn set_inode_meta_unchecked(
+        &mut self,
+        path: &[u8],
+        uid: u16,
+        gid: u16,
+        mode: u16,
+    ) -> Result<(), FsError> {
+        if mode > FS_MODE_PERM_MASK {
+            return Err(FsError::BadPath);
+        }
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm)?;
+        let idx = self.find_inode(&norm[..n]).ok_or(FsError::NotFound)?;
+        let ino = self.inode_mut(idx);
+        ino.uid = uid;
+        ino.gid = gid;
+        ino.mode = mode;
+        if self.paged_mode {
+            self.mark_inode_dirty(idx);
+        }
+        Ok(())
+    }
+
+    /// Invoke `f(path, uid, gid, mode)` for every occupied inode whose `(uid, gid, mode)` differs
+    /// from its boot default `(0, 0, default_mode_for_path(path))`.
+    pub fn for_each_non_default_meta<F: FnMut(&[u8], u16, u16, u16)>(&self, mut f: F) {
+        let len = self.inode_slots_len();
+        let mut i = 0usize;
+        while i < len {
+            let ino = self.inode_at(i);
+            if ino.used {
+                let p = &ino.path[..ino.path_len as usize];
+                let def_mode = default_mode_for_path(p);
+                if ino.uid != 0 || ino.gid != 0 || ino.mode != def_mode {
+                    f(p, ino.uid, ino.gid, ino.mode);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Check whether `creds` satisfies `(want_r, want_w, want_x)` on `path` under POSIX
+    /// owner/group/other permission rules.
+    pub fn check_perm(
+        &self,
+        path: &[u8],
+        creds: &CallerCreds,
+        want_r: bool,
+        want_w: bool,
+        want_x: bool,
+    ) -> Result<bool, FsError> {
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm)?;
+        if &norm[..n] == b"/" {
+            return Err(FsError::IsADir);
+        }
+        let idx = self.find_inode(&norm[..n]).ok_or(FsError::NotFound)?;
+        let ino = self.inode_at(idx);
+        Ok(check_inode_perm(
+            ino.uid, ino.gid, ino.mode, creds, want_r, want_w, want_x,
+        ))
+    }
+
+    /// Open `path` with POSIX `rwx` enforcement for `creds`, leaving the locked
+    /// [`Filesystem::open`] trait unchanged.
+    ///
+    /// - Existing files are checked BEFORE opening or truncating (`FS_O_TRUNC` never truncates
+    ///   a file the caller lacks write permission on).
+    /// - Newly created files are owned by `(creds.uid, creds.gid)` with [`default_mode_for_path`].
+    /// - Non-admin callers are denied creating or modifying `/etc/identity.cttl`.
+    pub fn open_as(
+        &mut self,
+        path: &[u8],
+        flags: u32,
+        creds: &CallerCreds,
+    ) -> Result<FsHandle, VfsPermError> {
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm)?;
+        let norm_slice = &norm[..n];
+        if norm_slice == b"/" {
+            return Err(VfsPermError::Fs(FsError::IsADir));
+        }
+
+        let access = flags & FS_O_ACCMODE;
+        if access != FS_O_RDONLY && access != FS_O_WRONLY && access != FS_O_RDWR {
+            return Err(VfsPermError::Fs(FsError::BadPath));
+        }
+        let wants_read = access == FS_O_RDONLY || access == FS_O_RDWR;
+        let wants_write = access == FS_O_WRONLY || access == FS_O_RDWR;
+        let create = (flags & FS_O_CREATE) != 0;
+        let trunc = (flags & FS_O_TRUNC) != 0;
+
+        if bytes_eq(norm_slice, b"/etc/identity.cttl") && !(creds.is_admin || creds.uid == 0) {
+            return Err(VfsPermError::PermissionDenied);
+        }
+
+        if let Some(idx) = self.find_inode(norm_slice) {
+            let ino = self.inode_at(idx);
+            if !check_inode_perm(
+                ino.uid,
+                ino.gid,
+                ino.mode,
+                creds,
+                wants_read,
+                wants_write || trunc,
+                false,
+            ) {
+                return Err(VfsPermError::PermissionDenied);
+            }
+            return Ok(self.open(path, flags)?);
+        }
+
+        if !create {
+            return Err(VfsPermError::Fs(FsError::NotFound));
+        }
+        let handle = self.open(path, flags)?;
+        if let Some(new_idx) = self.find_inode(norm_slice) {
+            let ino = self.inode_mut(new_idx);
+            ino.uid = creds.uid;
+            ino.gid = creds.gid;
+            ino.mode = default_mode_for_path(norm_slice);
+            if self.paged_mode {
+                self.mark_inode_dirty(new_idx);
+            }
+        }
+        Ok(handle)
+    }
+
+    /// Remove `path` after verifying POSIX write permission for `creds`.
+    /// Non-admin callers cannot unlink built-in system files or `/etc/identity.cttl`.
+    pub fn unlink_as(&mut self, path: &[u8], creds: &CallerCreds) -> Result<(), VfsPermError> {
+        if self.read_only {
+            return Err(VfsPermError::Fs(FsError::ReadOnly));
+        }
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm)?;
+        let norm_slice = &norm[..n];
+        if norm_slice == b"/" {
+            return Err(VfsPermError::Fs(FsError::IsADir));
+        }
+        if (is_builtin_system_file(norm_slice) || bytes_eq(norm_slice, b"/etc/identity.cttl"))
+            && !(creds.is_admin || creds.uid == 0)
+        {
+            return Err(VfsPermError::PermissionDenied);
+        }
+        let idx = self
+            .find_inode(norm_slice)
+            .ok_or(VfsPermError::Fs(FsError::NotFound))?;
+        let ino = self.inode_at(idx);
+        if !check_inode_perm(ino.uid, ino.gid, ino.mode, creds, false, true, false) {
+            return Err(VfsPermError::PermissionDenied);
+        }
+        Ok(self.unlink(path)?)
+    }
+
+    /// Update POSIX permission bits (`0o000..=0o777`) on `path`.
+    /// Permitted only for the file's owner (`creds.uid == inode.uid`) or an admin.
+    /// Rejects modes `> 0o777` without silent bit truncation.
+    pub fn chmod(
+        &mut self,
+        path: &[u8],
+        mode: u16,
+        creds: &CallerCreds,
+    ) -> Result<(), VfsPermError> {
+        if self.read_only {
+            return Err(VfsPermError::Fs(FsError::ReadOnly));
+        }
+        if mode > FS_MODE_PERM_MASK {
+            return Err(VfsPermError::Fs(FsError::BadPath));
+        }
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm)?;
+        let norm_slice = &norm[..n];
+        if norm_slice == b"/" {
+            return Err(VfsPermError::Fs(FsError::IsADir));
+        }
+        let idx = self
+            .find_inode(norm_slice)
+            .ok_or(VfsPermError::Fs(FsError::NotFound))?;
+        let owner_uid = self.inode_at(idx).uid;
+        if !(creds.is_admin || creds.uid == 0 || creds.uid == owner_uid) {
+            return Err(VfsPermError::PermissionDenied);
+        }
+        self.inode_mut(idx).mode = mode;
+        if self.paged_mode {
+            self.mark_inode_dirty(idx);
+        }
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Update owner `(uid, gid)` on `path`. Permitted strictly for admin (`creds.is_admin || creds.uid == 0`).
+    pub fn chown(
+        &mut self,
+        path: &[u8],
+        uid: u16,
+        gid: u16,
+        creds: &CallerCreds,
+    ) -> Result<(), VfsPermError> {
+        if self.read_only {
+            return Err(VfsPermError::Fs(FsError::ReadOnly));
+        }
+        if !(creds.is_admin || creds.uid == 0) {
+            return Err(VfsPermError::PermissionDenied);
+        }
+        let mut norm = [0u8; FS_PATH_MAX];
+        let n = normalise_path(path, &mut norm)?;
+        let norm_slice = &norm[..n];
+        if norm_slice == b"/" {
+            return Err(VfsPermError::Fs(FsError::IsADir));
+        }
+        let idx = self
+            .find_inode(norm_slice)
+            .ok_or(VfsPermError::Fs(FsError::NotFound))?;
+        let ino = self.inode_mut(idx);
+        ino.uid = uid;
+        ino.gid = gid;
+        if self.paged_mode {
+            self.mark_inode_dirty(idx);
+        }
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        Ok(())
     }
 
     /// Update the modification timestamp (`mtime`) of an existing regular file.
@@ -1277,6 +1682,9 @@ impl<const I: usize, const P: usize> Filesystem for MemRamFs<I, P> {
                     inode_slot.data_len = 0;
                     inode_slot.capacity = 0;
                     inode_slot.mtime = 0;
+                    inode_slot.uid = 0;
+                    inode_slot.gid = 0;
+                    inode_slot.mode = default_mode_for_path(&norm[..n]);
                     self.mark_inode_dirty(idx);
                     self.mutation_seq = self.mutation_seq.wrapping_add(1);
                     idx
@@ -1306,6 +1714,9 @@ impl<const I: usize, const P: usize> Filesystem for MemRamFs<I, P> {
                     inode_slot.data_len = 0;
                     inode_slot.capacity = init_cap;
                     inode_slot.mtime = 0;
+                    inode_slot.uid = 0;
+                    inode_slot.gid = 0;
+                    inode_slot.mode = default_mode_for_path(&norm[..n]);
                     self.mutation_seq = self.mutation_seq.wrapping_add(1);
                     idx
                 }
@@ -1491,7 +1902,9 @@ impl<const I: usize, const P: usize> Filesystem for MemRamFs<I, P> {
         }
         let idx = self.find_inode(&norm[..n]).ok_or(FsError::NotFound)?;
         let inode = self.inode_at(idx);
-        Ok(FileStat::file(inode.data_len as u64, inode.mtime))
+        let mut st = FileStat::file(inode.data_len as u64, inode.mtime);
+        st.mode = FS_MODE_FILE | (inode.mode & FS_MODE_PERM_MASK);
+        Ok(st)
     }
 }
 
@@ -2594,5 +3007,178 @@ mod tests {
             [0xAAu8; 8],
             "normalise_path wrote partial segments into out before NameTooLong"
         );
+    }
+
+    #[test]
+    fn vfs_posix_defaults_and_stat_mode_reflect_inode_permissions() {
+        let mut fs: MemRamFs<8, 1024> = MemRamFs::new();
+        fs.seed_file(b"/var/note.txt", b"hello", 32, 1).unwrap();
+        fs.seed_file(b"/bin/fib", b"ELF", 32, 2).unwrap();
+        fs.seed_file(b"/sbin/svc-http", b"ELF", 32, 3).unwrap();
+        fs.seed_file(b"/etc/identity.cttl", b"ID", 32, 4).unwrap();
+
+        assert_eq!(fs.path_meta(b"/var/note.txt"), Some((0, 0, 0o644)));
+        assert_eq!(fs.path_meta(b"/bin/fib"), Some((0, 0, 0o755)));
+        assert_eq!(fs.path_meta(b"/sbin/svc-http"), Some((0, 0, 0o755)));
+        assert_eq!(fs.path_meta(b"/etc/identity.cttl"), Some((0, 0, 0o600)));
+
+        assert_eq!(fs.stat(b"/var/note.txt").unwrap().mode, MODE_FILE | 0o644);
+        assert_eq!(fs.stat(b"/bin/fib").unwrap().mode, MODE_FILE | 0o755);
+        assert_eq!(fs.stat(b"/sbin/svc-http").unwrap().mode, MODE_FILE | 0o755);
+        assert_eq!(
+            fs.stat(b"/etc/identity.cttl").unwrap().mode,
+            MODE_FILE | 0o600
+        );
+    }
+
+    #[test]
+    fn vfs_posix_owner_group_other_precedence_and_admin_override() {
+        let mut fs: MemRamFs<8, 1024> = MemRamFs::new();
+        let root = CallerCreds::root();
+        let alice = CallerCreds::with_groups(1000, 200, [300, 0, 0, 0], 1, false);
+        let bob_same_group = CallerCreds::user(1001, 200);
+        let carol_extra_group = CallerCreds::with_groups(1002, 500, [200, 0, 0, 0], 1, false);
+        let dave_other = CallerCreds::user(1003, 999);
+
+        // Alice creates `/var/report.txt` -> inherits uid=1000, gid=200, mode=0o644.
+        let h = fs
+            .open_as(b"/var/report.txt", FS_O_CREATE | FS_O_RDWR, &alice)
+            .unwrap();
+        assert_eq!(fs.write(h, 0, b"confidential").unwrap(), 12);
+        fs.close(h).unwrap();
+        assert_eq!(fs.path_meta(b"/var/report.txt"), Some((1000, 200, 0o644)));
+
+        // Alice restricts mode to 0o640 (owner rw, group r, other none).
+        fs.chmod(b"/var/report.txt", 0o640, &alice).unwrap();
+        assert_eq!(fs.stat(b"/var/report.txt").unwrap().mode, MODE_FILE | 0o640);
+
+        // Owner can read & write; primary group & supplementary group can read only; other denied.
+        assert!(fs.check_perm(b"/var/report.txt", &alice, true, true, false).unwrap());
+        assert!(fs.check_perm(b"/var/report.txt", &bob_same_group, true, false, false).unwrap());
+        assert!(!fs.check_perm(b"/var/report.txt", &bob_same_group, false, true, false).unwrap());
+        assert!(fs.check_perm(b"/var/report.txt", &carol_extra_group, true, false, false).unwrap());
+        assert!(!fs.check_perm(b"/var/report.txt", &dave_other, true, false, false).unwrap());
+
+        // Denied `open_as` with `FS_O_TRUNC` MUST NOT truncate the file!
+        assert_eq!(
+            fs.open_as(b"/var/report.txt", FS_O_RDWR | FS_O_TRUNC, &bob_same_group),
+            Err(VfsPermError::PermissionDenied)
+        );
+        assert_eq!(
+            fs.open_as(b"/var/report.txt", FS_O_RDONLY, &dave_other),
+            Err(VfsPermError::PermissionDenied)
+        );
+        assert_eq!(fs.stat(b"/var/report.txt").unwrap().size, 12);
+
+        // POSIX class precedence: if mode is 0o077 (owner=0, group=rwx, other=rwx),
+        // owner MUST still be denied (must NOT fall through to group/other bits!).
+        fs.chmod(b"/var/report.txt", 0o077, &alice).unwrap();
+        assert!(!fs.check_perm(b"/var/report.txt", &alice, true, false, false).unwrap());
+        assert!(fs.check_perm(b"/var/report.txt", &bob_same_group, true, true, true).unwrap());
+        assert!(fs.check_perm(b"/var/report.txt", &dave_other, true, true, true).unwrap());
+
+        // Mode 0o000 denies everyone except admin (`uid=0` / `is_admin=true`).
+        fs.chmod(b"/var/report.txt", 0o000, &alice).unwrap();
+        assert!(!fs.check_perm(b"/var/report.txt", &alice, true, false, false).unwrap());
+        assert!(fs.check_perm(b"/var/report.txt", &root, true, true, true).unwrap());
+        let h_root = fs.open_as(b"/var/report.txt", FS_O_RDONLY, &root).unwrap();
+        fs.close(h_root).unwrap();
+    }
+
+    #[test]
+    fn vfs_posix_chmod_chown_unlink_and_protected_identity_file() {
+        let mut fs: MemRamFs<8, 1024> = MemRamFs::new();
+        let root = CallerCreds::root();
+        let alice = CallerCreds::user(1000, 200);
+        let bob = CallerCreds::user(1001, 200);
+
+        fs.seed_file(b"/etc/hostname", b"cuttle\n", 32, 1).unwrap();
+        let h = fs
+            .open_as(b"/var/alice.dat", FS_O_CREATE | FS_O_RDWR, &alice)
+            .unwrap();
+        fs.close(h).unwrap();
+
+        // Non-owner cannot chmod; invalid mode > 0o777 rejected without silent masking.
+        assert_eq!(
+            fs.chmod(b"/var/alice.dat", 0o666, &bob),
+            Err(VfsPermError::PermissionDenied)
+        );
+        assert_eq!(
+            fs.chmod(b"/var/alice.dat", 0o1777, &root),
+            Err(VfsPermError::Fs(FsError::BadPath))
+        );
+
+        // Non-admin (even owner) cannot chown; admin can chown.
+        assert_eq!(
+            fs.chown(b"/var/alice.dat", 1001, 200, &alice),
+            Err(VfsPermError::PermissionDenied)
+        );
+        fs.chown(b"/var/alice.dat", 1001, 300, &root).unwrap();
+        assert_eq!(fs.path_meta(b"/var/alice.dat"), Some((1001, 300, 0o644)));
+
+        // Non-admin cannot create, read, or unlink `/etc/identity.cttl` or unlink builtin system files.
+        assert_eq!(
+            fs.open_as(b"/etc/identity.cttl", FS_O_CREATE | FS_O_RDWR, &alice),
+            Err(VfsPermError::PermissionDenied)
+        );
+        let hid = fs
+            .open_as(b"/etc/identity.cttl", FS_O_CREATE | FS_O_RDWR, &root)
+            .unwrap();
+        fs.close(hid).unwrap();
+        assert_eq!(
+            fs.open_as(b"/etc/identity.cttl", FS_O_RDONLY, &alice),
+            Err(VfsPermError::PermissionDenied)
+        );
+        assert_eq!(
+            fs.unlink_as(b"/etc/identity.cttl", &alice),
+            Err(VfsPermError::PermissionDenied)
+        );
+        assert_eq!(
+            fs.unlink_as(b"/etc/hostname", &alice),
+            Err(VfsPermError::PermissionDenied)
+        );
+
+        // Alice (no longer owner of `/var/alice.dat` and not in gid 300) cannot unlink Bob's 0o644 file;
+        // Bob (owner) CAN unlink it!
+        assert_eq!(
+            fs.unlink_as(b"/var/alice.dat", &alice),
+            Err(VfsPermError::PermissionDenied)
+        );
+        fs.unlink_as(b"/var/alice.dat", &bob).unwrap();
+        assert_eq!(fs.stat(b"/var/alice.dat"), Err(FsError::NotFound));
+    }
+
+    #[test]
+    fn vfs_posix_metadata_survives_paged_mode_transitions_and_restore_hooks() {
+        let mut fs: MemRamFs<8, 1024> = MemRamFs::new();
+        let root = CallerCreds::root();
+        fs.seed_file(b"/var/def.txt", b"a", 16, 1).unwrap();
+        fs.seed_file(b"/var/custom.txt", b"b", 16, 2).unwrap();
+        fs.chown(b"/var/custom.txt", 1005, 2005, &root).unwrap();
+        fs.chmod(b"/var/custom.txt", 0o600, &root).unwrap();
+
+        // Only `/var/custom.txt` has non-default metadata.
+        let mut non_def_count = 0usize;
+        fs.for_each_non_default_meta(|p, u, g, m| {
+            non_def_count += 1;
+            assert_eq!(p, b"/var/custom.txt");
+            assert_eq!((u, g, m), (1005, 2005, 0o600));
+        });
+        assert_eq!(non_def_count, 1);
+
+        // Transition inline -> paged -> inline preserves ownership and mode.
+        fs.set_paged_mode(true);
+        assert_eq!(fs.path_meta(b"/var/custom.txt"), Some((1005, 2005, 0o600)));
+        fs.set_paged_mode(false);
+        assert_eq!(fs.path_meta(b"/var/custom.txt"), Some((1005, 2005, 0o600)));
+
+        // `set_inode_meta_unchecked` restores persisted metadata and rejects > 0o777.
+        assert_eq!(
+            fs.set_inode_meta_unchecked(b"/var/def.txt", 1, 2, 0o1000),
+            Err(FsError::BadPath)
+        );
+        fs.set_inode_meta_unchecked(b"/var/def.txt", 42, 43, 0o440)
+            .unwrap();
+        assert_eq!(fs.path_meta(b"/var/def.txt"), Some((42, 43, 0o440)));
     }
 }

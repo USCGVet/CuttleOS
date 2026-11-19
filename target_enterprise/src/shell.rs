@@ -2003,7 +2003,7 @@ impl OsShell {
                 };
                 (code, n)
             }
-            IpcOp::TriadRpc => {
+            IpcOp::TriadRpc | IpcOp::AuditRead | IpcOp::MetricsRead | IpcOp::UserAdmin => {
                 return Err(ServiceError::BadRequest);
             }
         };
