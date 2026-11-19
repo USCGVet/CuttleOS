@@ -13,6 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use cuttle_contracts::{
     icmp_type, tcp_flags, AuditVerdict, Http, HttpMethod, Icmp, Ipv4PacketView, PacketFilter,
@@ -22,10 +23,21 @@ use rustls::server::ServerConfig;
 
 use crate::firewall::FirewallImpl;
 use crate::http::HttpImpl;
+use crate::https::TlsSession;
 use crate::icmp::IcmpImpl;
+use crate::ipv6_svc::{
+    build_tcp_v6, build_udp_v6, is_ipv6_loopback, is_ipv6_multicast, parse_ipv6_packet,
+    parse_router_advertisement, parse_tcp_v6, parse_udp_v6, FirewallV6Table, IpAddr,
+    Ipv6PacketView, Ipv6RouteTable, NdpNeighborCache, ICMPV6_TYPE_ECHO_REQUEST,
+    ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT, ICMPV6_TYPE_NEIGHBOR_SOLICITATION,
+    ICMPV6_TYPE_ROUTER_ADVERTISEMENT, NDP_OPT_TARGET_LLA,
+};
+use crate::metrics::{
+    render_readyz_json, render_status_json, KernelMetrics, ReadinessSnapshot, JSON_CONTENT_TYPE,
+    PROMETHEUS_CONTENT_TYPE,
+};
 use crate::net::ipv4_header_checksum;
 use crate::tcp::{close, send_payload, Tcb, TcpImpl, TcpState};
-use crate::https::TlsSession;
 use crate::tls::hmac_sha256;
 
 /// Guest IPv4 the service claims (QEMU slirp default guest).
@@ -38,8 +50,19 @@ pub const TRIAD_REPL_PORT: u16 = 8081;
 pub const HTTP_PORT: u16 = 80;
 /// HTTPS / TLS 1.3 port.
 pub const HTTPS_PORT: u16 = 443;
-/// Maximum number of concurrent TCP connections tracked in [`LivedNet`].
-pub const TCP_MAX_SLOTS: usize = 16;
+/// Default maximum number of concurrent TCP connections tracked in [`LivedNet`].
+pub const TCP_MAX_SLOTS: usize = 64;
+/// Upper bound for runtime-configured TCP slot capacity (`128` concurrent slots).
+pub const TCP_MAX_CONFIGURABLE_SLOTS: usize = 128;
+/// Default maximum concurrent TLS 1.3 sessions allowed across port 443 slots
+/// so TLS heap stays bounded inside the `512 KiB` kernel reserve.
+pub const MAX_ACTIVE_TLS_SESSIONS: usize = 32;
+/// Default maximum concurrent TCP connections allowed from a single remote IPv4/IPv6 peer.
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 16;
+/// Default per-IP SYN token-bucket burst capacity.
+pub const DEFAULT_SYN_BUCKET_BURST: u16 = 64;
+/// Default per-IP SYN token-bucket refill rate (tokens per second).
+pub const DEFAULT_SYN_BUCKET_REFILL_PER_SEC: u16 = 32;
 /// Ethernet II header length.
 pub const ETH_HEADER_LEN: usize = 14;
 /// IPv4 header length (no options).
@@ -209,11 +232,220 @@ impl OooSegment {
     }
 }
 
-/// Multi-connection guest network service supporting ARP, ICMP echo,
-/// authenticated UDP control plane (`8080`), Peer-to-Peer Triad replication (`8081`),
-/// HTTP/1.1 (`80`), and HTTPS (`443`, TLS 1.3 via rustls once
-/// [`enable_tls`](LivedNet::enable_tls) is called) across a 16-slot
-/// concurrent TCP table.
+struct TcpSlot {
+    tcb: Tcb,
+    local_addr: IpAddr,
+    remote_addr: IpAddr,
+    cwnd: u32,
+    ssthresh: u32,
+    dup_acks: u8,
+    last_tick: u32,
+    rto_ticks: u32,
+    rto_shift: u8,
+    remote_mac: [u8; 6],
+    conn_epoch: u64,
+    http_input_closed: bool,
+    http_buf: Vec<u8>,
+    http_tx: Vec<u8>,
+    tx_inflight_seq: u32,
+    tx_inflight_buf: Vec<u8>,
+    ooo: Option<Box<[OooSegment; OOO_SLOTS_PER_CONN]>>,
+    tls_buffered: usize,
+    tls: Option<Box<TlsSession>>,
+}
+
+impl TcpSlot {
+    fn empty() -> Self {
+        Self {
+            tcb: Tcb::EMPTY,
+            local_addr: IpAddr::UNSPECIFIED_V4,
+            remote_addr: IpAddr::UNSPECIFIED_V4,
+            cwnd: TCP_INIT_CWND,
+            ssthresh: TCP_INIT_SSTHRESH,
+            dup_acks: 0,
+            last_tick: 0,
+            rto_ticks: 0,
+            rto_shift: 0,
+            remote_mac: [0u8; 6],
+            conn_epoch: 0,
+            http_input_closed: false,
+            http_buf: Vec::new(),
+            http_tx: Vec::new(),
+            tx_inflight_seq: 0,
+            tx_inflight_buf: Vec::new(),
+            ooo: None,
+            tls_buffered: 0,
+            tls: None,
+        }
+    }
+
+    fn ooo_bytes(&self) -> usize {
+        let Some(segs) = self.ooo.as_deref() else {
+            return 0;
+        };
+        let mut n = 0usize;
+        let mut k = 0usize;
+        while k < OOO_SLOTS_PER_CONN {
+            if segs[k].present {
+                n = n.saturating_add(segs[k].data.len());
+            }
+            k += 1;
+        }
+        n
+    }
+
+    fn ooo_capacity(&self) -> usize {
+        let Some(segs) = self.ooo.as_deref() else {
+            return 0;
+        };
+        let mut n = 0usize;
+        let mut k = 0usize;
+        while k < OOO_SLOTS_PER_CONN {
+            n = n.saturating_add(segs[k].data.capacity());
+            k += 1;
+        }
+        n
+    }
+
+    fn has_staged_ooo(&self) -> bool {
+        let Some(segs) = self.ooo.as_deref() else {
+            return false;
+        };
+        let mut k = 0usize;
+        while k < OOO_SLOTS_PER_CONN {
+            if segs[k].present {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    fn scrub_ooo(&mut self) {
+        if let Some(mut segs) = self.ooo.take() {
+            let mut k = 0usize;
+            while k < OOO_SLOTS_PER_CONN {
+                segs[k].present = false;
+                segs[k].seq = 0;
+                segs[k].saved_tick = 0;
+                segs[k].fin = false;
+                crate::https::scrub_vec_all_bytes(&mut segs[k].data);
+                segs[k].data.shrink_to_fit();
+                k += 1;
+            }
+        }
+    }
+
+    fn release_buffers(&mut self) {
+        self.http_input_closed = false;
+        self.rto_shift = 0;
+        self.tx_inflight_seq = 0;
+        self.cwnd = TCP_INIT_CWND;
+        self.ssthresh = TCP_INIT_SSTHRESH;
+        self.dup_acks = 0;
+        crate::https::scrub_vec_all_bytes(&mut self.http_buf);
+        self.http_buf.shrink_to_fit();
+        crate::https::scrub_vec_all_bytes(&mut self.http_tx);
+        self.http_tx.shrink_to_fit();
+        crate::https::scrub_vec_all_bytes(&mut self.tx_inflight_buf);
+        self.tx_inflight_buf.shrink_to_fit();
+        self.scrub_ooo();
+        self.tls_buffered = 0;
+        self.tls = None;
+    }
+
+    fn reset_empty(&mut self) {
+        self.tcb = Tcb::EMPTY;
+        self.local_addr = IpAddr::UNSPECIFIED_V4;
+        self.remote_addr = IpAddr::UNSPECIFIED_V4;
+        self.remote_mac = [0u8; 6];
+        self.release_buffers();
+    }
+
+    fn is_active(&self) -> bool {
+        self.tcb.state != TcpState::Closed && self.tcb.state != TcpState::Listen
+    }
+
+    fn reply_addr(&self) -> IpAddr {
+        match self.remote_addr {
+            IpAddr::V4(v4) => IpAddr::V4(nat_reply_ip(v4)),
+            IpAddr::V6(v6) => IpAddr::V6(v6),
+        }
+    }
+}
+
+const SYN_RL_TABLE_SIZE: usize = 32;
+const LOGIN_RL_TABLE_SIZE: usize = 8;
+
+#[derive(Copy, Clone)]
+struct SynBucketEntry {
+    valid: bool,
+    addr: IpAddr,
+    tokens: u16,
+    last_tick: u32,
+}
+
+impl SynBucketEntry {
+    const EMPTY: Self = Self {
+        valid: false,
+        addr: IpAddr::UNSPECIFIED_V4,
+        tokens: 0,
+        last_tick: 0,
+    };
+}
+
+#[derive(Copy, Clone)]
+struct LoginRlEntry {
+    valid: bool,
+    addr: IpAddr,
+    streak: u8,
+    cooldown: u16,
+    backoff: u8,
+}
+
+impl LoginRlEntry {
+    const EMPTY: Self = Self {
+        valid: false,
+        addr: IpAddr::UNSPECIFIED_V4,
+        streak: 0,
+        cooldown: 0,
+        backoff: 0,
+    };
+}
+
+struct LivedNetAux {
+    boot_fw: crate::firewall::FirewallTable<8>,
+    fw6: FirewallV6Table<16>,
+    ipv6_routes: Ipv6RouteTable,
+    ndp_cache: NdpNeighborCache,
+    syn_buckets: [SynBucketEntry; SYN_RL_TABLE_SIZE],
+    login_rl: [LoginRlEntry; LOGIN_RL_TABLE_SIZE],
+    metrics: KernelMetrics,
+}
+
+impl LivedNetAux {
+    fn new(max_tcp_slots: usize, max_tls_sessions: usize) -> Self {
+        let mut metrics = KernelMetrics::new();
+        metrics.tcp_max_slots = max_tcp_slots as u64;
+        metrics.tls_max_sessions = max_tls_sessions as u64;
+        Self {
+            boot_fw: crate::firewall::FirewallTable::new(),
+            fw6: FirewallV6Table::new(),
+            ipv6_routes: Ipv6RouteTable::new(),
+            ndp_cache: NdpNeighborCache::new(),
+            syn_buckets: [SynBucketEntry::EMPTY; SYN_RL_TABLE_SIZE],
+            login_rl: [LoginRlEntry::EMPTY; LOGIN_RL_TABLE_SIZE],
+            metrics,
+        }
+    }
+}
+
+/// Multi-connection dual-stack (IPv4 + IPv6) guest network service supporting
+/// ARP, ICMP/ICMPv6, NDP/RA routing, authenticated UDP control plane (`8080`),
+/// Peer-to-Peer Triad replication (`8081`), HTTP/1.1 (`80`), and HTTPS (`443`,
+/// TLS 1.3 via rustls once [`enable_tls`](LivedNet::enable_tls) is called)
+/// across a lazily heap-backed concurrent TCP table (`64` slots default,
+/// configurable up to `128`).
 pub struct LivedNet {
     /// Guest MAC (copied into Ethernet source).
     pub mac: [u8; 6],
@@ -252,43 +484,31 @@ pub struct LivedNet {
     pub ipv6_icmp_echos: u64,
     /// Total valid IPv6 Neighbor Solicitations (`type 135`) answered with Neighbor Advertisements (`type 136`).
     pub ipv6_ndp_replies: u64,
+    max_tcp_slots: usize,
+    max_active_tls_sessions: usize,
+    max_conns_per_ip: usize,
+    syn_bucket_burst: u16,
+    syn_bucket_refill_per_sec: u16,
     syn_cookie_threshold: usize,
-    active_http_peer_ip: [u8; 4],
-    login_rl_ips: [[u8; 4]; 8],
-    login_rl_streaks: [u8; 8],
-    login_rl_cooldowns: [u16; 8],
-    login_rl_backoffs: [u8; 8],
-    tcbs: [Tcb; TCP_MAX_SLOTS],
-    slot_cwnd: [u32; TCP_MAX_SLOTS],
-    slot_ssthresh: [u32; TCP_MAX_SLOTS],
-    slot_dup_acks: [u8; TCP_MAX_SLOTS],
+    active_http_peer_addr: IpAddr,
     peak_cwnd: u32,
-    slot_last_tick: [u32; TCP_MAX_SLOTS],
-    slot_rto_ticks: [u32; TCP_MAX_SLOTS],
-    slot_rto_shift: [u8; TCP_MAX_SLOTS],
-    slot_remote_mac: [[u8; 6]; TCP_MAX_SLOTS],
-    slot_conn_epoch: [u64; TCP_MAX_SLOTS],
+    peak_tcp_slots: usize,
     next_conn_epoch: u64,
-    http_input_closed: [bool; TCP_MAX_SLOTS],
     ticks: u32,
     timer_hz: u32,
     ip_ident: u16,
     isn_counter: u32,
-    boot_fw: crate::firewall::FirewallTable<8>,
     boot_lockdown: bool,
     last_ipv6_lockdown_audit_tick: u32,
     last_ipv6_lockdown_audit_armed: bool,
-    http_bufs: [alloc::vec::Vec<u8>; TCP_MAX_SLOTS],
-    http_tx: [alloc::vec::Vec<u8>; TCP_MAX_SLOTS],
-    tx_inflight_seq: [u32; TCP_MAX_SLOTS],
-    tx_inflight_buf: [alloc::vec::Vec<u8>; TCP_MAX_SLOTS],
-    ooo_segs: [[OooSegment; OOO_SLOTS_PER_CONN]; TCP_MAX_SLOTS],
-    slot_tls_buffered: [usize; TCP_MAX_SLOTS],
     peak_tls_pending_tx: usize,
     heap_headroom_fn: Option<fn(usize) -> bool>,
     tls_config: Option<Arc<ServerConfig>>,
-    tls: [Option<Box<TlsSession>>; TCP_MAX_SLOTS],
+    slots: Option<Box<[TcpSlot]>>,
+    aux: Option<Box<LivedNetAux>>,
 }
+
+const _: () = assert!(core::mem::size_of::<LivedNet>() <= 2048);
 
 impl LivedNet {
     /// Minimum Ring-0 heap headroom (`64 KiB` beyond emergency reserve) required before
@@ -316,43 +536,28 @@ impl LivedNet {
             payload_retransmits: 0,
             ipv6_icmp_echos: 0,
             ipv6_ndp_replies: 0,
+            max_tcp_slots: TCP_MAX_SLOTS,
+            max_active_tls_sessions: MAX_ACTIVE_TLS_SESSIONS,
+            max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
+            syn_bucket_burst: DEFAULT_SYN_BUCKET_BURST,
+            syn_bucket_refill_per_sec: DEFAULT_SYN_BUCKET_REFILL_PER_SEC,
             syn_cookie_threshold: TCP_MAX_SLOTS,
-            active_http_peer_ip: [0u8; 4],
-            login_rl_ips: [[0u8; 4]; 8],
-            login_rl_streaks: [0u8; 8],
-            login_rl_cooldowns: [0u16; 8],
-            login_rl_backoffs: [0u8; 8],
-            tcbs: [Tcb::EMPTY; TCP_MAX_SLOTS],
-            slot_cwnd: [TCP_INIT_CWND; TCP_MAX_SLOTS],
-            slot_ssthresh: [TCP_INIT_SSTHRESH; TCP_MAX_SLOTS],
-            slot_dup_acks: [0u8; TCP_MAX_SLOTS],
+            active_http_peer_addr: IpAddr::UNSPECIFIED_V4,
             peak_cwnd: TCP_INIT_CWND,
-            slot_last_tick: [0u32; TCP_MAX_SLOTS],
-            slot_rto_ticks: [0u32; TCP_MAX_SLOTS],
-            slot_rto_shift: [0u8; TCP_MAX_SLOTS],
-            slot_remote_mac: [[0u8; 6]; TCP_MAX_SLOTS],
-            slot_conn_epoch: [0u64; TCP_MAX_SLOTS],
+            peak_tcp_slots: 0,
             next_conn_epoch: 1,
-            http_input_closed: [false; TCP_MAX_SLOTS],
             ticks: 1,
             timer_hz: DEFAULT_TIMER_HZ,
             ip_ident: 1,
             isn_counter: 0,
-            boot_fw: crate::firewall::FirewallTable::new(),
             boot_lockdown: false,
             last_ipv6_lockdown_audit_tick: 0,
             last_ipv6_lockdown_audit_armed: false,
-            http_bufs: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            http_tx: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            tx_inflight_seq: [0u32; TCP_MAX_SLOTS],
-            tx_inflight_buf: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            ooo_segs: [const { [const { OooSegment::empty() }; OOO_SLOTS_PER_CONN] };
-                TCP_MAX_SLOTS],
-            slot_tls_buffered: [0usize; TCP_MAX_SLOTS],
-            peak_tls_pending_tx: usize::MIN,
+            peak_tls_pending_tx: 0,
             heap_headroom_fn: None,
             tls_config: None,
-            tls: [const { None }; TCP_MAX_SLOTS],
+            slots: None,
+            aux: None,
         }
     }
 
@@ -364,131 +569,259 @@ impl LivedNet {
 
     /// Bind `mac` / `GUEST_IP` with an explicit per-device 256-bit `auth_key`.
     pub fn with_auth_key(mac: [u8; 6], auth_key: [u8; 32]) -> Self {
-        Self {
-            mac,
-            ip: GUEST_IP,
-            auth_key,
-            auth_enabled: true,
-            last_auth_seq: 0,
-            last_http_login_seq: 0,
-            last_triad_rpc_seq: 0,
-            triad_min_epoch: 0,
-            triad_rpcs_accepted: 0,
-            tls_sessions_started: 0,
-            rto_retransmits: 0,
-            fast_retransmits: 0,
-            syn_cookies_sent: 0,
-            syn_cookies_accepted: 0,
-            ooo_reassembled: 0,
-            payload_retransmits: 0,
-            ipv6_icmp_echos: 0,
-            ipv6_ndp_replies: 0,
-            syn_cookie_threshold: TCP_MAX_SLOTS,
-            active_http_peer_ip: [0u8; 4],
-            login_rl_ips: [[0u8; 4]; 8],
-            login_rl_streaks: [0u8; 8],
-            login_rl_cooldowns: [0u16; 8],
-            login_rl_backoffs: [0u8; 8],
-            tcbs: [Tcb::listen(GUEST_IP, HTTP_PORT, 65535); TCP_MAX_SLOTS],
-            slot_cwnd: [TCP_INIT_CWND; TCP_MAX_SLOTS],
-            slot_ssthresh: [TCP_INIT_SSTHRESH; TCP_MAX_SLOTS],
-            slot_dup_acks: [0u8; TCP_MAX_SLOTS],
-            peak_cwnd: TCP_INIT_CWND,
-            slot_last_tick: [0u32; TCP_MAX_SLOTS],
-            slot_rto_ticks: [0u32; TCP_MAX_SLOTS],
-            slot_rto_shift: [0u8; TCP_MAX_SLOTS],
-            slot_remote_mac: [[0u8; 6]; TCP_MAX_SLOTS],
-            slot_conn_epoch: [0u64; TCP_MAX_SLOTS],
-            next_conn_epoch: 1,
-            http_input_closed: [false; TCP_MAX_SLOTS],
-            ticks: 1,
-            timer_hz: DEFAULT_TIMER_HZ,
-            ip_ident: 1,
-            isn_counter: 0,
-            boot_fw: crate::firewall::FirewallTable::new(),
-            boot_lockdown: false,
-            last_ipv6_lockdown_audit_tick: 0,
-            last_ipv6_lockdown_audit_armed: false,
-            http_bufs: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            http_tx: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            tx_inflight_seq: [0u32; TCP_MAX_SLOTS],
-            tx_inflight_buf: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            ooo_segs: [const { [const { OooSegment::empty() }; OOO_SLOTS_PER_CONN] };
-                TCP_MAX_SLOTS],
-            slot_tls_buffered: [0usize; TCP_MAX_SLOTS],
-            peak_tls_pending_tx: 0,
-            heap_headroom_fn: None,
-            tls_config: None,
-            tls: [const { None }; TCP_MAX_SLOTS],
-        }
+        let mut net = Self::empty();
+        net.mac = mac;
+        net.auth_key = auth_key;
+        net.auth_enabled = true;
+        net
     }
 
     /// Bind `mac` / `GUEST_IP` when no out-of-band device secret key was
     /// provisioned (`auth_enabled = false`), refusing all `AUTH` commands.
     pub fn new_unprovisioned(mac: [u8; 6]) -> Self {
-        Self {
-            mac,
-            ip: GUEST_IP,
-            auth_key: [0u8; 32],
-            auth_enabled: false,
-            last_auth_seq: 0,
-            last_http_login_seq: 0,
-            last_triad_rpc_seq: 0,
-            triad_min_epoch: 0,
-            triad_rpcs_accepted: 0,
-            tls_sessions_started: 0,
-            rto_retransmits: 0,
-            fast_retransmits: 0,
-            syn_cookies_sent: 0,
-            syn_cookies_accepted: 0,
-            ooo_reassembled: 0,
-            payload_retransmits: 0,
-            ipv6_icmp_echos: 0,
-            ipv6_ndp_replies: 0,
-            syn_cookie_threshold: TCP_MAX_SLOTS,
-            active_http_peer_ip: [0u8; 4],
-            login_rl_ips: [[0u8; 4]; 8],
-            login_rl_streaks: [0u8; 8],
-            login_rl_cooldowns: [0u16; 8],
-            login_rl_backoffs: [0u8; 8],
-            tcbs: [Tcb::listen(GUEST_IP, HTTP_PORT, 65535); TCP_MAX_SLOTS],
-            slot_cwnd: [TCP_INIT_CWND; TCP_MAX_SLOTS],
-            slot_ssthresh: [TCP_INIT_SSTHRESH; TCP_MAX_SLOTS],
-            slot_dup_acks: [0u8; TCP_MAX_SLOTS],
-            peak_cwnd: TCP_INIT_CWND,
-            slot_last_tick: [0u32; TCP_MAX_SLOTS],
-            slot_rto_ticks: [0u32; TCP_MAX_SLOTS],
-            slot_rto_shift: [0u8; TCP_MAX_SLOTS],
-            slot_remote_mac: [[0u8; 6]; TCP_MAX_SLOTS],
-            slot_conn_epoch: [0u64; TCP_MAX_SLOTS],
-            next_conn_epoch: 1,
-            http_input_closed: [false; TCP_MAX_SLOTS],
-            ticks: 1,
-            timer_hz: DEFAULT_TIMER_HZ,
-            ip_ident: 1,
-            isn_counter: 0,
-            boot_fw: crate::firewall::FirewallTable::new(),
-            boot_lockdown: false,
-            last_ipv6_lockdown_audit_tick: 0,
-            last_ipv6_lockdown_audit_armed: false,
-            http_bufs: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            http_tx: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            tx_inflight_seq: [0u32; TCP_MAX_SLOTS],
-            tx_inflight_buf: [const { alloc::vec::Vec::new() }; TCP_MAX_SLOTS],
-            ooo_segs: [const { [const { OooSegment::empty() }; OOO_SLOTS_PER_CONN] };
-                TCP_MAX_SLOTS],
-            slot_tls_buffered: [0usize; TCP_MAX_SLOTS],
-            peak_tls_pending_tx: 0,
-            heap_headroom_fn: None,
-            tls_config: None,
-            tls: [const { None }; TCP_MAX_SLOTS],
+        let mut net = Self::empty();
+        net.mac = mac;
+        net
+    }
+
+    fn slots_slice(&self) -> &[TcpSlot] {
+        match self.slots.as_deref() {
+            Some(s) => s,
+            None => &[],
         }
     }
 
-    fn is_peer_login_rate_limited(&self, peer_ip: [u8; 4]) -> bool {
+    fn ensure_slots(&mut self) -> &mut [TcpSlot] {
+        let cap = self.max_tcp_slots.clamp(1, TCP_MAX_CONFIGURABLE_SLOTS);
+        if self.slots.as_ref().is_none_or(|s| s.len() != cap) {
+            let mut v = Vec::with_capacity(cap);
+            let mut i = 0usize;
+            while i < cap {
+                v.push(TcpSlot::empty());
+                i += 1;
+            }
+            self.slots = Some(v.into_boxed_slice());
+        }
+        // Safe without unwrap: `self.slots` was guaranteed `Some` above.
+        match self.slots.as_deref_mut() {
+            Some(s) => s,
+            None => &mut [],
+        }
+    }
+
+    fn aux_mut(&mut self) -> &mut LivedNetAux {
+        let max_tcp = self.max_tcp_slots;
+        let max_tls = self.max_active_tls_sessions;
+        self.aux
+            .get_or_insert_with(|| Box::new(LivedNetAux::new(max_tcp, max_tls)))
+    }
+
+    /// Configure maximum concurrent TCP slot capacity (`1..=TCP_MAX_CONFIGURABLE_SLOTS`).
+    pub fn set_max_tcp_slots(&mut self, max_slots: usize) {
+        let clamped = max_slots.clamp(1, TCP_MAX_CONFIGURABLE_SLOTS);
+        let prev = self.max_tcp_slots;
+        self.max_tcp_slots = clamped;
+        if self.syn_cookie_threshold == prev || self.syn_cookie_threshold > clamped {
+            self.syn_cookie_threshold = clamped;
+        }
+        if let Some(old) = self.slots.take() {
+            let mut v = Vec::with_capacity(clamped);
+            for slot in old.into_vec().into_iter().take(clamped) {
+                v.push(slot);
+            }
+            while v.len() < clamped {
+                v.push(TcpSlot::empty());
+            }
+            self.slots = Some(v.into_boxed_slice());
+        }
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.metrics.tcp_max_slots = clamped as u64;
+        }
+    }
+
+    /// Return the configured maximum concurrent TCP slot capacity.
+    pub fn max_tcp_slots(&self) -> usize {
+        self.max_tcp_slots
+    }
+
+    /// Configure the maximum number of concurrent TLS 1.3 sessions allowed on port 443.
+    pub fn set_max_active_tls_sessions(&mut self, cap: usize) {
+        let clamped = cap.clamp(1, self.max_tcp_slots.max(1));
+        self.max_active_tls_sessions = clamped;
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.metrics.tls_max_sessions = clamped as u64;
+        }
+    }
+
+    /// Return the configured maximum concurrent TLS 1.3 sessions cap.
+    pub fn max_active_tls_sessions(&self) -> usize {
+        self.max_active_tls_sessions
+    }
+
+    /// Return the number of currently active TLS 1.3 sessions across all TCP slots.
+    pub fn active_tls_sessions(&self) -> usize {
+        let mut count = 0usize;
+        for slot in self.slots_slice() {
+            if slot.tls.is_some() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Configure the per-IP concurrent TCP connection cap (`0` disables the per-IP cap;
+    /// defaults to [`DEFAULT_MAX_CONNS_PER_IP`] = `16`).
+    pub fn set_max_conns_per_ip(&mut self, cap: usize) {
+        self.max_conns_per_ip = cap;
+    }
+
+    /// Return the configured per-IP concurrent TCP connection cap.
+    pub fn max_conns_per_ip(&self) -> usize {
+        self.max_conns_per_ip
+    }
+
+    /// Configure the per-IP SYN token-bucket rate limiter (`burst == 0` disables rate limiting).
+    pub fn set_syn_rate_limit(&mut self, burst: u16, refill_per_sec: u16) {
+        self.syn_bucket_burst = burst;
+        self.syn_bucket_refill_per_sec = refill_per_sec;
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.syn_buckets = [SynBucketEntry::EMPTY; SYN_RL_TABLE_SIZE];
+        }
+    }
+
+    /// Return a read-only reference to the IPv6 5-tuple CIDR firewall table if initialized.
+    pub fn ipv6_firewall(&self) -> Option<&FirewallV6Table<16>> {
+        self.aux.as_deref().map(|a| &a.fw6)
+    }
+
+    /// Return a mutable reference to the IPv6 5-tuple CIDR firewall table.
+    pub fn ipv6_firewall_mut(&mut self) -> &mut FirewallV6Table<16> {
+        &mut self.aux_mut().fw6
+    }
+
+    /// Return a read-only reference to the IPv6 static/RA route table if initialized.
+    pub fn ipv6_routes(&self) -> Option<&Ipv6RouteTable> {
+        self.aux.as_deref().map(|a| &a.ipv6_routes)
+    }
+
+    /// Return a mutable reference to the IPv6 static/RA route table.
+    pub fn ipv6_routes_mut(&mut self) -> &mut Ipv6RouteTable {
+        &mut self.aux_mut().ipv6_routes
+    }
+
+    /// Return a read-only reference to the 16-entry NDP neighbor cache if initialized.
+    pub fn ndp_cache(&self) -> Option<&NdpNeighborCache> {
+        self.aux.as_deref().map(|a| &a.ndp_cache)
+    }
+
+    /// Return a mutable reference to the 16-entry NDP neighbor cache.
+    pub fn ndp_cache_mut(&mut self) -> &mut NdpNeighborCache {
+        &mut self.aux_mut().ndp_cache
+    }
+
+    /// Snapshot live [`KernelMetrics`] combining network counters and optional [`crate::shell::OsShell`] telemetry.
+    pub fn metrics_snapshot(
+        &self,
+        boots: u64,
+        shell: Option<&crate::shell::OsShell>,
+    ) -> KernelMetrics {
+        let mut m = self
+            .aux
+            .as_deref()
+            .map(|a| a.metrics)
+            .unwrap_or_default();
+        let active = self.active_tcp_slots();
+        m.tcp_active_slots = active as u64;
+        m.tcp_max_slots = self.max_tcp_slots as u64;
+        m.tcp_peak_slots = self.peak_tcp_slots.max(active) as u64;
+        m.tcp_syn_cookies_sent = self.syn_cookies_sent;
+        m.tcp_syn_cookies_accepted = self.syn_cookies_accepted;
+        m.tcp_rto_retransmits = self.rto_retransmits;
+        m.tcp_fast_retransmits = self.fast_retransmits;
+        m.tcp_ooo_reassembled = self.ooo_reassembled;
+        m.ipv6_icmp_echos = self.ipv6_icmp_echos;
+        m.ipv6_ndp_replies = self.ipv6_ndp_replies;
+        m.tls_active_sessions = self.active_tls_sessions() as u64;
+        m.tls_max_sessions = self.max_active_tls_sessions as u64;
+        m.tls_handshakes_started = self.tls_sessions_started;
+        m.timer_ticks = self.ticks as u64;
+        m.boot_count = boots;
+        if let Some(sh) = shell {
+            let mem = sh.mem_telemetry();
+            m.heap_used_bytes = mem.heap_used_bytes;
+            m.heap_free_bytes = mem.heap_free_bytes;
+            m.alloc_failures = mem.alloc_failures;
+            m.cpus_online = sh.smp_cpus_online.max(1) as u64;
+            m.smp_irq_wakeups = sh.smp_irq_wakeups;
+            m.smp_ipi_doorbells = sh.smp_ipi_doorbells;
+            m.storage_flushes = sh.commit_seq;
+        }
+        m
+    }
+
+    fn consume_syn_rate_token(&mut self, peer: IpAddr) -> bool {
+        let burst = self.syn_bucket_burst;
+        if burst == 0 {
+            return true;
+        }
+        let refill_per_sec = self.syn_bucket_refill_per_sec as u32;
+        let now = self.ticks;
+        let hz = self.timer_hz.max(1);
+        let aux = self.aux_mut();
+        let mut found: Option<usize> = None;
+        let mut free_slot: Option<usize> = None;
+        let mut oldest: (usize, u32) = (0, 0);
         let mut i = 0usize;
-        while i < 8 {
-            if self.login_rl_ips[i] == peer_ip && self.login_rl_cooldowns[i] > 0 {
+        while i < SYN_RL_TABLE_SIZE {
+            let e = &aux.syn_buckets[i];
+            if e.valid && e.addr == peer {
+                found = Some(i);
+                break;
+            }
+            if !e.valid && free_slot.is_none() {
+                free_slot = Some(i);
+            } else if e.valid {
+                let age = now.wrapping_sub(e.last_tick);
+                if age >= oldest.1 {
+                    oldest = (i, age);
+                }
+            }
+            i += 1;
+        }
+        let idx = found.or(free_slot).unwrap_or(oldest.0);
+        if !aux.syn_buckets[idx].valid || aux.syn_buckets[idx].addr != peer {
+            aux.syn_buckets[idx] = SynBucketEntry {
+                valid: true,
+                addr: peer,
+                tokens: burst.saturating_sub(1),
+                last_tick: now,
+            };
+            return true;
+        }
+        let elapsed_ticks = now.wrapping_sub(aux.syn_buckets[idx].last_tick);
+        let added = ((elapsed_ticks as u64).saturating_mul(refill_per_sec as u64) / (hz as u64))
+            .min(burst as u64) as u16;
+        if added > 0 {
+            aux.syn_buckets[idx].tokens = aux.syn_buckets[idx].tokens.saturating_add(added).min(burst);
+            aux.syn_buckets[idx].last_tick = now;
+        }
+        if aux.syn_buckets[idx].tokens == 0 {
+            aux.metrics.tcp_syn_rate_limited = aux.metrics.tcp_syn_rate_limited.wrapping_add(1);
+            false
+        } else {
+            aux.syn_buckets[idx].tokens -= 1;
+            true
+        }
+    }
+
+    fn is_peer_login_rate_limited(&self, peer: IpAddr) -> bool {
+        let Some(aux) = self.aux.as_deref() else {
+            return false;
+        };
+        let mut i = 0usize;
+        while i < LOGIN_RL_TABLE_SIZE {
+            let e = &aux.login_rl[i];
+            if e.valid && e.addr == peer && e.cooldown > 0 {
                 return true;
             }
             i += 1;
@@ -496,46 +829,56 @@ impl LivedNet {
         false
     }
 
-    fn record_peer_login_failure(&mut self, peer_ip: [u8; 4]) {
+    fn record_peer_login_failure(&mut self, peer: IpAddr) {
+        let aux = self.aux_mut();
         let mut slot: Option<usize> = None;
         let mut free_slot: Option<usize> = None;
         let mut quiet_slot: Option<usize> = None;
         let mut i = 0usize;
-        while i < 8 {
-            if self.login_rl_ips[i] == peer_ip {
+        while i < LOGIN_RL_TABLE_SIZE {
+            let e = &aux.login_rl[i];
+            if e.valid && e.addr == peer {
                 slot = Some(i);
                 break;
             }
-            if free_slot.is_none() && self.login_rl_ips[i] == [0, 0, 0, 0] {
+            if free_slot.is_none() && !e.valid {
                 free_slot = Some(i);
             }
-            if quiet_slot.is_none() && self.login_rl_cooldowns[i] == 0 {
+            if quiet_slot.is_none() && e.cooldown == 0 {
                 quiet_slot = Some(i);
             }
             i += 1;
         }
         let idx = slot.or(free_slot).or(quiet_slot).unwrap_or(0);
-        if self.login_rl_ips[idx] != peer_ip {
-            self.login_rl_ips[idx] = peer_ip;
-            self.login_rl_streaks[idx] = 0;
-            self.login_rl_cooldowns[idx] = 0;
-            self.login_rl_backoffs[idx] = 0;
+        if !aux.login_rl[idx].valid || aux.login_rl[idx].addr != peer {
+            aux.login_rl[idx] = LoginRlEntry {
+                valid: true,
+                addr: peer,
+                streak: 0,
+                cooldown: 0,
+                backoff: 0,
+            };
         }
-        self.login_rl_streaks[idx] = self.login_rl_streaks[idx].saturating_add(1);
-        if self.login_rl_streaks[idx] >= 5 {
-            self.login_rl_streaks[idx] = 0;
-            let shift = self.login_rl_backoffs[idx].min(4);
-            self.login_rl_cooldowns[idx] = 8u16 << shift;
-            self.login_rl_backoffs[idx] = self.login_rl_backoffs[idx].saturating_add(1).min(4);
+        aux.login_rl[idx].streak = aux.login_rl[idx].streak.saturating_add(1);
+        aux.metrics.auth_login_fail = aux.metrics.auth_login_fail.wrapping_add(1);
+        if aux.login_rl[idx].streak >= 5 {
+            aux.login_rl[idx].streak = 0;
+            let shift = aux.login_rl[idx].backoff.min(4);
+            aux.login_rl[idx].cooldown = 8u16 << shift;
+            aux.login_rl[idx].backoff = aux.login_rl[idx].backoff.saturating_add(1).min(4);
+            aux.metrics.auth_lockouts = aux.metrics.auth_lockouts.wrapping_add(1);
         }
     }
 
-    fn reset_peer_login_streak(&mut self, peer_ip: [u8; 4]) {
+    fn reset_peer_login_streak(&mut self, peer: IpAddr) {
+        let Some(aux) = self.aux.as_deref_mut() else {
+            return;
+        };
         let mut i = 0usize;
-        while i < 8 {
-            if self.login_rl_ips[i] == peer_ip {
-                self.login_rl_streaks[i] = 0;
-                self.login_rl_backoffs[i] = 0;
+        while i < LOGIN_RL_TABLE_SIZE {
+            if aux.login_rl[i].valid && aux.login_rl[i].addr == peer {
+                aux.login_rl[i].streak = 0;
+                aux.login_rl[i].backoff = 0;
                 break;
             }
             i += 1;
@@ -581,21 +924,29 @@ impl LivedNet {
     /// Return the number of currently active (non-`Closed`, non-`Listen`) TCP connection slots.
     pub fn active_tcp_slots(&self) -> usize {
         let mut count = 0usize;
-        let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
-            let st = self.tcbs[i].state;
-            if st != TcpState::Closed && st != TcpState::Listen {
+        for slot in self.slots_slice() {
+            if slot.is_active() {
                 count += 1;
             }
-            i += 1;
+        }
+        count
+    }
+
+    /// Return the number of currently active TCP slots belonging to `peer` (IPv4 or IPv6).
+    pub fn peer_active_conns(&self, peer: IpAddr) -> usize {
+        let mut count = 0usize;
+        for slot in self.slots_slice() {
+            if slot.is_active() && slot.remote_addr == peer {
+                count += 1;
+            }
         }
         count
     }
 
     /// Configure the active-slot threshold at or above which incoming `SYN` frames switch to
-    /// zero-state HMAC-SHA256 SYN Cookies (`0..=TCP_MAX_SLOTS`, default `TCP_MAX_SLOTS`).
+    /// zero-state HMAC-SHA256 SYN Cookies (`0..=max_tcp_slots`, default `max_tcp_slots`).
     pub fn set_syn_cookie_threshold(&mut self, threshold: usize) {
-        self.syn_cookie_threshold = threshold.min(TCP_MAX_SLOTS);
+        self.syn_cookie_threshold = threshold.min(self.max_tcp_slots);
     }
 
     /// Snapshot the operator firewall table and guard-lockdown state enforced whenever
@@ -605,154 +956,121 @@ impl LivedNet {
         fw: &crate::firewall::FirewallTable<8>,
         lockdown: bool,
     ) {
-        self.boot_fw.clear();
+        self.boot_lockdown = lockdown;
+        let aux = self.aux_mut();
+        aux.boot_fw.clear();
         let rules = fw.as_slice();
         let mut i = 0usize;
         while i < rules.len() {
-            let _ = self.boot_fw.insert(rules[i]);
+            let _ = aux.boot_fw.insert(rules[i]);
             i += 1;
         }
-        self.boot_lockdown = lockdown;
     }
 
     /// Return total unacknowledged server payload bytes retained for RTO retransmission.
     pub fn total_inflight_tx_bytes(&self) -> usize {
         let mut total = 0usize;
-        let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
-            total = total.saturating_add(self.tx_inflight_buf[i].len());
-            i += 1;
+        for slot in self.slots_slice() {
+            total = total.saturating_add(slot.tx_inflight_buf.len());
         }
         total
     }
 
-    fn slot_ooo_bytes(&self, idx: usize) -> usize {
-        let mut n = 0usize;
-        let mut k = 0usize;
-        while k < OOO_SLOTS_PER_CONN {
-            if self.ooo_segs[idx][k].present {
-                n = n.saturating_add(self.ooo_segs[idx][k].data.len());
-            }
-            k += 1;
-        }
-        n
-    }
-
     /// Return total unread input and queued output bytes buffered across all
-    /// [`TCP_MAX_SLOTS`] HTTP and HTTPS connection slots.
+    /// TCP HTTP and HTTPS connection slots.
     pub fn total_buffered_bytes(&self) -> usize {
         let mut total = 0usize;
-        let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
+        for slot in self.slots_slice() {
             total = total
-                .saturating_add(self.http_bufs[i].len())
-                .saturating_add(self.http_tx[i].len())
-                .saturating_add(self.slot_ooo_bytes(i))
-                .saturating_add(self.slot_tls_buffered[i]);
-            i += 1;
+                .saturating_add(slot.http_buf.len())
+                .saturating_add(slot.http_tx.len())
+                .saturating_add(slot.ooo_bytes())
+                .saturating_add(slot.tls_buffered);
         }
         total
     }
 
     /// Return total unread input and queued output bytes buffered across all
-    /// connection slots belonging to `peer_ip`.
+    /// connection slots belonging to IPv4 `peer_ip`.
     pub fn peer_buffered_bytes(&self, peer_ip: [u8; 4]) -> usize {
+        self.peer_buffered_bytes_addr(IpAddr::V4(peer_ip))
+    }
+
+    /// Return total unread input and queued output bytes buffered across all
+    /// connection slots belonging to dual-stack `peer` (IPv4 or IPv6).
+    pub fn peer_buffered_bytes_addr(&self, peer: IpAddr) -> usize {
         let mut total = 0usize;
-        let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
-            let st = self.tcbs[i].state;
-            if st != TcpState::Closed
-                && st != TcpState::Listen
-                && self.tcbs[i].remote_ip == peer_ip
-            {
+        for slot in self.slots_slice() {
+            if slot.is_active() && slot.remote_addr == peer {
                 total = total
-                    .saturating_add(self.http_bufs[i].len())
-                    .saturating_add(self.http_tx[i].len())
-                    .saturating_add(self.slot_ooo_bytes(i))
-                    .saturating_add(self.slot_tls_buffered[i]);
+                    .saturating_add(slot.http_buf.len())
+                    .saturating_add(slot.http_tx.len())
+                    .saturating_add(slot.ooo_bytes())
+                    .saturating_add(slot.tls_buffered);
             }
-            i += 1;
         }
         total
     }
 
     /// Return total heap capacity (`Vec::capacity`) held by HTTP/HTTPS buffers
-    /// across all [`TCP_MAX_SLOTS`] connection slots.
+    /// across all TCP connection slots.
     pub fn total_buffered_capacity(&self) -> usize {
         let mut total = 0usize;
-        let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
-            let mut ooo_cap = 0usize;
-            let mut k = 0usize;
-            while k < OOO_SLOTS_PER_CONN {
-                ooo_cap = ooo_cap.saturating_add(self.ooo_segs[i][k].data.capacity());
-                k += 1;
-            }
+        for slot in self.slots_slice() {
             total = total
-                .saturating_add(self.http_bufs[i].capacity())
-                .saturating_add(self.http_tx[i].capacity())
-                .saturating_add(ooo_cap)
-                .saturating_add(self.slot_tls_buffered[i]);
-            i += 1;
+                .saturating_add(slot.http_buf.capacity())
+                .saturating_add(slot.http_tx.capacity())
+                .saturating_add(slot.ooo_capacity())
+                .saturating_add(slot.tls_buffered);
         }
         total
     }
 
     fn scrub_slot_ooo(&mut self, idx: usize) {
-        let mut k = 0usize;
-        while k < OOO_SLOTS_PER_CONN {
-            self.ooo_segs[idx][k].present = false;
-            self.ooo_segs[idx][k].seq = 0;
-            self.ooo_segs[idx][k].saved_tick = 0;
-            self.ooo_segs[idx][k].fin = false;
-            crate::https::scrub_vec_all_bytes(&mut self.ooo_segs[idx][k].data);
-            self.ooo_segs[idx][k].data.shrink_to_fit();
-            k += 1;
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            slot.scrub_ooo();
         }
     }
 
     fn release_slot_buffers(&mut self, idx: usize) {
-        self.http_input_closed[idx] = false;
-        self.slot_rto_shift[idx] = 0;
-        self.tx_inflight_seq[idx] = 0;
-        self.slot_cwnd[idx] = TCP_INIT_CWND;
-        self.slot_ssthresh[idx] = TCP_INIT_SSTHRESH;
-        self.slot_dup_acks[idx] = 0;
-        crate::https::scrub_vec_all_bytes(&mut self.http_bufs[idx]);
-        self.http_bufs[idx].shrink_to_fit();
-        crate::https::scrub_vec_all_bytes(&mut self.http_tx[idx]);
-        self.http_tx[idx].shrink_to_fit();
-        crate::https::scrub_vec_all_bytes(&mut self.tx_inflight_buf[idx]);
-        self.tx_inflight_buf[idx].shrink_to_fit();
-        self.scrub_slot_ooo(idx);
-        self.slot_tls_buffered[idx] = 0;
-        self.tls[idx] = None;
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            slot.release_buffers();
+        }
     }
 
     #[inline(never)]
     fn retransmit_inflight_chunk(&mut self, idx: usize, out: &mut ReplySet) -> bool {
-        if self.tx_inflight_buf[idx].is_empty() || out.len() >= MAX_REPLIES {
+        if out.len() >= MAX_REPLIES {
             return false;
         }
-        let tcb = self.tcbs[idx];
-        if tcb.remote_ip == [0, 0, 0, 0] {
+        let Some(slot) = self.slots_slice().get(idx) else {
+            return false;
+        };
+        if slot.tx_inflight_buf.is_empty() || slot.remote_addr.is_unspecified() {
             return false;
         }
-        let n = self.tx_inflight_buf[idx].len().min(TCP_SEGMENT_PAYLOAD);
+        let n = slot.tx_inflight_buf.len().min(TCP_SEGMENT_PAYLOAD);
         let mut chunk = [0u8; TCP_SEGMENT_PAYLOAD];
-        chunk[..n].copy_from_slice(&self.tx_inflight_buf[idx][..n]);
-        let dst_mac = self.slot_remote_mac[idx];
-        let reply_ip = nat_reply_ip(tcb.remote_ip);
+        chunk[..n].copy_from_slice(&slot.tx_inflight_buf[..n]);
+        let local_port = slot.tcb.local_port;
+        let remote_port = slot.tcb.remote_port;
+        let local_addr = slot.local_addr;
+        let reply_addr = slot.reply_addr();
+        let dst_mac = slot.remote_mac;
+        let seq = slot.tx_inflight_seq;
+        let rcv_nxt = slot.tcb.rcv_nxt;
+        let rcv_wnd = slot.tcb.rcv_wnd;
         let before = out.len();
-        self.emit_tcp(
-            tcb.local_port,
-            tcb.remote_port,
+        self.emit_tcp_addr(
+            local_port,
+            remote_port,
             dst_mac,
-            reply_ip,
-            self.tx_inflight_seq[idx],
-            tcb.rcv_nxt,
+            local_addr,
+            reply_addr,
+            seq,
+            rcv_nxt,
             tcp_flags::PSH | tcp_flags::ACK,
-            tcb.rcv_wnd,
+            rcv_wnd,
             &chunk[..n],
             out,
         );
@@ -775,46 +1093,66 @@ impl LivedNet {
     /// `CloseWait` connection slot is reclaimed.
     pub fn tick_tcp_rto_with_replies(&mut self, out: &mut ReplySet) -> usize {
         self.ticks = self.ticks.wrapping_add(1);
+        let now = self.ticks;
         let rto_ticks = self.rto_retransmit_ticks();
         let reclaim_ticks = self.half_open_reclaim_ticks();
         let idle_ticks = self.idle_timeout_ticks();
-        let mut rli = 0usize;
-        while rli < 8 {
-            if self.login_rl_cooldowns[rli] > 0 {
-                self.login_rl_cooldowns[rli] -= 1;
+        if let Some(aux) = self.aux.as_deref_mut() {
+            let mut rli = 0usize;
+            while rli < LOGIN_RL_TABLE_SIZE {
+                if aux.login_rl[rli].cooldown > 0 {
+                    aux.login_rl[rli].cooldown -= 1;
+                }
+                rli += 1;
             }
-            rli += 1;
+            aux.ipv6_routes.expire_routes(now);
         }
+        let slot_count = self.slots_slice().len();
         let mut actions = 0usize;
         let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
-            let st = self.tcbs[i].state;
+        while i < slot_count {
+            let (st, last_tick, rto_tick, rto_shift, local_addr, remote_addr, reply_addr, dst_mac, tcb) = {
+                let s = &self.slots_slice()[i];
+                (
+                    s.tcb.state,
+                    s.last_tick,
+                    s.rto_ticks,
+                    s.rto_shift,
+                    s.local_addr,
+                    s.remote_addr,
+                    s.reply_addr(),
+                    s.remote_mac,
+                    s.tcb,
+                )
+            };
             if st == TcpState::SynReceived
                 || st == TcpState::FinWait1
                 || st == TcpState::FinWait2
                 || st == TcpState::LastAck
             {
-                let backoff_rto = rto_ticks << (self.slot_rto_shift[i].min(4) as u32);
-                let elapsed = self.ticks.wrapping_sub(self.slot_rto_ticks[i]);
-                if self.ticks.wrapping_sub(self.slot_last_tick[i]) >= reclaim_ticks {
+                let backoff_rto = rto_ticks << (rto_shift.min(4) as u32);
+                let elapsed = now.wrapping_sub(rto_tick);
+                if now.wrapping_sub(last_tick) >= reclaim_ticks {
                     self.rto_retransmits = self.rto_retransmits.wrapping_add(1);
-                    self.tcbs[i] = Tcb::EMPTY;
-                    self.slot_remote_mac[i] = [0u8; 6];
-                    self.release_slot_buffers(i);
+                    if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                        s.reset_empty();
+                    }
+                    let aux = self.aux_mut();
+                    aux.metrics.tcp_slots_evicted = aux.metrics.tcp_slots_evicted.wrapping_add(1);
+                    aux.metrics.tcp_connections_closed =
+                        aux.metrics.tcp_connections_closed.wrapping_add(1);
                     actions += 1;
                 } else if elapsed >= backoff_rto {
                     self.rto_retransmits = self.rto_retransmits.wrapping_add(1);
                     actions += 1;
-                    let tcb = self.tcbs[i];
                     if st == TcpState::SynReceived {
-                        if tcb.remote_ip != [0, 0, 0, 0] && out.len() < MAX_REPLIES {
-                            let dst_mac = self.slot_remote_mac[i];
-                            let reply_ip = nat_reply_ip(tcb.remote_ip);
-                            self.emit_tcp(
+                        if !remote_addr.is_unspecified() && out.len() < MAX_REPLIES {
+                            self.emit_tcp_addr(
                                 tcb.local_port,
                                 tcb.remote_port,
                                 dst_mac,
-                                reply_ip,
+                                local_addr,
+                                reply_addr,
                                 tcb.snd_iss,
                                 tcb.rcv_nxt,
                                 tcp_flags::SYN | tcp_flags::ACK,
@@ -823,18 +1161,19 @@ impl LivedNet {
                                 out,
                             );
                         }
-                        self.slot_rto_shift[i] = (self.slot_rto_shift[i] + 1).min(4);
+                        if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                            s.rto_shift = (s.rto_shift + 1).min(4);
+                        }
                     } else if st == TcpState::FinWait1 || st == TcpState::LastAck {
                         if self.retransmit_inflight_chunk(i, out) {
                             self.payload_retransmits = self.payload_retransmits.wrapping_add(1);
-                        } else if tcb.remote_ip != [0, 0, 0, 0] && out.len() < MAX_REPLIES {
-                            let dst_mac = self.slot_remote_mac[i];
-                            let reply_ip = nat_reply_ip(tcb.remote_ip);
-                            self.emit_tcp(
+                        } else if !remote_addr.is_unspecified() && out.len() < MAX_REPLIES {
+                            self.emit_tcp_addr(
                                 tcb.local_port,
                                 tcb.remote_port,
                                 dst_mac,
-                                reply_ip,
+                                local_addr,
+                                reply_addr,
                                 tcb.snd_nxt.wrapping_sub(1),
                                 tcb.rcv_nxt,
                                 tcp_flags::FIN | tcp_flags::ACK,
@@ -843,35 +1182,47 @@ impl LivedNet {
                                 out,
                             );
                         }
-                        self.slot_rto_shift[i] = (self.slot_rto_shift[i] + 1).min(4);
+                        if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                            s.rto_shift = (s.rto_shift + 1).min(4);
+                        }
                     }
-                    self.slot_rto_ticks[i] = self.ticks;
+                    if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                        s.rto_ticks = now;
+                    }
                 }
             } else if st == TcpState::Established || st == TcpState::CloseWait {
-                let mut ok = 0usize;
-                while ok < OOO_SLOTS_PER_CONN {
-                    if self.ooo_segs[i][ok].present
-                        && self.ticks.wrapping_sub(self.ooo_segs[i][ok].saved_tick) >= reclaim_ticks
-                    {
-                        self.ooo_segs[i][ok].present = false;
-                        self.ooo_segs[i][ok].seq = 0;
-                        self.ooo_segs[i][ok].saved_tick = 0;
-                        self.ooo_segs[i][ok].fin = false;
-                        crate::https::scrub_vec_all_bytes(&mut self.ooo_segs[i][ok].data);
-                        self.ooo_segs[i][ok].data.shrink_to_fit();
+                if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i))
+                    && let Some(segs) = s.ooo.as_deref_mut()
+                {
+                    let mut ok = 0usize;
+                    let mut any_left = false;
+                    while ok < OOO_SLOTS_PER_CONN {
+                        if segs[ok].present && now.wrapping_sub(segs[ok].saved_tick) >= reclaim_ticks
+                        {
+                            segs[ok].present = false;
+                            segs[ok].seq = 0;
+                            segs[ok].saved_tick = 0;
+                            segs[ok].fin = false;
+                            crate::https::scrub_vec_all_bytes(&mut segs[ok].data);
+                            segs[ok].data.shrink_to_fit();
+                        }
+                        if segs[ok].present {
+                            any_left = true;
+                        }
+                        ok += 1;
                     }
-                    ok += 1;
+                    if !any_left {
+                        s.ooo = None;
+                    }
                 }
-                if self.ticks.wrapping_sub(self.slot_last_tick[i]) >= idle_ticks {
-                    let tcb = self.tcbs[i];
-                    if tcb.remote_ip != [0, 0, 0, 0] && out.len() < MAX_REPLIES {
-                        let dst_mac = self.slot_remote_mac[i];
-                        let reply_ip = nat_reply_ip(tcb.remote_ip);
-                        self.emit_tcp(
+                if now.wrapping_sub(last_tick) >= idle_ticks {
+                    if !remote_addr.is_unspecified() && out.len() < MAX_REPLIES {
+                        self.emit_tcp_addr(
                             tcb.local_port,
                             tcb.remote_port,
                             dst_mac,
-                            reply_ip,
+                            local_addr,
+                            reply_addr,
                             tcb.snd_nxt,
                             tcb.rcv_nxt,
                             tcp_flags::RST | tcp_flags::ACK,
@@ -880,75 +1231,90 @@ impl LivedNet {
                             out,
                         );
                     }
-                    self.tcbs[i] = Tcb::EMPTY;
-                    self.slot_remote_mac[i] = [0u8; 6];
-                    self.release_slot_buffers(i);
+                    if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                        s.reset_empty();
+                    }
+                    let aux = self.aux_mut();
+                    aux.metrics.tcp_slots_evicted = aux.metrics.tcp_slots_evicted.wrapping_add(1);
+                    aux.metrics.tcp_connections_closed =
+                        aux.metrics.tcp_connections_closed.wrapping_add(1);
                     actions += 1;
-                } else if !self.tx_inflight_buf[i].is_empty() {
-                    let backoff_rto = rto_ticks << (self.slot_rto_shift[i].min(4) as u32);
-                    if self.ticks.wrapping_sub(self.slot_rto_ticks[i]) >= backoff_rto {
-                        let flight = self.tcbs[i].snd_nxt.wrapping_sub(self.tcbs[i].snd_una);
+                } else if !self.slots_slice()[i].tx_inflight_buf.is_empty() {
+                    let backoff_rto = rto_ticks << (rto_shift.min(4) as u32);
+                    if now.wrapping_sub(rto_tick) >= backoff_rto {
+                        let flight = tcb.snd_nxt.wrapping_sub(tcb.snd_una);
                         let mss = TCP_SEGMENT_PAYLOAD as u32;
-                        self.slot_ssthresh[i] = (flight / 2).max(2 * mss);
-                        self.slot_cwnd[i] = mss;
-                        self.slot_dup_acks[i] = 0;
+                        if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                            s.ssthresh = (flight / 2).max(2 * mss);
+                            s.cwnd = mss;
+                            s.dup_acks = 0;
+                        }
                         if self.retransmit_inflight_chunk(i, out) {
                             self.payload_retransmits = self.payload_retransmits.wrapping_add(1);
                         }
                         self.rto_retransmits = self.rto_retransmits.wrapping_add(1);
-                        self.slot_rto_ticks[i] = self.ticks;
-                        self.slot_rto_shift[i] = (self.slot_rto_shift[i] + 1).min(4);
+                        if let Some(s) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i)) {
+                            s.rto_ticks = now;
+                            s.rto_shift = (s.rto_shift + 1).min(4);
+                        }
                         actions += 1;
                     }
-                } else if self.tcbs[i].snd_wnd == 0 {
-                    let probe_byte = if self.tcbs[i].local_port == HTTPS_PORT {
-                        self.tls[i]
-                            .as_ref()
-                            .and_then(|s| s.pending_tx().first().copied())
-                    } else {
-                        self.http_tx[i].first().copied()
+                } else if tcb.snd_wnd == 0 {
+                    let probe_byte = {
+                        let s = &self.slots_slice()[i];
+                        if tcb.local_port == HTTPS_PORT {
+                            s.tls.as_ref().and_then(|tls| tls.pending_tx().first().copied())
+                        } else {
+                            s.http_tx.first().copied()
+                        }
                     };
                     if let Some(b0) = probe_byte {
-                        let backoff_rto = rto_ticks << (self.slot_rto_shift[i].min(4) as u32);
-                        if self.ticks.wrapping_sub(self.slot_rto_ticks[i]) >= backoff_rto
+                        let backoff_rto = rto_ticks << (rto_shift.min(4) as u32);
+                        if now.wrapping_sub(rto_tick) >= backoff_rto
                             && out.len() < MAX_REPLIES
-                            && self.tcbs[i].remote_ip != [0, 0, 0, 0]
+                            && !remote_addr.is_unspecified()
+                            && let Ok((next, data_hint)) = send_payload(tcb, 1)
                         {
-                            if let Ok((next, data_hint)) = send_payload(self.tcbs[i], 1) {
-                                let dst_mac = self.slot_remote_mac[i];
-                                let reply_ip = nat_reply_ip(self.tcbs[i].remote_ip);
-                                let before = out.len();
-                                self.emit_tcp(
-                                    self.tcbs[i].local_port,
-                                    self.tcbs[i].remote_port,
-                                    dst_mac,
-                                    reply_ip,
-                                    data_hint.seq,
-                                    data_hint.ack,
-                                    data_hint.flags,
-                                    data_hint.window,
-                                    &[b0],
-                                    out,
-                                );
-                                if out.len() > before {
-                                    self.tcbs[i] = next;
-                                    self.record_inflight_tx(i, data_hint.seq, &[b0]);
-                                    if self.tcbs[i].local_port == HTTPS_PORT {
-                                        if let Some(session) = self.tls[i].as_mut() {
+                            let before = out.len();
+                            self.emit_tcp_addr(
+                                tcb.local_port,
+                                tcb.remote_port,
+                                dst_mac,
+                                local_addr,
+                                reply_addr,
+                                data_hint.seq,
+                                data_hint.ack,
+                                data_hint.flags,
+                                data_hint.window,
+                                &[b0],
+                                out,
+                            );
+                            if out.len() > before {
+                                if let Some(s) =
+                                    self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i))
+                                {
+                                    s.tcb = next;
+                                }
+                                self.record_inflight_tx(i, data_hint.seq, &[b0]);
+                                if let Some(s) =
+                                    self.slots.as_deref_mut().and_then(|sl| sl.get_mut(i))
+                                {
+                                    if tcb.local_port == HTTPS_PORT {
+                                        if let Some(session) = s.tls.as_mut() {
                                             session.consume_tx(1);
-                                            self.slot_tls_buffered[i] = session
+                                            s.tls_buffered = session
                                                 .rx_len()
                                                 .saturating_add(session.plaintext().len())
                                                 .saturating_add(session.pending_tx().len());
                                         }
-                                    } else {
-                                        self.http_tx[i].drain(..1);
+                                    } else if !s.http_tx.is_empty() {
+                                        s.http_tx.drain(..1);
                                     }
-                                    self.rto_retransmits = self.rto_retransmits.wrapping_add(1);
-                                    self.slot_rto_ticks[i] = self.ticks;
-                                    self.slot_rto_shift[i] = (self.slot_rto_shift[i] + 1).min(4);
-                                    actions += 1;
+                                    s.rto_ticks = now;
+                                    s.rto_shift = (s.rto_shift + 1).min(4);
                                 }
+                                self.rto_retransmits = self.rto_retransmits.wrapping_add(1);
+                                actions += 1;
                             }
                         }
                     }
@@ -1124,12 +1490,12 @@ impl LivedNet {
 
     /// Return the current RFC 5681 congestion window (`cwnd`, in bytes) of TCP slot `idx`.
     pub fn slot_cwnd(&self, idx: usize) -> u32 {
-        self.slot_cwnd.get(idx).copied().unwrap_or(0)
+        self.slots_slice().get(idx).map_or(0, |s| s.cwnd)
     }
 
     /// Return the current RFC 5681 slow-start threshold (`ssthresh`, in bytes) of TCP slot `idx`.
     pub fn slot_ssthresh(&self, idx: usize) -> u32 {
-        self.slot_ssthresh.get(idx).copied().unwrap_or(0)
+        self.slots_slice().get(idx).map_or(0, |s| s.ssthresh)
     }
 
     /// Return the peak RFC 5681 congestion window (`cwnd`, in bytes) observed across all connections.
@@ -1279,7 +1645,7 @@ impl LivedNet {
             return;
         }
         if etype == ETHERTYPE_IPV6 {
-            self.handle_ipv6(frame, shell, out);
+            self.handle_ipv6(frame, boots, shell, out);
             return;
         }
         if etype != 0x0800 {
@@ -1358,20 +1724,32 @@ impl LivedNet {
                 FirewallImpl::evaluate(sh.fw.as_slice(), &pkt_view),
                 Verdict::Drop | Verdict::Reject
             ) {
+                self.aux_mut().metrics.fw4_drops =
+                    self.aux_mut().metrics.fw4_drops.wrapping_add(1);
                 sh.record_net_audit(AuditVerdict::Denied, b"net:fw:drop");
                 return;
             }
         } else {
             if self.boot_lockdown {
+                self.aux_mut().metrics.fw4_drops =
+                    self.aux_mut().metrics.fw4_drops.wrapping_add(1);
                 return;
             }
-            if matches!(
-                FirewallImpl::evaluate(self.boot_fw.as_slice(), &pkt_view),
-                Verdict::Drop | Verdict::Reject
-            ) {
+            let boot_drop = self.aux.as_deref().is_some_and(|a| {
+                matches!(
+                    FirewallImpl::evaluate(a.boot_fw.as_slice(), &pkt_view),
+                    Verdict::Drop | Verdict::Reject
+                )
+            });
+            if boot_drop {
+                self.aux_mut().metrics.fw4_drops =
+                    self.aux_mut().metrics.fw4_drops.wrapping_add(1);
                 return;
             }
         }
+
+        self.aux_mut().metrics.ipv4_rx_packets =
+            self.aux_mut().metrics.ipv4_rx_packets.wrapping_add(1);
 
         let reply_ip = nat_reply_ip(src_ip);
         match proto {
@@ -1455,10 +1833,41 @@ impl LivedNet {
         self.emit_ipv4(dst_mac, reply_ip, IP_PROTO_ICMP, &body[..n], out);
     }
 
+    fn is_own_ipv6_unicast(&self, addr: &[u8; 16]) -> bool {
+        if *addr == self.ipv6_link_local() || *addr == self.ipv6_ula() {
+            return true;
+        }
+        self.aux
+            .as_deref()
+            .and_then(|a| a.ipv6_routes.global_addr)
+            .is_some_and(|g| g == *addr)
+    }
+
+    fn resolve_ipv6_dst_mac(&self, dst_v6: &[u8; 16], fallback_mac: [u8; 6]) -> [u8; 6] {
+        if let Some(aux) = self.aux.as_deref() {
+            if let Some(nh) = aux.ipv6_routes.next_hop(dst_v6) {
+                if let Some(mac) = aux.ndp_cache.lookup(&nh) {
+                    return mac;
+                }
+                if let Some(ra) = aux.ipv6_routes.ra_gateway
+                    && ra.router_ip == nh
+                    && let Some(rmac) = ra.router_mac
+                {
+                    return rmac;
+                }
+            }
+            if let Some(mac) = aux.ndp_cache.lookup(dst_v6) {
+                return mac;
+            }
+        }
+        fallback_mac
+    }
+
     #[inline(never)]
     fn handle_ipv6(
         &mut self,
         frame: &[u8],
+        boots: u64,
         mut shell: Option<&mut crate::shell::OsShell>,
         out: &mut ReplySet,
     ) {
@@ -1472,34 +1881,49 @@ impl LivedNet {
         if sender_mac == [0u8; 6] || (sender_mac[0] & 0x01) != 0 {
             return;
         }
-        let ip6 = &frame[ETH_HEADER_LEN..];
-        if (ip6[0] >> 4) != 6 {
+        let Ok((hdr, payload)) = parse_ipv6_packet(&frame[ETH_HEADER_LEN..]) else {
+            return;
+        };
+        if payload.len() < 8 {
             return;
         }
-        let payload_len = u16::from_be_bytes([ip6[4], ip6[5]]) as usize;
-        if payload_len < 8 || ETH_HEADER_LEN + IPV6_HEADER_LEN + payload_len > frame.len() {
-            return;
-        }
-        let next_hdr = ip6[6];
-        let hop_limit = ip6[7];
-        if hop_limit == 0 {
-            return;
-        }
-        let mut src_v6 = [0u8; 16];
-        src_v6.copy_from_slice(&ip6[8..24]);
-        let mut dst_v6 = [0u8; 16];
-        dst_v6.copy_from_slice(&ip6[24..40]);
+        let next_hdr = hdr.next_header;
+        let hop_limit = hdr.hop_limit;
+        let src_v6 = hdr.src;
+        let dst_v6 = hdr.dst;
         let ll = self.ipv6_link_local();
         let ula = self.ipv6_ula();
-        let loopback_v6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let global = self.aux.as_deref().and_then(|a| a.ipv6_routes.global_addr);
         let is_unspecified_src = src_v6 == [0u8; 16];
-        if src_v6[0] == 0xff
-            || src_v6 == loopback_v6
+        if is_ipv6_multicast(&src_v6)
+            || is_ipv6_loopback(&src_v6)
             || src_v6 == ll
             || src_v6 == ula
+            || global.is_some_and(|g| src_v6 == g)
         {
             return;
         }
+
+        let (src_port, dst_port) =
+            if (next_hdr == IP_PROTO_UDP || next_hdr == IP_PROTO_TCP) && payload.len() >= 4 {
+                (
+                    u16::from_be_bytes([payload[0], payload[1]]),
+                    u16::from_be_bytes([payload[2], payload[3]]),
+                )
+            } else {
+                (0, 0)
+            };
+        let pkt_v6 = Ipv6PacketView {
+            src_ip: src_v6,
+            dst_ip: dst_v6,
+            next_header: next_hdr,
+            src_port,
+            dst_port,
+        };
+        let fw6_verdict = self
+            .aux
+            .as_deref()
+            .map_or(Verdict::Accept, |a| a.fw6.evaluate(&pkt_v6));
         if let Some(sh) = shell.as_deref_mut() {
             if sh.guard_lockdown {
                 if !self.last_ipv6_lockdown_audit_armed
@@ -1509,30 +1933,88 @@ impl LivedNet {
                     self.last_ipv6_lockdown_audit_tick = self.ticks;
                     sh.record_net_audit(AuditVerdict::Denied, b"net:fw6:lockdown");
                 }
+                self.aux_mut().metrics.fw6_drops =
+                    self.aux_mut().metrics.fw6_drops.wrapping_add(1);
                 return;
             }
-            if matches!(
-                evaluate_ipv6_firewall(sh.fw.as_slice(), &src_v6, next_hdr),
-                Verdict::Drop | Verdict::Reject
-            ) {
+            if matches!(fw6_verdict, Verdict::Drop | Verdict::Reject)
+                || matches!(
+                    evaluate_ipv6_firewall(sh.fw.as_slice(), &src_v6, next_hdr),
+                    Verdict::Drop | Verdict::Reject
+                )
+            {
+                self.aux_mut().metrics.fw6_drops =
+                    self.aux_mut().metrics.fw6_drops.wrapping_add(1);
                 sh.record_net_audit(AuditVerdict::Denied, b"net:fw6:drop");
                 return;
             }
         } else {
             if self.boot_lockdown {
+                self.aux_mut().metrics.fw6_drops =
+                    self.aux_mut().metrics.fw6_drops.wrapping_add(1);
                 return;
             }
-            if matches!(
-                evaluate_ipv6_firewall(self.boot_fw.as_slice(), &src_v6, next_hdr),
-                Verdict::Drop | Verdict::Reject
-            ) {
+            let legacy_drop = self.aux.as_deref().is_some_and(|a| {
+                matches!(
+                    evaluate_ipv6_firewall(a.boot_fw.as_slice(), &src_v6, next_hdr),
+                    Verdict::Drop | Verdict::Reject
+                )
+            });
+            if matches!(fw6_verdict, Verdict::Drop | Verdict::Reject) || legacy_drop {
+                self.aux_mut().metrics.fw6_drops =
+                    self.aux_mut().metrics.fw6_drops.wrapping_add(1);
                 return;
             }
+        }
+
+        self.aux_mut().metrics.ipv6_rx_packets =
+            self.aux_mut().metrics.ipv6_rx_packets.wrapping_add(1);
+
+        // Learn on-link unicast neighbor MAC opportunistically.
+        if !is_unspecified_src {
+            let now = self.ticks;
+            let on_link = self
+                .aux
+                .as_deref()
+                .map_or_else(|| crate::ipv6_svc::is_ipv6_link_local(&src_v6), |a| a.ipv6_routes.is_on_link(&src_v6));
+            if on_link {
+                let _ = self.aux_mut().ndp_cache.insert(src_v6, sender_mac, now, false);
+            }
+        }
+
+        if next_hdr == IP_PROTO_UDP {
+            if is_unspecified_src || !self.is_own_ipv6_unicast(&dst_v6) {
+                return;
+            }
+            self.handle_udp_v6(payload, sender_mac, src_v6, dst_v6, boots, shell, out);
+            return;
+        }
+        if next_hdr == IP_PROTO_TCP {
+            if is_unspecified_src || !self.is_own_ipv6_unicast(&dst_v6) {
+                return;
+            }
+            let Ok(seg_v6) = parse_tcp_v6(payload, &src_v6, &dst_v6) else {
+                return;
+            };
+            let seg = seg_v6.to_contract_view();
+            let reply_mac = self.resolve_ipv6_dst_mac(&src_v6, sender_mac);
+            self.handle_tcp_seg(
+                &seg,
+                reply_mac,
+                IpAddr::V6(src_v6),
+                IpAddr::V6(dst_v6),
+                IpAddr::V6(src_v6),
+                boots,
+                shell,
+                out,
+            );
+            return;
         }
         if next_hdr != IP_PROTO_ICMPV6 {
             return;
         }
-        let icmp6 = &ip6[IPV6_HEADER_LEN..IPV6_HEADER_LEN + payload_len];
+
+        let icmp6 = payload;
         if ETH_HEADER_LEN
             .saturating_add(IPV6_HEADER_LEN)
             .saturating_add(icmp6.len())
@@ -1540,81 +2022,84 @@ impl LivedNet {
         {
             return;
         }
-        if is_unspecified_src && (icmp6[0] != 135 || icmp6[1] != 0) {
+        if is_unspecified_src && (icmp6[0] != ICMPV6_TYPE_NEIGHBOR_SOLICITATION || icmp6[1] != 0) {
             return;
         }
         let wire_ck = u16::from_be_bytes([icmp6[2], icmp6[3]]);
         if wire_ck == 0 {
             return;
         }
-        let mut sum_payload = alloc::vec::Vec::from(icmp6);
-        sum_payload[2] = 0;
-        sum_payload[3] = 0;
-        let expected_ck =
-            Self::ipv6_upper_layer_checksum(&src_v6, &dst_v6, IP_PROTO_ICMPV6, &sum_payload);
+        let expected_ck = crate::ipv6_svc::ipv6_pseudo_checksum_zeroing(
+            &src_v6,
+            &dst_v6,
+            IP_PROTO_ICMPV6,
+            icmp6,
+            Some(2),
+        );
         if wire_ck != expected_ck {
             return;
         }
 
         let icmp_type = icmp6[0];
         let icmp_code = icmp6[1];
-        if icmp_type == 128 && icmp_code == 0 {
+        if icmp_type == ICMPV6_TYPE_ECHO_REQUEST && icmp_code == 0 {
             if is_unspecified_src {
                 return;
             }
-            let all_nodes_mc = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-            if dst_v6 != ll && dst_v6 != ula && dst_v6 != all_nodes_mc {
+            let all_nodes_mc = crate::ipv6_svc::IPV6_ALL_NODES_MULTICAST;
+            if !self.is_own_ipv6_unicast(&dst_v6) && dst_v6 != all_nodes_mc {
                 return;
             }
-            if ETH_HEADER_LEN + IPV6_HEADER_LEN + icmp6.len() > MAX_FRAME {
-                return;
-            }
-            let reply_src = if dst_v6 == ula { ula } else { ll };
-            sum_payload[0] = 129;
-            sum_payload[1] = 0;
-            sum_payload[2] = 0;
-            sum_payload[3] = 0;
-            let ck =
-                Self::ipv6_upper_layer_checksum(&reply_src, &src_v6, IP_PROTO_ICMPV6, &sum_payload);
-            sum_payload[2..4].copy_from_slice(&ck.to_be_bytes());
+            let reply_src = if self.is_own_ipv6_unicast(&dst_v6) {
+                dst_v6
+            } else {
+                ll
+            };
+            let mut reply_payload = Vec::from(icmp6);
+            reply_payload[0] = crate::ipv6_svc::ICMPV6_TYPE_ECHO_REPLY;
+            reply_payload[1] = 0;
+            reply_payload[2] = 0;
+            reply_payload[3] = 0;
+            let ck = Self::ipv6_upper_layer_checksum(
+                &reply_src,
+                &src_v6,
+                IP_PROTO_ICMPV6,
+                &reply_payload,
+            );
+            reply_payload[2..4].copy_from_slice(&ck.to_be_bytes());
+            let reply_mac = self.resolve_ipv6_dst_mac(&src_v6, sender_mac);
             self.emit_ipv6(
-                sender_mac,
+                reply_mac,
                 reply_src,
                 src_v6,
                 IP_PROTO_ICMPV6,
                 64,
-                &sum_payload,
+                &reply_payload,
                 out,
             );
             self.ipv6_icmp_echos = self.ipv6_icmp_echos.wrapping_add(1);
-        } else if icmp_type == 135 && icmp_code == 0 {
+        } else if icmp_type == ICMPV6_TYPE_ROUTER_ADVERTISEMENT && icmp_code == 0 {
+            if let Ok(ra) = parse_router_advertisement(&src_v6, &dst_v6, hop_limit, icmp6) {
+                let now = self.ticks;
+                let hz = self.timer_hz;
+                let node_mac = self.mac;
+                let rmac = ra.source_lla.unwrap_or(sender_mac);
+                let aux = self.aux_mut();
+                aux.ipv6_routes.install_ra(&ra, sender_mac, node_mac, now, hz);
+                let _ = aux.ndp_cache.insert(ra.router_ip, rmac, now, true);
+                aux.metrics.ipv6_ra_accepted = aux.metrics.ipv6_ra_accepted.wrapping_add(1);
+            }
+        } else if icmp_type == ICMPV6_TYPE_NEIGHBOR_SOLICITATION && icmp_code == 0 {
             // RFC 4861 §7.1.1 / RFC 4862 §5.4.2 Neighbor Solicitation & DAD validation.
             if hop_limit != 255 || icmp6.len() < 24 {
                 return;
             }
             let mut target = [0u8; 16];
             target.copy_from_slice(&icmp6[8..24]);
-            if target[0] == 0xff || (target != ll && target != ula) {
+            if is_ipv6_multicast(&target) || !self.is_own_ipv6_unicast(&target) {
                 return;
             }
-            let solicited_mc = [
-                0xff,
-                0x02,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0x01,
-                0xff,
-                target[13],
-                target[14],
-                target[15],
-            ];
+            let solicited_mc = crate::ipv6_svc::solicited_node_multicast(&target);
             if is_unspecified_src {
                 if dst_v6 != solicited_mc {
                     return;
@@ -1639,26 +2124,62 @@ impl LivedNet {
                 opt_pos += opt_bytes;
             }
             let mut na = [0u8; 32];
-            na[0] = 136; // Neighbor Advertisement
+            na[0] = ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT;
             na[1] = 0;
             let (na_flags, reply_mac, reply_dst) = if is_unspecified_src {
                 (
                     0x2000_0000u32, // Override=1, Solicited=0 (RFC 4861 §7.2.4 DAD defense)
                     [0x33, 0x33, 0x00, 0x00, 0x00, 0x01],
-                    [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    crate::ipv6_svc::IPV6_ALL_NODES_MULTICAST,
                 )
             } else {
                 (0x6000_0000u32, sender_mac, src_v6) // Solicited | Override
             };
             na[4..8].copy_from_slice(&na_flags.to_be_bytes());
             na[8..24].copy_from_slice(&target);
-            na[24] = 2; // Target Link-Layer Address option
+            na[24] = NDP_OPT_TARGET_LLA;
             na[25] = 1; // 1 * 8 octets
             na[26..32].copy_from_slice(&self.mac);
             let ck = Self::ipv6_upper_layer_checksum(&target, &reply_dst, IP_PROTO_ICMPV6, &na);
             na[2..4].copy_from_slice(&ck.to_be_bytes());
             self.emit_ipv6(reply_mac, target, reply_dst, IP_PROTO_ICMPV6, 255, &na, out);
             self.ipv6_ndp_replies = self.ipv6_ndp_replies.wrapping_add(1);
+        } else if icmp_type == ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT && icmp_code == 0 {
+            // RFC 4861 §7.1.2 Neighbor Advertisement processing for NDP cache population.
+            if hop_limit != 255 || icmp6.len() < 24 {
+                return;
+            }
+            let mut target = [0u8; 16];
+            target.copy_from_slice(&icmp6[8..24]);
+            if is_ipv6_multicast(&target) || target == [0u8; 16] {
+                return;
+            }
+            let is_router = (icmp6[4] & 0x80) != 0;
+            let mut learned_mac = sender_mac;
+            let mut opt_pos = 24usize;
+            while opt_pos < icmp6.len() {
+                if opt_pos + 2 > icmp6.len() {
+                    return;
+                }
+                let opt_type = icmp6[opt_pos];
+                let opt_units = icmp6[opt_pos + 1] as usize;
+                if opt_units == 0 {
+                    return;
+                }
+                let opt_bytes = opt_units * 8;
+                if opt_pos + opt_bytes > icmp6.len() {
+                    return;
+                }
+                if opt_type == NDP_OPT_TARGET_LLA && opt_units == 1 {
+                    learned_mac.copy_from_slice(&icmp6[opt_pos + 2..opt_pos + 8]);
+                }
+                opt_pos += opt_bytes;
+            }
+            let now = self.ticks;
+            let _ = self
+                .aux_mut()
+                .ndp_cache
+                .insert(target, learned_mac, now, is_router);
         }
     }
 
@@ -1692,10 +2213,114 @@ impl LivedNet {
         ip6[8..24].copy_from_slice(&src_v6);
         ip6[24..40].copy_from_slice(&dst_v6);
         eth[ETH_HEADER_LEN + IPV6_HEADER_LEN..eth_len].copy_from_slice(payload);
-        out.push(&eth[..eth_len]);
+        if out.push(&eth[..eth_len]) {
+            self.aux_mut().metrics.ipv6_tx_packets =
+                self.aux_mut().metrics.ipv6_tx_packets.wrapping_add(1);
+        }
+    }
+
+    fn dispatch_udp_service_payload(
+        &mut self,
+        dst_port: u16,
+        payload: &[u8],
+        boots: u64,
+        shell: Option<&mut crate::shell::OsShell>,
+        body: &mut [u8],
+    ) -> usize {
+        if dst_port == TRIAD_REPL_PORT {
+            if let Some(sh) = shell {
+                self.handle_udp_triad(payload, sh, body)
+            } else {
+                status_body(boots, body)
+            }
+        } else if payload.len() >= 4 && payload.starts_with(b"CMD ") {
+            if let Some(sh) = shell {
+                let cmd_line = &payload[4..];
+                if crate::shell::OsShell::is_readonly_command(cmd_line) {
+                    let prev_owner = sh.sql_owner_override;
+                    sh.sql_owner_override = crate::sql::SQL_OWNER_UDP;
+                    let n = sh
+                        .exec_line(cmd_line, boots, 0, 0, body)
+                        .bytes_written();
+                    sh.sql_owner_override = prev_owner;
+                    n
+                } else {
+                    self.aux_mut().metrics.auth_unauth_rejected =
+                        self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                    sh.record_net_audit(AuditVerdict::Denied, b"net:udp:unauth");
+                    copy_msg(
+                        b"error: EACCES (unauthenticated UDP; use AUTH <seq> <hmac> <cmd>)\n",
+                        body,
+                    )
+                }
+            } else {
+                status_body(boots, body)
+            }
+        } else if payload.len() >= 5 && payload.starts_with(b"AUTH ") {
+            if let Some(sh) = shell {
+                self.handle_udp_auth(&payload[5..], boots, sh, body)
+            } else {
+                status_body(boots, body)
+            }
+        } else {
+            status_body(boots, body)
+        }
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_udp_v6(
+        &mut self,
+        udp: &[u8],
+        sender_mac: [u8; 6],
+        src_v6: [u8; 16],
+        dst_v6: [u8; 16],
+        boots: u64,
+        shell: Option<&mut crate::shell::OsShell>,
+        out: &mut ReplySet,
+    ) {
+        let Ok(dgram) = parse_udp_v6(udp, &src_v6, &dst_v6) else {
+            return;
+        };
+        let src_port = dgram.header.src_port;
+        let dst_port = dgram.header.dst_port;
+        if (dst_port != UDP_STATUS_PORT && dst_port != TRIAD_REPL_PORT) || src_port < 1024 {
+            return;
+        }
+        let payload = dgram.payload;
+        if payload.len() >= 7 && payload.starts_with(b"CUTTLE-") {
+            return;
+        }
+        let mut body = [0u8; 512];
+        let blen = self.dispatch_udp_service_payload(dst_port, payload, boots, shell, &mut body);
+        if blen == 0 {
+            return;
+        }
+        let mut udp_full = [0u8; 536];
+        let Ok(udp_len) = build_udp_v6(
+            dst_port,
+            src_port,
+            &body[..blen],
+            &dst_v6,
+            &src_v6,
+            &mut udp_full,
+        ) else {
+            return;
+        };
+        let reply_mac = self.resolve_ipv6_dst_mac(&src_v6, sender_mac);
+        self.emit_ipv6(
+            reply_mac,
+            dst_v6,
+            src_v6,
+            IP_PROTO_UDP,
+            64,
+            &udp_full[..udp_len],
+            out,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_udp(
         &mut self,
         udp: &[u8],
@@ -1730,42 +2355,7 @@ impl LivedNet {
         }
         let _ = src_ip;
         let mut body = [0u8; 512];
-        let blen = if dst_port == TRIAD_REPL_PORT {
-            if let Some(sh) = shell {
-                self.handle_udp_triad(payload, sh, &mut body)
-            } else {
-                status_body(boots, &mut body)
-            }
-        } else if payload.len() >= 4 && payload.starts_with(b"CMD ") {
-            if let Some(sh) = shell {
-                let cmd_line = &payload[4..];
-                if crate::shell::OsShell::is_readonly_command(cmd_line) {
-                    let prev_owner = sh.sql_owner_override;
-                    sh.sql_owner_override = crate::sql::SQL_OWNER_UDP;
-                    let n = sh
-                        .exec_line(cmd_line, boots, 0, 0, &mut body)
-                        .bytes_written();
-                    sh.sql_owner_override = prev_owner;
-                    n
-                } else {
-                    sh.record_net_audit(AuditVerdict::Denied, b"net:udp:unauth");
-                    copy_msg(
-                        b"error: EACCES (unauthenticated UDP; use AUTH <seq> <hmac> <cmd>)\n",
-                        &mut body,
-                    )
-                }
-            } else {
-                status_body(boots, &mut body)
-            }
-        } else if payload.len() >= 5 && payload.starts_with(b"AUTH ") {
-            if let Some(sh) = shell {
-                self.handle_udp_auth(&payload[5..], boots, sh, &mut body)
-            } else {
-                status_body(boots, &mut body)
-            }
-        } else {
-            status_body(boots, &mut body)
-        };
+        let blen = self.dispatch_udp_service_payload(dst_port, payload, boots, shell, &mut body);
         if blen == 0 {
             return;
         }
@@ -2169,21 +2759,38 @@ impl LivedNet {
         key
     }
 
-    fn compute_keyed_isn(&mut self, src_ip: [u8; 4], src_port: u16, dst_port: u16) -> u32 {
+    fn compute_keyed_isn_addr(
+        &mut self,
+        src: IpAddr,
+        dst: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+    ) -> u32 {
         self.isn_counter = self.isn_counter.wrapping_add(1);
         let secret = self.syn_cookie_secret();
-        let mut msg = [0u8; 46];
-        msg[..18].copy_from_slice(b"cuttle-tcp-isn-v1:");
-        msg[18..24].copy_from_slice(&self.mac);
-        msg[24..28].copy_from_slice(&src_ip);
-        msg[28..32].copy_from_slice(&self.ip);
-        msg[32..34].copy_from_slice(&src_port.to_be_bytes());
-        msg[34..36].copy_from_slice(&dst_port.to_be_bytes());
-        msg[36..40].copy_from_slice(&self.ticks.to_be_bytes());
-        msg[40..44].copy_from_slice(&self.isn_counter.to_be_bytes());
-        msg[44..46].copy_from_slice(&self.ip_ident.to_be_bytes());
+        let src_bytes = src.to_canonical_16();
+        let dst_bytes = dst.to_canonical_16();
+        let sp = src_port.to_be_bytes();
+        let dp = dst_port.to_be_bytes();
+        let tk = self.ticks.to_be_bytes();
+        let cnt = self.isn_counter.to_be_bytes();
+        let id = self.ip_ident.to_be_bytes();
         let mut tag = [0u8; 32];
-        hmac_sha256(&secret, &msg, &mut tag);
+        crate::tls::hmac_sha256_parts(
+            &secret,
+            &[
+                b"cuttle-tcp-isn-v2:",
+                &self.mac,
+                &src_bytes,
+                &dst_bytes,
+                &sp,
+                &dp,
+                &tk,
+                &cnt,
+                &id,
+            ],
+            &mut tag,
+        );
         u32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]])
     }
 
@@ -2212,9 +2819,38 @@ impl LivedNet {
         u32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]])
     }
 
-    fn verify_syn_cookie_ack(
+    fn compute_syn_cookie_isn_addr(
         &self,
-        src_ip: [u8; 4],
+        src: IpAddr,
+        dst: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        client_isn: u32,
+        epoch: u32,
+    ) -> u32 {
+        if let IpAddr::V4(v4) = src {
+            return self.compute_syn_cookie_isn(v4, src_port, dst_port, client_isn, epoch);
+        }
+        let secret = self.syn_cookie_secret();
+        let sb = src.to_canonical_16();
+        let db = dst.to_canonical_16();
+        let sp = src_port.to_be_bytes();
+        let dp = dst_port.to_be_bytes();
+        let cisn = client_isn.to_be_bytes();
+        let ep = epoch.to_be_bytes();
+        let mut tag = [0u8; 32];
+        crate::tls::hmac_sha256_parts(
+            &secret,
+            &[b"cuttle-syn-cookie-v6", &self.mac, &sb, &db, &sp, &dp, &cisn, &ep],
+            &mut tag,
+        );
+        u32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]])
+    }
+
+    fn verify_syn_cookie_ack_addr(
+        &self,
+        src: IpAddr,
+        dst: IpAddr,
         src_port: u16,
         dst_port: u16,
         ack_seq: u32,
@@ -2223,9 +2859,15 @@ impl LivedNet {
         let client_isn = ack_seq.wrapping_sub(1);
         let candidate = ack_num.wrapping_sub(1);
         let ep = self.syn_cookie_epoch();
-        let cur = self.compute_syn_cookie_isn(src_ip, src_port, dst_port, client_isn, ep);
-        let prev =
-            self.compute_syn_cookie_isn(src_ip, src_port, dst_port, client_isn, ep.wrapping_sub(1));
+        let cur = self.compute_syn_cookie_isn_addr(src, dst, src_port, dst_port, client_isn, ep);
+        let prev = self.compute_syn_cookie_isn_addr(
+            src,
+            dst,
+            src_port,
+            dst_port,
+            client_isn,
+            ep.wrapping_sub(1),
+        );
         if (candidate ^ cur) == 0 || (candidate ^ prev) == 0 {
             Some(candidate)
         } else {
@@ -2233,20 +2875,22 @@ impl LivedNet {
         }
     }
 
-    fn find_existing_tcp_slot(
+    fn find_existing_tcp_slot_addr(
         &self,
-        src_ip: [u8; 4],
+        src: IpAddr,
+        dst: IpAddr,
         src_port: u16,
         dst_port: u16,
     ) -> Option<usize> {
+        let slots = self.slots_slice();
         let mut i = 0usize;
-        while i < TCP_MAX_SLOTS {
-            let st = self.tcbs[i].state;
-            if st != TcpState::Closed
-                && st != TcpState::Listen
-                && self.tcbs[i].remote_ip == src_ip
-                && self.tcbs[i].remote_port == src_port
-                && self.tcbs[i].local_port == dst_port
+        while i < slots.len() {
+            let s = &slots[i];
+            if s.is_active()
+                && s.remote_addr == src
+                && s.local_addr == dst
+                && s.tcb.remote_port == src_port
+                && s.tcb.local_port == dst_port
             {
                 return Some(i);
             }
@@ -2256,12 +2900,16 @@ impl LivedNet {
     }
 
     fn can_accept_syn_cookie(&self) -> bool {
+        let slots = self.slots_slice();
+        if slots.len() < self.max_tcp_slots {
+            return true;
+        }
         let idle_ticks = self.idle_timeout_ticks();
         let mut j = 0usize;
-        while j < TCP_MAX_SLOTS {
-            let st = self.tcbs[j].state;
+        while j < slots.len() {
+            let st = slots[j].tcb.state;
             if st != TcpState::Established
-                || self.ticks.wrapping_sub(self.slot_last_tick[j]) >= idle_ticks
+                || self.ticks.wrapping_sub(slots[j].last_tick) >= idle_ticks
             {
                 return true;
             }
@@ -2270,57 +2918,81 @@ impl LivedNet {
         false
     }
 
-    fn claim_verified_tcp_slot(&mut self, dst_port: u16, allow_evict_half_open: bool) -> Option<usize> {
+    fn claim_verified_tcp_slot(
+        &mut self,
+        local_addr: IpAddr,
+        dst_port: u16,
+        allow_evict_half_open: bool,
+    ) -> Option<usize> {
+        let now = self.ticks;
+        let idle_ticks = self.idle_timeout_ticks();
+        let _ = self.ensure_slots();
+        let slots = self.slots_slice();
         let mut free_slot: Option<usize> = None;
         let mut half_open_slot: Option<usize> = None;
-        let mut half_open_tick = u32::MAX;
+        let mut half_open_age: u32 = 0;
         let mut lru_slot = 0usize;
-        let mut lru_tick = u32::MAX;
+        let mut lru_age: u32 = 0;
         let mut j = 0usize;
-        while j < TCP_MAX_SLOTS {
-            let st = self.tcbs[j].state;
+        while j < slots.len() {
+            let st = slots[j].tcb.state;
             if st == TcpState::Closed || st == TcpState::Listen {
                 free_slot = Some(j);
                 break;
             }
-            if st != TcpState::Established && self.slot_last_tick[j] < half_open_tick {
-                half_open_tick = self.slot_last_tick[j];
+            let age = now.wrapping_sub(slots[j].last_tick);
+            if st != TcpState::Established && (half_open_slot.is_none() || age >= half_open_age) {
+                half_open_age = age;
                 half_open_slot = Some(j);
             }
-            if self.slot_last_tick[j] < lru_tick {
-                lru_tick = self.slot_last_tick[j];
+            if j == 0 || age >= lru_age {
+                lru_age = age;
                 lru_slot = j;
             }
             j += 1;
         }
-        let idx = if let Some(s) = free_slot {
-            s
+        let (idx, evicted) = if let Some(s) = free_slot {
+            (s, false)
         } else if allow_evict_half_open {
             if let Some(s) = half_open_slot {
-                s
-            } else if self.ticks.wrapping_sub(self.slot_last_tick[lru_slot])
-                >= self.idle_timeout_ticks()
-            {
-                lru_slot
+                (s, true)
+            } else if lru_age >= idle_ticks {
+                (lru_slot, true)
             } else {
                 return None;
             }
         } else {
             return None;
         };
-        self.tcbs[idx] = Tcb::listen(self.ip, dst_port, 65535);
-        self.slot_rto_ticks[idx] = self.ticks;
-        self.slot_remote_mac[idx] = [0u8; 6];
+        let tcb_local_v4 = local_addr.as_v4().unwrap_or([0; 4]);
         let epoch = self.next_conn_epoch.max(1);
         self.next_conn_epoch = epoch.wrapping_add(1).max(1);
-        self.slot_conn_epoch[idx] = epoch;
-        self.release_slot_buffers(idx);
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            slot.tcb = Tcb::listen(tcb_local_v4, dst_port, 65535);
+            slot.local_addr = local_addr;
+            slot.remote_addr = match local_addr {
+                IpAddr::V4(_) => IpAddr::UNSPECIFIED_V4,
+                IpAddr::V6(_) => IpAddr::UNSPECIFIED_V6,
+            };
+            slot.rto_ticks = now;
+            slot.remote_mac = [0u8; 6];
+            slot.conn_epoch = epoch;
+            slot.release_buffers();
+        }
+        if evicted {
+            self.aux_mut().metrics.tcp_slots_evicted =
+                self.aux_mut().metrics.tcp_slots_evicted.wrapping_add(1);
+        }
         Some(idx)
     }
 
     #[inline]
     fn slot_anon_sql_owner(&self, idx: usize) -> u64 {
-        let ep = self.slot_conn_epoch[idx].max(1) & 0x00FF_FFFF;
+        let ep = self
+            .slots_slice()
+            .get(idx)
+            .map_or(1, |s| s.conn_epoch.max(1))
+            & 0x00FF_FFFF;
         0x1_0000_0000u64 | (ep << 8) | ((idx & 0xFF) as u64)
     }
 
@@ -2328,152 +3000,182 @@ impl LivedNet {
         if payload.is_empty() {
             return;
         }
-        if self.tx_inflight_buf[idx].is_empty() {
-            self.tx_inflight_seq[idx] = seq;
+        let now = self.ticks;
+        let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) else {
+            return;
+        };
+        if slot.tx_inflight_buf.is_empty() {
+            slot.tx_inflight_seq = seq;
         }
-        let expected_end =
-            self.tx_inflight_seq[idx].wrapping_add(self.tx_inflight_buf[idx].len() as u32);
+        let expected_end = slot
+            .tx_inflight_seq
+            .wrapping_add(slot.tx_inflight_buf.len() as u32);
         if expected_end == seq
-            && self.tx_inflight_buf[idx]
+            && slot
+                .tx_inflight_buf
                 .len()
                 .saturating_add(payload.len())
                 <= MAX_TX_INFLIGHT_PER_SLOT
         {
-            self.tx_inflight_buf[idx].extend_from_slice(payload);
-            self.slot_rto_ticks[idx] = self.ticks;
+            slot.tx_inflight_buf.extend_from_slice(payload);
+            slot.rto_ticks = now;
         }
     }
 
     fn trim_inflight_tx(&mut self, idx: usize) {
-        if self.tx_inflight_buf[idx].is_empty() {
-            return;
-        }
-        let snd_una = self.tcbs[idx].snd_una;
-        let base = self.tx_inflight_seq[idx];
-        let delta = snd_una.wrapping_sub(base);
-        if delta > 0 && delta < 0x8000_0000 {
-            let acked = (delta as usize).min(self.tx_inflight_buf[idx].len());
-            if acked > 0 {
-                self.tx_inflight_buf[idx].drain(..acked);
-                self.tx_inflight_seq[idx] = base.wrapping_add(acked as u32);
-                self.slot_rto_shift[idx] = 0;
-                self.slot_rto_ticks[idx] = self.ticks;
-                let mss = TCP_SEGMENT_PAYLOAD as u32;
-                let cap = MAX_TX_INFLIGHT_PER_SLOT as u32;
-                if self.slot_dup_acks[idx] >= 3 {
-                    // RFC 5681 §3.2 Step 6: exit Fast Recovery by deflating cwnd to ssthresh.
-                    self.slot_cwnd[idx] = self.slot_ssthresh[idx].min(cap);
-                } else if self.slot_cwnd[idx] < self.slot_ssthresh[idx] {
-                    // RFC 5681 §3.1 / RFC 3465 Slow Start (`L = 2 * SMSS`).
-                    let inc = (acked as u32).min(2 * mss);
-                    self.slot_cwnd[idx] = self.slot_cwnd[idx].saturating_add(inc).min(cap);
-                } else {
-                    // RFC 5681 §3.1 Congestion Avoidance (`cwnd += SMSS*SMSS/cwnd`).
-                    let inc = ((mss * mss) / self.slot_cwnd[idx].max(1)).max(1);
-                    self.slot_cwnd[idx] = self.slot_cwnd[idx].saturating_add(inc).min(cap);
-                }
-                self.peak_cwnd = self.peak_cwnd.max(self.slot_cwnd[idx]);
-                self.slot_dup_acks[idx] = 0;
-                if self.tx_inflight_buf[idx].is_empty() && self.tx_inflight_buf[idx].capacity() > 4096
-                {
-                    self.tx_inflight_buf[idx].shrink_to_fit();
+        let now = self.ticks;
+        let mut new_cwnd_for_peak: Option<u32> = None;
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            if slot.tx_inflight_buf.is_empty() {
+                return;
+            }
+            let snd_una = slot.tcb.snd_una;
+            let base = slot.tx_inflight_seq;
+            let delta = snd_una.wrapping_sub(base);
+            if delta > 0 && delta < 0x8000_0000 {
+                let acked = (delta as usize).min(slot.tx_inflight_buf.len());
+                if acked > 0 {
+                    slot.tx_inflight_buf.drain(..acked);
+                    slot.tx_inflight_seq = base.wrapping_add(acked as u32);
+                    slot.rto_shift = 0;
+                    slot.rto_ticks = now;
+                    let mss = TCP_SEGMENT_PAYLOAD as u32;
+                    let cap = MAX_TX_INFLIGHT_PER_SLOT as u32;
+                    if slot.dup_acks >= 3 {
+                        // RFC 5681 §3.2 Step 6: exit Fast Recovery by deflating cwnd to ssthresh.
+                        slot.cwnd = slot.ssthresh.min(cap);
+                    } else if slot.cwnd < slot.ssthresh {
+                        // RFC 5681 §3.1 / RFC 3465 Slow Start (`L = 2 * SMSS`).
+                        let inc = (acked as u32).min(2 * mss);
+                        slot.cwnd = slot.cwnd.saturating_add(inc).min(cap);
+                    } else {
+                        // RFC 5681 §3.1 Congestion Avoidance (`cwnd += SMSS*SMSS/cwnd`).
+                        let inc = ((mss * mss) / slot.cwnd.max(1)).max(1);
+                        slot.cwnd = slot.cwnd.saturating_add(inc).min(cap);
+                    }
+                    new_cwnd_for_peak = Some(slot.cwnd);
+                    slot.dup_acks = 0;
+                    if slot.tx_inflight_buf.is_empty() && slot.tx_inflight_buf.capacity() > 4096 {
+                        slot.tx_inflight_buf.shrink_to_fit();
+                    }
                 }
             }
+        }
+        if let Some(cwnd) = new_cwnd_for_peak {
+            self.peak_cwnd = self.peak_cwnd.max(cwnd);
         }
     }
 
     fn has_staged_ooo(&self, idx: usize) -> bool {
-        let mut k = 0usize;
-        while k < OOO_SLOTS_PER_CONN {
-            if self.ooo_segs[idx][k].present {
-                return true;
-            }
-            k += 1;
-        }
-        false
+        self.slots_slice().get(idx).is_some_and(TcpSlot::has_staged_ooo)
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_ooo_or_dup_segment(
         &mut self,
         idx: usize,
         seg: &cuttle_contracts::TcpSegmentView<'_>,
         dst_mac: [u8; 6],
-        reply_ip: [u8; 4],
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
         out: &mut ReplySet,
     ) {
-        let wnd_updated = crate::tcp::try_update_snd_wnd(&mut self.tcbs[idx], seg);
+        let mut wnd_updated = false;
         let mut ack_advanced = false;
-        if (seg.flags & tcp_flags::ACK) != 0 {
-            let una = self.tcbs[idx].snd_una;
-            let nxt = self.tcbs[idx].snd_nxt;
-            let d_una = seg.ack.wrapping_sub(una);
-            let d_nxt = nxt.wrapping_sub(seg.ack);
-            if d_una > 0 && d_una < 0x8000_0000 && d_nxt < 0x8000_0000 {
-                self.tcbs[idx].snd_una = seg.ack;
-                self.trim_inflight_tx(idx);
-                ack_advanced = true;
-            }
-        }
-        let rcv_nxt = self.tcbs[idx].rcv_nxt;
-        let forward_gap = seg.seq.wrapping_sub(rcv_nxt);
-        let mut sent_ack_or_data = false;
-        if ack_advanced || wnd_updated {
-            if self.tcbs[idx].local_port == HTTPS_PORT {
-                sent_ack_or_data = self.flush_https_tx(idx, dst_mac, reply_ip, out);
-            } else {
-                sent_ack_or_data = self.flush_http_tx(idx, dst_mac, reply_ip, out);
-                if self.http_input_closed[idx]
-                    && self.http_tx[idx].is_empty()
-                    && self.tcbs[idx].state == TcpState::Established
-                    && out.len() < MAX_REPLIES
-                {
-                    self.emit_fin(idx, dst_mac, reply_ip, out);
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            wnd_updated = crate::tcp::try_update_snd_wnd(&mut slot.tcb, seg);
+            if (seg.flags & tcp_flags::ACK) != 0 {
+                let una = slot.tcb.snd_una;
+                let nxt = slot.tcb.snd_nxt;
+                let d_una = seg.ack.wrapping_sub(una);
+                let d_nxt = nxt.wrapping_sub(seg.ack);
+                if d_una > 0 && d_una < 0x8000_0000 && d_nxt < 0x8000_0000 {
+                    slot.tcb.snd_una = seg.ack;
+                    ack_advanced = true;
                 }
             }
         }
+        if ack_advanced {
+            self.trim_inflight_tx(idx);
+        }
+        let Some((rcv_nxt, local_port, http_input_closed)) = self
+            .slots_slice()
+            .get(idx)
+            .map(|s| (s.tcb.rcv_nxt, s.tcb.local_port, s.http_input_closed))
+        else {
+            return;
+        };
+        let forward_gap = seg.seq.wrapping_sub(rcv_nxt);
+        let mut sent_ack_or_data = false;
+        if ack_advanced || wnd_updated {
+            if local_port == HTTPS_PORT {
+                sent_ack_or_data = self.flush_https_tx(idx, dst_mac, local_addr, reply_addr, out);
+            } else {
+                sent_ack_or_data = self.flush_http_tx(idx, dst_mac, local_addr, reply_addr, out);
+                if http_input_closed
+                    && self
+                        .slots_slice()
+                        .get(idx)
+                        .is_some_and(|s| s.http_tx.is_empty() && s.tcb.state == TcpState::Established)
+                    && out.len() < MAX_REPLIES
+                {
+                    self.emit_fin(idx, dst_mac, local_addr, reply_addr, out);
+                }
+            }
+        }
+        let still_established = self
+            .slots_slice()
+            .get(idx)
+            .is_some_and(|s| s.tcb.state == TcpState::Established);
         if forward_gap > 0
             && forward_gap <= OOO_MAX_GAP_BYTES
             && seg.payload.len() <= TCP_SEGMENT_PAYLOAD
-            && self.tcbs[idx].state == TcpState::Established
+            && still_established
         {
-            let slot_used = self.http_bufs[idx]
-                .len()
-                .saturating_add(self.slot_ooo_bytes(idx));
+            let slot_used = self
+                .slots_slice()
+                .get(idx)
+                .map_or(0, |s| s.http_buf.len().saturating_add(s.ooo_bytes()));
+            let total_buf = self.total_buffered_bytes();
+            let now = self.ticks;
             if slot_used.saturating_add(seg.payload.len()) <= MAX_HTTP_BUFFER_BYTES
-                && self
-                    .total_buffered_bytes()
-                    .saturating_add(seg.payload.len())
-                    <= MAX_TOTAL_BUFFERED_BYTES
+                && total_buf.saturating_add(seg.payload.len()) <= MAX_TOTAL_BUFFERED_BYTES
+                && let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx))
             {
+                let segs = slot.ooo.get_or_insert_with(|| {
+                    Box::new([const { OooSegment::empty() }; OOO_SLOTS_PER_CONN])
+                });
                 let mut target_k: Option<usize> = None;
                 let mut k = 0usize;
                 while k < OOO_SLOTS_PER_CONN {
-                    if self.ooo_segs[idx][k].present && self.ooo_segs[idx][k].seq == seg.seq {
+                    if segs[k].present && segs[k].seq == seg.seq {
                         target_k = Some(k);
                         break;
                     }
-                    if !self.ooo_segs[idx][k].present && target_k.is_none() {
+                    if !segs[k].present && target_k.is_none() {
                         target_k = Some(k);
                     }
                     k += 1;
                 }
                 if let Some(slot_k) = target_k {
-                    self.ooo_segs[idx][slot_k].present = true;
-                    self.ooo_segs[idx][slot_k].seq = seg.seq;
-                    self.ooo_segs[idx][slot_k].saved_tick = self.ticks;
-                    self.ooo_segs[idx][slot_k].fin = (seg.flags & tcp_flags::FIN) != 0;
-                    self.ooo_segs[idx][slot_k].data.clear();
-                    self.ooo_segs[idx][slot_k].data.extend_from_slice(seg.payload);
+                    segs[slot_k].present = true;
+                    segs[slot_k].seq = seg.seq;
+                    segs[slot_k].saved_tick = now;
+                    segs[slot_k].fin = (seg.flags & tcp_flags::FIN) != 0;
+                    segs[slot_k].data.clear();
+                    segs[slot_k].data.extend_from_slice(seg.payload);
                 }
             }
-            if !sent_ack_or_data {
-                let tcb = self.tcbs[idx];
-                self.emit_tcp(
+            if !sent_ack_or_data
+                && let Some(tcb) = self.slots_slice().get(idx).map(|s| s.tcb)
+            {
+                self.emit_tcp_addr(
                     tcb.local_port,
                     tcb.remote_port,
                     dst_mac,
-                    reply_ip,
+                    local_addr,
+                    reply_addr,
                     tcb.snd_nxt,
                     tcb.rcv_nxt,
                     tcp_flags::ACK,
@@ -2482,13 +3184,16 @@ impl LivedNet {
                     out,
                 );
             }
-        } else if rcv_nxt.wrapping_sub(seg.seq) <= 16_384 && !sent_ack_or_data {
-            let tcb = self.tcbs[idx];
-            self.emit_tcp(
+        } else if rcv_nxt.wrapping_sub(seg.seq) <= 16_384
+            && !sent_ack_or_data
+            && let Some(tcb) = self.slots_slice().get(idx).map(|s| s.tcb)
+        {
+            self.emit_tcp_addr(
                 tcb.local_port,
                 tcb.remote_port,
                 dst_mac,
-                reply_ip,
+                local_addr,
+                reply_addr,
                 tcb.snd_nxt,
                 tcb.rcv_nxt,
                 tcp_flags::ACK,
@@ -2505,58 +3210,77 @@ impl LivedNet {
         idx: usize,
         head: &[u8],
         hint: &mut crate::tcp::Reply,
-    ) -> alloc::vec::Vec<u8> {
-        let mut merged = alloc::vec::Vec::from(head);
-        let mut pass = 0usize;
-        while pass < OOO_SLOTS_PER_CONN {
-            let mut progressed = false;
-            let mut k = 0usize;
-            while k < OOO_SLOTS_PER_CONN {
-                if self.ooo_segs[idx][k].present {
-                    let rcv_nxt = self.tcbs[idx].rcv_nxt;
-                    let seg_seq = self.ooo_segs[idx][k].seq;
-                    let seg_len = self.ooo_segs[idx][k].data.len() as u32;
-                    let behind = rcv_nxt.wrapping_sub(seg_seq);
-                    if behind <= seg_len {
-                        let overlap = behind as usize;
-                        let tail_len = self.ooo_segs[idx][k].data.len() - overlap;
-                        if tail_len > 0 {
-                            merged.extend_from_slice(&self.ooo_segs[idx][k].data[overlap..]);
-                            self.tcbs[idx].rcv_nxt = rcv_nxt.wrapping_add(tail_len as u32);
+    ) -> Vec<u8> {
+        let mut merged = Vec::from(head);
+        let mut reassembled_count = 0u64;
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            let mut pass = 0usize;
+            while pass < OOO_SLOTS_PER_CONN {
+                let mut progressed = false;
+                let mut k = 0usize;
+                while k < OOO_SLOTS_PER_CONN {
+                    let match_info = slot.ooo.as_deref().and_then(|segs| {
+                        if segs[k].present {
+                            let rcv_nxt = slot.tcb.rcv_nxt;
+                            let seg_seq = segs[k].seq;
+                            let seg_len = segs[k].data.len() as u32;
+                            let behind = rcv_nxt.wrapping_sub(seg_seq);
+                            if behind <= seg_len {
+                                Some(behind as usize)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
-                        if self.ooo_segs[idx][k].fin {
-                            self.tcbs[idx].rcv_nxt = self.tcbs[idx].rcv_nxt.wrapping_add(1);
-                            self.tcbs[idx].state = TcpState::CloseWait;
+                    });
+                    if let Some(overlap) = match_info {
+                        if let Some(segs) = slot.ooo.as_deref_mut() {
+                            let tail_len = segs[k].data.len() - overlap;
+                            if tail_len > 0 {
+                                merged.extend_from_slice(&segs[k].data[overlap..]);
+                                slot.tcb.rcv_nxt =
+                                    slot.tcb.rcv_nxt.wrapping_add(tail_len as u32);
+                            }
+                            if segs[k].fin {
+                                slot.tcb.rcv_nxt = slot.tcb.rcv_nxt.wrapping_add(1);
+                                slot.tcb.state = TcpState::CloseWait;
+                            }
+                            segs[k].present = false;
+                            segs[k].seq = 0;
+                            segs[k].saved_tick = 0;
+                            segs[k].fin = false;
+                            crate::https::scrub_vec_all_bytes(&mut segs[k].data);
+                            segs[k].data.shrink_to_fit();
                         }
-                        self.ooo_segs[idx][k].present = false;
-                        self.ooo_segs[idx][k].seq = 0;
-                        self.ooo_segs[idx][k].saved_tick = 0;
-                        self.ooo_segs[idx][k].fin = false;
-                        crate::https::scrub_vec_all_bytes(&mut self.ooo_segs[idx][k].data);
-                        self.ooo_segs[idx][k].data.shrink_to_fit();
-                        if self.tcbs[idx].state == TcpState::CloseWait {
-                            self.scrub_slot_ooo(idx);
+                        if slot.tcb.state == TcpState::CloseWait {
+                            slot.scrub_ooo();
                         }
-                        self.ooo_reassembled = self.ooo_reassembled.wrapping_add(1);
+                        reassembled_count = reassembled_count.wrapping_add(1);
                         hint.present = true;
-                        hint.seq = self.tcbs[idx].snd_nxt;
-                        hint.ack = self.tcbs[idx].rcv_nxt;
+                        hint.seq = slot.tcb.snd_nxt;
+                        hint.ack = slot.tcb.rcv_nxt;
                         hint.flags = tcp_flags::ACK;
-                        hint.window = self.tcbs[idx].rcv_wnd;
+                        hint.window = slot.tcb.rcv_wnd;
                         progressed = true;
                     }
+                    k += 1;
                 }
-                k += 1;
+                if !progressed {
+                    break;
+                }
+                pass += 1;
             }
-            if !progressed {
-                break;
+            if !slot.has_staged_ooo() {
+                slot.ooo = None;
             }
-            pass += 1;
         }
+        self.ooo_reassembled = self.ooo_reassembled.wrapping_add(reassembled_count);
         merged
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn handle_tcp(
         &mut self,
         tcp: &[u8],
@@ -2564,13 +3288,38 @@ impl LivedNet {
         src_ip: [u8; 4],
         reply_ip: [u8; 4],
         boots: u64,
-        mut shell: Option<&mut crate::shell::OsShell>,
+        shell: Option<&mut crate::shell::OsShell>,
         out: &mut ReplySet,
     ) {
         let seg = match TcpImpl::parse_segment(tcp, src_ip, self.ip) {
             Ok(s) => s,
             Err(_) => return,
         };
+        self.handle_tcp_seg(
+            &seg,
+            dst_mac,
+            IpAddr::V4(src_ip),
+            IpAddr::V4(self.ip),
+            IpAddr::V4(reply_ip),
+            boots,
+            shell,
+            out,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_tcp_seg(
+        &mut self,
+        seg: &cuttle_contracts::TcpSegmentView<'_>,
+        dst_mac: [u8; 6],
+        src_addr: IpAddr,
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
+        boots: u64,
+        mut shell: Option<&mut crate::shell::OsShell>,
+        out: &mut ReplySet,
+    ) {
         if seg.dst_port != HTTP_PORT && seg.dst_port != HTTPS_PORT {
             return;
         }
@@ -2578,14 +3327,26 @@ impl LivedNet {
             return;
         }
         let idx = if let Some(existing) =
-            self.find_existing_tcp_slot(src_ip, seg.src_port, seg.dst_port)
+            self.find_existing_tcp_slot_addr(src_addr, local_addr, seg.src_port, seg.dst_port)
         {
             existing
         } else if (seg.flags & tcp_flags::SYN) != 0
             && (seg.flags & (tcp_flags::ACK | tcp_flags::RST | tcp_flags::FIN)) == 0
         {
+            // Enforce per-IP SYN token-bucket rate limiter before allocating state or signing cookies.
+            if !self.consume_syn_rate_token(src_addr) {
+                return;
+            }
+            // Enforce per-IP concurrent connection cap (when configured > 0).
+            if self.max_conns_per_ip > 0
+                && self.peer_active_conns(src_addr) >= self.max_conns_per_ip
+            {
+                self.aux_mut().metrics.tcp_conn_cap_rejected =
+                    self.aux_mut().metrics.tcp_conn_cap_rejected.wrapping_add(1);
+                return;
+            }
             let alloc_slot = if self.active_tcp_slots() < self.syn_cookie_threshold {
-                self.claim_verified_tcp_slot(seg.dst_port, false)
+                self.claim_verified_tcp_slot(local_addr, seg.dst_port, false)
             } else {
                 None
             };
@@ -2595,19 +3356,21 @@ impl LivedNet {
                     if !self.can_accept_syn_cookie() {
                         return;
                     }
-                    let cookie_isn = self.compute_syn_cookie_isn(
-                        src_ip,
+                    let cookie_isn = self.compute_syn_cookie_isn_addr(
+                        src_addr,
+                        local_addr,
                         seg.src_port,
                         seg.dst_port,
                         seg.seq,
                         self.syn_cookie_epoch(),
                     );
                     self.syn_cookies_sent = self.syn_cookies_sent.wrapping_add(1);
-                    self.emit_tcp(
+                    self.emit_tcp_addr(
                         seg.dst_port,
                         seg.src_port,
                         dst_mac,
-                        reply_ip,
+                        local_addr,
+                        reply_addr,
                         cookie_isn,
                         seg.seq.wrapping_add(1),
                         tcp_flags::SYN | tcp_flags::ACK,
@@ -2621,8 +3384,9 @@ impl LivedNet {
         } else if (seg.flags & tcp_flags::ACK) != 0
             && (seg.flags & (tcp_flags::SYN | tcp_flags::RST)) == 0
         {
-            let Some(cookie_isn) = self.verify_syn_cookie_ack(
-                src_ip,
+            let Some(cookie_isn) = self.verify_syn_cookie_ack_addr(
+                src_addr,
+                local_addr,
                 seg.src_port,
                 seg.dst_port,
                 seg.seq,
@@ -2630,47 +3394,79 @@ impl LivedNet {
             ) else {
                 return;
             };
-            let Some(s) = self.claim_verified_tcp_slot(seg.dst_port, true) else {
+            if self.max_conns_per_ip > 0
+                && self.peer_active_conns(src_addr) >= self.max_conns_per_ip
+            {
+                self.aux_mut().metrics.tcp_conn_cap_rejected =
+                    self.aux_mut().metrics.tcp_conn_cap_rejected.wrapping_add(1);
+                return;
+            }
+            let Some(s) = self.claim_verified_tcp_slot(local_addr, seg.dst_port, true) else {
                 return;
             };
-            self.tcbs[s] = Tcb {
-                state: TcpState::Established,
-                local_ip: self.ip,
-                local_port: seg.dst_port,
-                remote_ip: src_ip,
-                remote_port: seg.src_port,
-                snd_iss: cookie_isn,
-                snd_una: seg.ack,
-                snd_nxt: seg.ack,
-                snd_wnd: seg.window,
-                snd_wl1: seg.seq,
-                snd_wl2: seg.ack,
-                rcv_irs: seg.seq.wrapping_sub(1),
-                rcv_nxt: seg.seq,
-                rcv_wnd: 65535,
-            };
-            self.slot_last_tick[s] = self.ticks;
-            self.slot_rto_ticks[s] = self.ticks;
-            self.slot_remote_mac[s] = dst_mac;
+            let now = self.ticks;
+            let local_v4 = local_addr.as_v4().unwrap_or([0; 4]);
+            let remote_v4 = src_addr.as_v4().unwrap_or([0; 4]);
+            if let Some(slot) = self.slots.as_deref_mut().and_then(|sl| sl.get_mut(s)) {
+                slot.tcb = Tcb {
+                    state: TcpState::Established,
+                    local_ip: local_v4,
+                    local_port: seg.dst_port,
+                    remote_ip: remote_v4,
+                    remote_port: seg.src_port,
+                    snd_iss: cookie_isn,
+                    snd_una: seg.ack,
+                    snd_nxt: seg.ack,
+                    snd_wnd: seg.window,
+                    snd_wl1: seg.seq,
+                    snd_wl2: seg.ack,
+                    rcv_irs: seg.seq.wrapping_sub(1),
+                    rcv_nxt: seg.seq,
+                    rcv_wnd: 65535,
+                };
+                slot.local_addr = local_addr;
+                slot.remote_addr = src_addr;
+                slot.last_tick = now;
+                slot.rto_ticks = now;
+                slot.remote_mac = dst_mac;
+            }
             self.syn_cookies_accepted = self.syn_cookies_accepted.wrapping_add(1);
+            let active_now = self.active_tcp_slots();
+            self.peak_tcp_slots = self.peak_tcp_slots.max(active_now);
+            self.aux_mut().metrics.tcp_connections_accepted =
+                self.aux_mut().metrics.tcp_connections_accepted.wrapping_add(1);
             s
         } else {
             return;
         };
 
-        if self.tcbs[idx].state == TcpState::Established
+        let Some((cur_state, cur_rcv_nxt, cur_snd_una, cur_snd_wnd, has_inflight)) =
+            self.slots_slice().get(idx).map(|s| {
+                (
+                    s.tcb.state,
+                    s.tcb.rcv_nxt,
+                    s.tcb.snd_una,
+                    s.tcb.snd_wnd,
+                    !s.tx_inflight_buf.is_empty(),
+                )
+            })
+        else {
+            return;
+        };
+
+        if cur_state == TcpState::Established
             && (seg.flags & tcp_flags::RST) == 0
             && (!seg.payload.is_empty() || (seg.flags & tcp_flags::FIN) != 0)
-            && seg.seq != self.tcbs[idx].rcv_nxt
+            && seg.seq != cur_rcv_nxt
         {
-            self.handle_ooo_or_dup_segment(idx, &seg, dst_mac, reply_ip, out);
+            self.handle_ooo_or_dup_segment(idx, seg, dst_mac, local_addr, reply_addr, out);
             return;
         }
 
         // RFC 5681 §2 / §3.2: 3-Duplicate-ACK Fast Retransmit & Fast Recovery
         // (including `FinWait1` / `LastAck` when server `FIN` was already queued behind in-flight data).
         if matches!(
-            self.tcbs[idx].state,
+            cur_state,
             TcpState::Established
                 | TcpState::CloseWait
                 | TcpState::FinWait1
@@ -2678,74 +3474,107 @@ impl LivedNet {
         ) && (seg.flags & tcp_flags::ACK) != 0
             && (seg.flags & (tcp_flags::SYN | tcp_flags::FIN | tcp_flags::RST)) == 0
             && seg.payload.is_empty()
-            && seg.seq == self.tcbs[idx].rcv_nxt
-            && seg.ack == self.tcbs[idx].snd_una
-            && seg.window == self.tcbs[idx].snd_wnd
-            && !self.tx_inflight_buf[idx].is_empty()
+            && seg.seq == cur_rcv_nxt
+            && seg.ack == cur_snd_una
+            && seg.window == cur_snd_wnd
+            && has_inflight
         {
-            self.slot_last_tick[idx] = self.ticks;
-            self.slot_dup_acks[idx] = self.slot_dup_acks[idx].saturating_add(1);
+            let now = self.ticks;
             let mss = TCP_SEGMENT_PAYLOAD as u32;
             let cap = MAX_TX_INFLIGHT_PER_SLOT as u32;
-            if self.slot_dup_acks[idx] == 3 {
-                let flight = self.tcbs[idx].snd_nxt.wrapping_sub(self.tcbs[idx].snd_una);
-                let ssthresh = (flight / 2).max(2 * mss);
-                self.slot_ssthresh[idx] = ssthresh;
-                self.slot_cwnd[idx] = ssthresh.saturating_add(3 * mss).min(cap);
-                self.peak_cwnd = self.peak_cwnd.max(self.slot_cwnd[idx]);
+            let (dup_acks, new_cwnd) = match self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                Some(slot) => {
+                    slot.last_tick = now;
+                    slot.dup_acks = slot.dup_acks.saturating_add(1);
+                    if slot.dup_acks == 3 {
+                        let flight = slot.tcb.snd_nxt.wrapping_sub(slot.tcb.snd_una);
+                        let ssthresh = (flight / 2).max(2 * mss);
+                        slot.ssthresh = ssthresh;
+                        slot.cwnd = ssthresh.saturating_add(3 * mss).min(cap);
+                        slot.rto_ticks = now;
+                    } else if slot.dup_acks > 3 {
+                        slot.cwnd = slot.cwnd.saturating_add(mss).min(cap);
+                    }
+                    (slot.dup_acks, slot.cwnd)
+                }
+                None => return,
+            };
+            self.peak_cwnd = self.peak_cwnd.max(new_cwnd);
+            if dup_acks == 3 {
                 self.fast_retransmits = self.fast_retransmits.wrapping_add(1);
                 if self.retransmit_inflight_chunk(idx, out) {
                     self.payload_retransmits = self.payload_retransmits.wrapping_add(1);
                 }
-                self.slot_rto_ticks[idx] = self.ticks;
-            } else if self.slot_dup_acks[idx] > 3 {
-                self.slot_cwnd[idx] = self.slot_cwnd[idx].saturating_add(mss).min(cap);
-                self.peak_cwnd = self.peak_cwnd.max(self.slot_cwnd[idx]);
+            } else if dup_acks > 3 {
                 if seg.dst_port == HTTPS_PORT {
-                    let _ = self.flush_https_tx(idx, dst_mac, reply_ip, out);
+                    let _ = self.flush_https_tx(idx, dst_mac, local_addr, reply_addr, out);
                 } else {
-                    let _ = self.flush_http_tx(idx, dst_mac, reply_ip, out);
+                    let _ = self.flush_http_tx(idx, dst_mac, local_addr, reply_addr, out);
                 }
             }
             return;
         }
 
-        let pre_state = self.tcbs[idx].state;
+        let Some(cur_tcb) = self.slots_slice().get(idx).map(|s| s.tcb) else {
+            return;
+        };
+        let pre_state = cur_tcb.state;
         let was_close_wait = matches!(
             pre_state,
             TcpState::CloseWait | TcpState::FinWait1 | TcpState::FinWait2 | TcpState::LastAck
         );
         let explicit_isn = if pre_state == TcpState::Listen {
-            Some(self.compute_keyed_isn(src_ip, seg.src_port, seg.dst_port))
+            Some(self.compute_keyed_isn_addr(src_addr, local_addr, seg.src_port, seg.dst_port))
         } else {
             None
         };
         let inbound_payload = seg.payload;
         let (next, mut hint) = match crate::tcp::process_segment_with_isn(
-            self.tcbs[idx],
-            &seg,
+            cur_tcb,
+            seg,
             explicit_isn,
             self.ticks,
         ) {
             Ok(t) => t,
             Err(_) => return,
         };
-        self.slot_last_tick[idx] = self.ticks;
-        self.slot_rto_ticks[idx] = self.ticks;
-        self.slot_remote_mac[idx] = dst_mac;
-        self.tcbs[idx] = next;
-        if self.tcbs[idx].state == TcpState::CloseWait {
-            self.scrub_slot_ooo(idx);
+        let now = self.ticks;
+        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+            slot.last_tick = now;
+            slot.rto_ticks = now;
+            slot.remote_mac = dst_mac;
+            slot.tcb = next;
+            if slot.tcb.state == TcpState::CloseWait {
+                slot.scrub_ooo();
+            }
+            if slot.remote_addr.is_unspecified() {
+                slot.remote_addr = src_addr;
+            }
+            if slot.local_addr.is_unspecified() {
+                slot.local_addr = local_addr;
+            }
+            if let IpAddr::V4(v4) = src_addr
+                && slot.tcb.remote_ip == [0, 0, 0, 0]
+            {
+                slot.tcb.remote_ip = v4;
+            }
         }
-        if self.tcbs[idx].remote_ip == [0, 0, 0, 0] {
-            self.tcbs[idx].remote_ip = src_ip;
+        if pre_state == TcpState::Listen && next.state != TcpState::Listen {
+            let active_now = self.active_tcp_slots();
+            self.peak_tcp_slots = self.peak_tcp_slots.max(active_now);
+            self.aux_mut().metrics.tcp_connections_accepted =
+                self.aux_mut().metrics.tcp_connections_accepted.wrapping_add(1);
         }
         self.trim_inflight_tx(idx);
 
+        let (post_state, post_input_closed) = match self.slots_slice().get(idx) {
+            Some(s) => (s.tcb.state, s.http_input_closed),
+            None => return,
+        };
         let can_deliver_payload = pre_state != TcpState::Listen
-            && matches!(self.tcbs[idx].state, TcpState::Established | TcpState::CloseWait)
+            && matches!(post_state, TcpState::Established | TcpState::CloseWait)
             && !was_close_wait
-            && !self.http_input_closed[idx];
+            && !post_input_closed;
         let raw_payload = if can_deliver_payload {
             inbound_payload
         } else {
@@ -2767,7 +3596,8 @@ impl LivedNet {
                 effective_payload,
                 hint,
                 dst_mac,
-                reply_ip,
+                local_addr,
+                reply_addr,
                 boots,
                 shell,
                 out,
@@ -2777,55 +3607,88 @@ impl LivedNet {
 
         let mut overflow_413 = false;
         let mut busy_503 = false;
-        if !effective_payload.is_empty() && self.tcbs[idx].state != TcpState::Listen {
-            let next_slot_len = self.http_bufs[idx]
-                .len()
+        if !effective_payload.is_empty()
+            && self
+                .slots_slice()
+                .get(idx)
+                .is_some_and(|s| s.tcb.state != TcpState::Listen)
+        {
+            let next_slot_len = self
+                .slots_slice()
+                .get(idx)
+                .map_or(0, |s| s.http_buf.len())
                 .saturating_add(effective_payload.len());
-            let peer_ip = self.tcbs[idx].remote_ip;
+            let peer_addr = self
+                .slots_slice()
+                .get(idx)
+                .map_or(src_addr, |s| s.remote_addr);
             let next_peer_len = self
-                .peer_buffered_bytes(peer_ip)
+                .peer_buffered_bytes_addr(peer_addr)
                 .saturating_add(effective_payload.len());
             let next_total_len = self
                 .total_buffered_bytes()
                 .saturating_add(effective_payload.len());
             if next_slot_len > MAX_HTTP_BUFFER_BYTES {
-                self.http_bufs[idx].clear();
-                self.http_bufs[idx].shrink_to_fit();
-                self.http_input_closed[idx] = true;
+                if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                    slot.http_buf.clear();
+                    slot.http_buf.shrink_to_fit();
+                    slot.http_input_closed = true;
+                }
                 overflow_413 = true;
             } else if next_peer_len > MAX_PEER_BUFFERED_BYTES
                 || next_total_len > MAX_TOTAL_BUFFERED_BYTES
             {
-                self.http_bufs[idx].clear();
-                self.http_bufs[idx].shrink_to_fit();
-                self.http_input_closed[idx] = true;
+                if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                    slot.http_buf.clear();
+                    slot.http_buf.shrink_to_fit();
+                    slot.http_input_closed = true;
+                }
                 busy_503 = true;
-            } else {
-                self.http_bufs[idx].extend_from_slice(effective_payload);
+            } else if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                slot.http_buf.extend_from_slice(effective_payload);
             }
         }
 
         let mut framing_exhausted = false;
         if overflow_413 || busy_503 {
-            self.http_input_closed[idx] = true;
-            self.http_bufs[idx].clear();
-            self.http_bufs[idx].shrink_to_fit();
             let mut single = [0u8; TCP_SEGMENT_PAYLOAD];
             let n = if busy_503 {
                 build_http_503_response(&mut single)
             } else {
                 build_http_413_response(&mut single)
             };
-            if n > 0 {
-                self.http_tx[idx].extend_from_slice(&single[..n]);
+            if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                slot.http_input_closed = true;
+                slot.http_buf.clear();
+                slot.http_buf.shrink_to_fit();
+                if n > 0 {
+                    slot.http_tx.extend_from_slice(&single[..n]);
+                }
             }
             framing_exhausted = true;
-        } else if !self.http_input_closed[idx] {
+        } else if self
+            .slots_slice()
+            .get(idx)
+            .is_some_and(|s| !s.http_input_closed)
+        {
             let mut responses = 0usize;
-            while responses < 8 && self.http_tx[idx].len() < HTTPS_TX_HIGH_WATER {
+            while responses < 8
+                && self
+                    .slots_slice()
+                    .get(idx)
+                    .is_some_and(|s| s.http_tx.len() < HTTPS_TX_HIGH_WATER)
+            {
+                let next_frame = match self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                    Some(slot) => frame_next_http_request(&mut slot.http_buf),
+                    None => break,
+                };
+                if matches!(next_frame, HttpFrameOutcome::Incomplete) {
+                    framing_exhausted = true;
+                    break;
+                }
                 let mut single = alloc::vec![0u8; 38_912];
                 let close_after;
-                let n = match frame_next_http_request(&mut self.http_bufs[idx]) {
+                let n = match next_frame {
                     HttpFrameOutcome::Incomplete => {
                         framing_exhausted = true;
                         break;
@@ -2848,7 +3711,10 @@ impl LivedNet {
                     }
                     HttpFrameOutcome::Complete(req) => {
                         close_after = http_wants_close(&req);
-                        self.active_http_peer_ip = self.tcbs[idx].remote_ip;
+                        self.active_http_peer_addr = self
+                            .slots_slice()
+                            .get(idx)
+                            .map_or(src_addr, |s| s.remote_addr);
                         let anon_owner = self.slot_anon_sql_owner(idx);
                         let prev_owner = shell.as_deref_mut().map(|s| {
                             let p = s.sql_owner_override;
@@ -2862,18 +3728,22 @@ impl LivedNet {
                         if let (Some(s), Some(p)) = (shell.as_deref_mut(), prev_owner) {
                             s.sql_owner_override = p;
                         }
-                        self.active_http_peer_ip = [0u8; 4];
+                        self.active_http_peer_addr = IpAddr::UNSPECIFIED_V4;
                         written
                     }
                 };
-                if n > 0 {
-                    self.http_tx[idx].extend_from_slice(&single[..n]);
+                if n > 0
+                    && let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx))
+                {
+                    slot.http_tx.extend_from_slice(&single[..n]);
                 }
                 responses += 1;
                 if close_after {
-                    self.http_input_closed[idx] = true;
-                    self.http_bufs[idx].clear();
-                    self.http_bufs[idx].shrink_to_fit();
+                    if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                        slot.http_input_closed = true;
+                        slot.http_buf.clear();
+                        slot.http_buf.shrink_to_fit();
+                    }
                     framing_exhausted = true;
                     break;
                 }
@@ -2882,15 +3752,17 @@ impl LivedNet {
             framing_exhausted = true;
         }
 
-        let sent = self.flush_http_tx(idx, dst_mac, reply_ip, out);
-        if !sent && hint.present {
-            let local_port = self.tcbs[idx].local_port;
-            let remote_port = self.tcbs[idx].remote_port;
-            self.emit_tcp(
-                local_port,
-                remote_port,
+        let sent = self.flush_http_tx(idx, dst_mac, local_addr, reply_addr, out);
+        if !sent
+            && hint.present
+            && let Some(tcb) = self.slots_slice().get(idx).map(|s| s.tcb)
+        {
+            self.emit_tcp_addr(
+                tcb.local_port,
+                tcb.remote_port,
                 dst_mac,
-                reply_ip,
+                local_addr,
+                reply_addr,
                 hint.seq,
                 hint.ack,
                 hint.flags,
@@ -2900,21 +3772,34 @@ impl LivedNet {
             );
         }
 
-        let drained = self.http_tx[idx].is_empty();
-        if drained && self.http_tx[idx].capacity() > 4096 {
-            self.http_tx[idx].shrink_to_fit();
-        }
-        if self.http_bufs[idx].is_empty() && self.http_bufs[idx].capacity() > 4096 {
-            self.http_bufs[idx].shrink_to_fit();
-        }
-        let ready_to_close = (self.tcbs[idx].state == TcpState::CloseWait
-            && (framing_exhausted || self.http_input_closed[idx]))
-            || (self.http_input_closed[idx] && self.tcbs[idx].state == TcpState::Established);
+        let (drained, final_state, final_input_closed) =
+            match self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                Some(slot) => {
+                    let drained = slot.http_tx.is_empty();
+                    if drained && slot.http_tx.capacity() > 4096 {
+                        slot.http_tx.shrink_to_fit();
+                    }
+                    if slot.http_buf.is_empty() && slot.http_buf.capacity() > 4096 {
+                        slot.http_buf.shrink_to_fit();
+                    }
+                    (drained, slot.tcb.state, slot.http_input_closed)
+                }
+                None => return,
+            };
+        let ready_to_close = (final_state == TcpState::CloseWait
+            && (framing_exhausted || final_input_closed))
+            || (final_input_closed && final_state == TcpState::Established);
         if ready_to_close && drained && out.len() < MAX_REPLIES {
-            self.emit_fin(idx, dst_mac, reply_ip, out);
+            self.emit_fin(idx, dst_mac, local_addr, reply_addr, out);
         }
-        if self.tcbs[idx].state == TcpState::Closed {
+        if self
+            .slots_slice()
+            .get(idx)
+            .is_some_and(|s| s.tcb.state == TcpState::Closed)
+        {
             self.release_slot_buffers(idx);
+            self.aux_mut().metrics.tcp_connections_closed =
+                self.aux_mut().metrics.tcp_connections_closed.wrapping_add(1);
         }
     }
 
@@ -2925,44 +3810,54 @@ impl LivedNet {
         &mut self,
         idx: usize,
         dst_mac: [u8; 6],
-        reply_ip: [u8; 4],
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
         out: &mut ReplySet,
     ) -> bool {
-        let state = self.tcbs[idx].state;
+        let Some((state, local_port, remote_port)) = self
+            .slots_slice()
+            .get(idx)
+            .map(|s| (s.tcb.state, s.tcb.local_port, s.tcb.remote_port))
+        else {
+            return false;
+        };
         if state != TcpState::Established && state != TcpState::CloseWait {
             return false;
         }
         let mut sent = false;
-        let local_port = self.tcbs[idx].local_port;
-        let remote_port = self.tcbs[idx].remote_port;
         let mut chunk = [0u8; TCP_SEGMENT_PAYLOAD];
         while out.len() + 1 < MAX_REPLIES {
-            let in_flight = self.tcbs[idx].snd_nxt.wrapping_sub(self.tcbs[idx].snd_una);
-            let eff_wnd = self.slot_cwnd[idx].min(self.tcbs[idx].snd_wnd as u32);
-            if in_flight >= eff_wnd {
-                break;
-            }
-            let wnd_room = (eff_wnd - in_flight) as usize;
-            let n = self.http_tx[idx]
-                .len()
-                .min(TCP_SEGMENT_PAYLOAD)
-                .min(wnd_room);
-            if n == 0 {
-                break;
-            }
-            chunk[..n].copy_from_slice(&self.http_tx[idx][..n]);
-            let Ok((next, data_hint)) = send_payload(self.tcbs[idx], n as u32) else {
+            let (tcb, cwnd, n) = match self.slots_slice().get(idx) {
+                Some(slot) => {
+                    let in_flight = slot.tcb.snd_nxt.wrapping_sub(slot.tcb.snd_una);
+                    let eff_wnd = slot.cwnd.min(slot.tcb.snd_wnd as u32);
+                    if in_flight >= eff_wnd {
+                        break;
+                    }
+                    let wnd_room = (eff_wnd - in_flight) as usize;
+                    let n = slot.http_tx.len().min(TCP_SEGMENT_PAYLOAD).min(wnd_room);
+                    if n == 0 {
+                        break;
+                    }
+                    chunk[..n].copy_from_slice(&slot.http_tx[..n]);
+                    (slot.tcb, slot.cwnd, n)
+                }
+                None => break,
+            };
+            let _ = cwnd;
+            let Ok((next, data_hint)) = send_payload(tcb, n as u32) else {
                 break;
             };
             if !data_hint.present {
                 break;
             }
             let before = out.len();
-            self.emit_tcp(
+            self.emit_tcp_addr(
                 local_port,
                 remote_port,
                 dst_mac,
-                reply_ip,
+                local_addr,
+                reply_addr,
                 data_hint.seq,
                 data_hint.ack,
                 data_hint.flags,
@@ -2973,27 +3868,40 @@ impl LivedNet {
             if out.len() == before {
                 break;
             }
-            self.tcbs[idx] = next;
+            if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                slot.tcb = next;
+                slot.http_tx.drain(..n);
+            }
             self.record_inflight_tx(idx, data_hint.seq, &chunk[..n]);
-            self.http_tx[idx].drain(..n);
             sent = true;
         }
         sent
     }
 
     /// Send our FIN from `CloseWait` or `Established`.
-    fn emit_fin(&mut self, idx: usize, dst_mac: [u8; 6], reply_ip: [u8; 4], out: &mut ReplySet) {
+    fn emit_fin(
+        &mut self,
+        idx: usize,
+        dst_mac: [u8; 6],
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
+        out: &mut ReplySet,
+    ) {
         self.scrub_slot_ooo(idx);
-        let local_port = self.tcbs[idx].local_port;
-        let remote_port = self.tcbs[idx].remote_port;
-        if let Ok((next, fin_hint)) = close(self.tcbs[idx]) {
-            self.tcbs[idx] = next;
+        let Some(tcb) = self.slots_slice().get(idx).map(|s| s.tcb) else {
+            return;
+        };
+        if let Ok((next, fin_hint)) = close(tcb) {
+            if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                slot.tcb = next;
+            }
             if fin_hint.present {
-                self.emit_tcp(
-                    local_port,
-                    remote_port,
+                self.emit_tcp_addr(
+                    tcb.local_port,
+                    tcb.remote_port,
                     dst_mac,
-                    reply_ip,
+                    local_addr,
+                    reply_addr,
                     fin_hint.seq,
                     fin_hint.ack,
                     fin_hint.flags,
@@ -3005,7 +3913,7 @@ impl LivedNet {
         }
     }
 
-    /// Port 443: feed the segment's payload to the slot's [`TlsSession`],
+    /// Port 443 (IPv4 and IPv6): feed the segment's payload to the slot's [`TlsSession`],
     /// answer each complete decrypted HTTP request exactly as port 80 would,
     /// and transmit queued TLS bytes as TCP segments (as many as this reply
     /// set has room for; the rest go out as the peer ACKs).
@@ -3017,39 +3925,77 @@ impl LivedNet {
         inbound: &[u8],
         hint: crate::tcp::Reply,
         dst_mac: [u8; 6],
-        reply_ip: [u8; 4],
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
         boots: u64,
         mut shell: Option<&mut crate::shell::OsShell>,
         out: &mut ReplySet,
     ) {
-        let state = self.tcbs[idx].state;
+        let Some((state, has_tls, input_closed, peer_addr)) = self
+            .slots_slice()
+            .get(idx)
+            .map(|s| (s.tcb.state, s.tls.is_some(), s.http_input_closed, s.remote_addr))
+        else {
+            return;
+        };
         let open = state == TcpState::Established || state == TcpState::CloseWait;
-        if self.tls[idx].is_none() && open && !inbound.is_empty() && !self.http_input_closed[idx] {
+        if !has_tls && open && !inbound.is_empty() && !input_closed {
+            let at_tls_cap = self.active_tls_sessions() >= self.max_active_tls_sessions;
             let has_heap = self
                 .heap_headroom_fn
                 .is_none_or(|f| f(Self::TLS_SESSION_MIN_HEAP_HEADROOM));
-            if !has_heap {
+            if at_tls_cap {
+                self.aux_mut().metrics.tls_cap_rejected =
+                    self.aux_mut().metrics.tls_cap_rejected.wrapping_add(1);
+                if let Some(sh) = shell.as_deref_mut() {
+                    sh.record_net_audit(AuditVerdict::Denied, b"net:tls:conn_cap");
+                }
+                if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                    slot.http_input_closed = true;
+                }
+            } else if !has_heap {
+                self.aux_mut().metrics.tls_oom_rejected =
+                    self.aux_mut().metrics.tls_oom_rejected.wrapping_add(1);
                 if let Some(sh) = shell.as_deref_mut() {
                     sh.record_net_audit(AuditVerdict::Denied, b"net:tls:heap_reserve");
                 }
-                self.http_input_closed[idx] = true;
+                if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                    slot.http_input_closed = true;
+                }
             } else if let Some(config) = self.tls_config.clone() {
-                if let Ok(session) = TlsSession::new(config) {
-                    self.tls[idx] = Some(Box::new(session));
-                    self.tls_sessions_started = self.tls_sessions_started.wrapping_add(1);
+                match TlsSession::new(config) {
+                    Ok(session) => {
+                        if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                            slot.tls = Some(Box::new(session));
+                        }
+                        self.tls_sessions_started = self.tls_sessions_started.wrapping_add(1);
+                    }
+                    Err(_) => {
+                        self.aux_mut().metrics.tls_handshakes_failed =
+                            self.aux_mut().metrics.tls_handshakes_failed.wrapping_add(1);
+                    }
                 }
             }
         }
 
-        if let Some(mut session) = self.tls[idx].take() {
+        let taken_tls = self
+            .slots
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(idx))
+            .and_then(|slot| slot.tls.take());
+        if let Some(mut session) = taken_tls {
             let mut overflow_413 = false;
             let mut busy_503 = false;
-            if !inbound.is_empty() && !self.http_input_closed[idx] {
+            let (cur_input_closed, cur_slot_tls_buf) = self
+                .slots_slice()
+                .get(idx)
+                .map_or((true, 0), |s| (s.http_input_closed, s.tls_buffered));
+            if !inbound.is_empty() && !cur_input_closed {
                 let other_slots_buffered =
-                    self.total_buffered_bytes().saturating_sub(self.slot_tls_buffered[idx]);
+                    self.total_buffered_bytes().saturating_sub(cur_slot_tls_buf);
                 let other_peer_buffered = self
-                    .peer_buffered_bytes(self.tcbs[idx].remote_ip)
-                    .saturating_sub(self.slot_tls_buffered[idx]);
+                    .peer_buffered_bytes_addr(peer_addr)
+                    .saturating_sub(cur_slot_tls_buf);
                 let projected_slot = session
                     .rx_len()
                     .saturating_add(session.plaintext().len())
@@ -3072,13 +4018,17 @@ impl LivedNet {
                     }
                     if is_http_overflow {
                         busy_503 = true;
-                    } else {
-                        self.http_input_closed[idx] = true;
+                    } else if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                        slot.http_input_closed = true;
                     }
                 } else if let Err(err) = session.receive(inbound) {
                     let is_http_overflow = err == crate::https::SessionError::Overflow
                         && session.is_established()
                         && !session.is_failed();
+                    if !is_http_overflow {
+                        self.aux_mut().metrics.tls_handshakes_failed =
+                            self.aux_mut().metrics.tls_handshakes_failed.wrapping_add(1);
+                    }
                     if let Some(sh) = shell.as_deref_mut() {
                         sh.record_net_audit(
                             AuditVerdict::Denied,
@@ -3096,7 +4046,9 @@ impl LivedNet {
             }
             let mut framing_exhausted = false;
             if overflow_413 || busy_503 {
-                self.http_input_closed[idx] = true;
+                if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                    slot.http_input_closed = true;
+                }
                 session.clear_plaintext_and_scrub();
                 session.plaintext().shrink_to_fit();
                 let mut response = [0u8; TCP_SEGMENT_PAYLOAD];
@@ -3114,7 +4066,10 @@ impl LivedNet {
             let mut responses = 0usize;
             while !session.is_failed()
                 && !session.close_sent()
-                && !self.http_input_closed[idx]
+                && self
+                    .slots_slice()
+                    .get(idx)
+                    .is_some_and(|s| !s.http_input_closed)
                 && responses < 8
                 && session.pending_tx().len() < HTTPS_TX_HIGH_WATER
             {
@@ -3148,7 +4103,7 @@ impl LivedNet {
                     }
                     HttpFrameOutcome::Complete(mut request) => {
                         close_after = http_wants_close(&request);
-                        self.active_http_peer_ip = self.tcbs[idx].remote_ip;
+                        self.active_http_peer_addr = peer_addr;
                         let anon_owner = self.slot_anon_sql_owner(idx);
                         let prev_owner = shell.as_deref_mut().map(|s| {
                             let p = s.sql_owner_override;
@@ -3166,7 +4121,7 @@ impl LivedNet {
                         if let (Some(s), Some(p)) = (shell.as_deref_mut(), prev_owner) {
                             s.sql_owner_override = p;
                         }
-                        self.active_http_peer_ip = [0u8; 4];
+                        self.active_http_peer_addr = IpAddr::UNSPECIFIED_V4;
                         crate::https::scrub_vec_all_bytes(&mut request);
                         written
                     }
@@ -3185,10 +4140,10 @@ impl LivedNet {
                     break;
                 }
                 responses += 1;
-                // `Connection: close`, malformed, or oversized request: end
-                // the TLS session after this response and discard trailing input.
                 if close_after {
-                    self.http_input_closed[idx] = true;
+                    if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                        slot.http_input_closed = true;
+                    }
                     session.clear_plaintext_and_scrub();
                     session.plaintext().shrink_to_fit();
                     session.close();
@@ -3196,13 +4151,15 @@ impl LivedNet {
                     break;
                 }
             }
-            if self.http_input_closed[idx] || session.close_sent() {
+            let slot_closed = self
+                .slots_slice()
+                .get(idx)
+                .is_some_and(|s| s.http_input_closed);
+            if slot_closed || session.close_sent() {
                 framing_exhausted = true;
             }
-            // Answer the peer's close_notify, or its FIN (once buffered requests are drained), with ours.
             if session.peer_closed()
-                || (state == TcpState::CloseWait
-                    && (framing_exhausted || self.http_input_closed[idx]))
+                || (state == TcpState::CloseWait && (framing_exhausted || slot_closed))
             {
                 session.close();
             }
@@ -3213,21 +4170,27 @@ impl LivedNet {
             if session.pending_tx().len() > self.peak_tls_pending_tx {
                 self.peak_tls_pending_tx = session.pending_tx().len();
             }
-            self.slot_tls_buffered[idx] = session
+            let tls_buf_total = session
                 .rx_len()
                 .saturating_add(session.plaintext().len())
                 .saturating_add(session.pending_tx().len());
-            self.tls[idx] = Some(session);
+            if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                slot.tls_buffered = tls_buf_total;
+                slot.tls = Some(session);
+            }
         }
 
-        let sent = self.flush_https_tx(idx, dst_mac, reply_ip, out);
-        if !sent && hint.present {
-            let (local_port, remote_port) = (self.tcbs[idx].local_port, self.tcbs[idx].remote_port);
-            self.emit_tcp(
-                local_port,
-                remote_port,
+        let sent = self.flush_https_tx(idx, dst_mac, local_addr, reply_addr, out);
+        if !sent
+            && hint.present
+            && let Some(tcb) = self.slots_slice().get(idx).map(|s| s.tcb)
+        {
+            self.emit_tcp_addr(
+                tcb.local_port,
+                tcb.remote_port,
                 dst_mac,
-                reply_ip,
+                local_addr,
+                reply_addr,
                 hint.seq,
                 hint.ack,
                 hint.flags,
@@ -3236,25 +4199,38 @@ impl LivedNet {
                 out,
             );
         }
-        let (drained, ready_for_fin) = match &self.tls[idx] {
-            Some(session) => (
-                session.pending_tx().is_empty(),
-                session.close_sent() || session.is_failed() || self.http_input_closed[idx],
-            ),
-            None => (true, true),
-        };
-        if (self.tcbs[idx].state == TcpState::CloseWait
-            || (self.tcbs[idx].state == TcpState::Established
-                && self.tls[idx].is_none()
-                && self.http_input_closed[idx]))
+        let (post_state, has_tls_now, post_input_closed, drained, ready_for_fin) =
+            match self.slots_slice().get(idx) {
+                Some(slot) => {
+                    let (d, r) = match &slot.tls {
+                        Some(session) => (
+                            session.pending_tx().is_empty(),
+                            session.close_sent()
+                                || session.is_failed()
+                                || slot.http_input_closed,
+                        ),
+                        None => (true, true),
+                    };
+                    (slot.tcb.state, slot.tls.is_some(), slot.http_input_closed, d, r)
+                }
+                None => return,
+            };
+        if (post_state == TcpState::CloseWait
+            || (post_state == TcpState::Established && !has_tls_now && post_input_closed))
             && drained
             && ready_for_fin
             && out.len() < MAX_REPLIES
         {
-            self.emit_fin(idx, dst_mac, reply_ip, out);
+            self.emit_fin(idx, dst_mac, local_addr, reply_addr, out);
         }
-        if self.tcbs[idx].state == TcpState::Closed {
+        if self
+            .slots_slice()
+            .get(idx)
+            .is_some_and(|s| s.tcb.state == TcpState::Closed)
+        {
             self.release_slot_buffers(idx);
+            self.aux_mut().metrics.tcp_connections_closed =
+                self.aux_mut().metrics.tcp_connections_closed.wrapping_add(1);
         }
     }
 
@@ -3265,44 +4241,57 @@ impl LivedNet {
         &mut self,
         idx: usize,
         dst_mac: [u8; 6],
-        reply_ip: [u8; 4],
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
         out: &mut ReplySet,
     ) -> bool {
+        let Some((local_port, remote_port)) = self
+            .slots_slice()
+            .get(idx)
+            .map(|s| (s.tcb.local_port, s.tcb.remote_port))
+        else {
+            return false;
+        };
         let mut sent = false;
-        let local_port = self.tcbs[idx].local_port;
-        let remote_port = self.tcbs[idx].remote_port;
         let mut chunk = [0u8; TCP_SEGMENT_PAYLOAD];
         while out.len() + 1 < MAX_REPLIES {
-            let in_flight = self.tcbs[idx].snd_nxt.wrapping_sub(self.tcbs[idx].snd_una);
-            let eff_wnd = self.slot_cwnd[idx].min(self.tcbs[idx].snd_wnd as u32);
-            if in_flight >= eff_wnd {
-                break;
-            }
-            let wnd_room = (eff_wnd - in_flight) as usize;
-            let n = match &self.tls[idx] {
-                Some(session) => {
-                    let n = session
-                        .pending_tx()
-                        .len()
-                        .min(TCP_SEGMENT_PAYLOAD)
-                        .min(wnd_room);
-                    chunk[..n].copy_from_slice(&session.pending_tx()[..n]);
-                    n
+            let (tcb, n) = match self.slots_slice().get(idx) {
+                Some(slot) => {
+                    let in_flight = slot.tcb.snd_nxt.wrapping_sub(slot.tcb.snd_una);
+                    let eff_wnd = slot.cwnd.min(slot.tcb.snd_wnd as u32);
+                    if in_flight >= eff_wnd {
+                        break;
+                    }
+                    let wnd_room = (eff_wnd - in_flight) as usize;
+                    let n = match &slot.tls {
+                        Some(session) => {
+                            let n = session
+                                .pending_tx()
+                                .len()
+                                .min(TCP_SEGMENT_PAYLOAD)
+                                .min(wnd_room);
+                            chunk[..n].copy_from_slice(&session.pending_tx()[..n]);
+                            n
+                        }
+                        None => 0,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    (slot.tcb, n)
                 }
-                None => 0,
+                None => break,
             };
-            if n == 0 {
-                break;
-            }
-            let Ok((next, data_hint)) = send_payload(self.tcbs[idx], n as u32) else {
+            let Ok((next, data_hint)) = send_payload(tcb, n as u32) else {
                 break;
             };
             let before = out.len();
-            self.emit_tcp(
+            self.emit_tcp_addr(
                 local_port,
                 remote_port,
                 dst_mac,
-                reply_ip,
+                local_addr,
+                reply_addr,
                 data_hint.seq,
                 data_hint.ack,
                 data_hint.flags,
@@ -3311,25 +4300,94 @@ impl LivedNet {
                 out,
             );
             if out.len() == before {
-                // Not emitted: leave the TCB and the queue untouched.
                 break;
             }
-            self.tcbs[idx] = next;
-            self.record_inflight_tx(idx, data_hint.seq, &chunk[..n]);
-            if let Some(session) = self.tls[idx].as_mut() {
-                session.consume_tx(n);
-                self.slot_tls_buffered[idx] = session
-                    .rx_len()
-                    .saturating_add(session.plaintext().len())
-                    .saturating_add(session.pending_tx().len());
+            if let Some(slot) = self.slots.as_deref_mut().and_then(|s| s.get_mut(idx)) {
+                slot.tcb = next;
+                if let Some(session) = slot.tls.as_mut() {
+                    session.consume_tx(n);
+                    slot.tls_buffered = session
+                        .rx_len()
+                        .saturating_add(session.plaintext().len())
+                        .saturating_add(session.pending_tx().len());
+                }
             }
+            self.record_inflight_tx(idx, data_hint.seq, &chunk[..n]);
             sent = true;
         }
         sent
     }
 
+    fn build_readiness_snapshot<'a>(
+        &self,
+        boots: u64,
+        shell: Option<&crate::shell::OsShell>,
+    ) -> ReadinessSnapshot<'a> {
+        let role = match shell.map(|s| s.svc.role) {
+            Some(crate::svc_runtime::NodeRole::Wfe) => "wfe",
+            Some(crate::svc_runtime::NodeRole::Sql) => "sql",
+            Some(crate::svc_runtime::NodeRole::Shell) => "shell",
+            _ => "full",
+        };
+        let provisioned = self.auth_enabled && shell.is_none_or(|s| s.durable_provisioned);
+        let storage_ok = shell.is_none_or(|s| s.durable_provisioned && !s.guard_lockdown);
+        let mem_headroom_ok = self
+            .heap_headroom_fn
+            .is_none_or(|f| f(Self::TLS_SESSION_MIN_HEAP_HEADROOM));
+        let quorum = shell.map_or(1u8, |s| s.triad_quorum_count().min(3) as u8);
+        let ready = provisioned && storage_ok && mem_headroom_ok;
+        ReadinessSnapshot {
+            ready,
+            role,
+            provisioned,
+            storage_ok,
+            mem_headroom_ok,
+            tls_enabled: self.tls_enabled(),
+            ipv6_enabled: true,
+            quorum,
+            active_tcp_slots: self.active_tcp_slots(),
+            max_tcp_slots: self.max_tcp_slots,
+            active_tls_sessions: self.active_tls_sessions(),
+            max_tls_sessions: self.max_active_tls_sessions,
+            boots,
+        }
+    }
+
     #[inline(never)]
     fn handle_http_request(
+        &mut self,
+        req: &[u8],
+        boots: u64,
+        shell: Option<&mut crate::shell::OsShell>,
+        out: &mut [u8],
+    ) -> usize {
+        let n = self.handle_http_request_inner(req, boots, shell, out);
+        let aux = self.aux_mut();
+        aux.metrics.http_requests_total = aux.metrics.http_requests_total.wrapping_add(1);
+        aux.metrics.http_bytes_rx = aux.metrics.http_bytes_rx.wrapping_add(req.len() as u64);
+        aux.metrics.http_bytes_tx = aux.metrics.http_bytes_tx.wrapping_add(n as u64);
+        if n >= 12 && out[..9] == *b"HTTP/1.1 " {
+            match out[9] {
+                b'2' => {
+                    aux.metrics.http_responses_2xx =
+                        aux.metrics.http_responses_2xx.wrapping_add(1);
+                }
+                b'4' => {
+                    aux.metrics.http_responses_4xx =
+                        aux.metrics.http_responses_4xx.wrapping_add(1);
+                }
+                b'5' => {
+                    aux.metrics.http_responses_5xx =
+                        aux.metrics.http_responses_5xx.wrapping_add(1);
+                }
+                _ => {}
+            }
+        }
+        n
+    }
+
+    #[inline(never)]
+    fn handle_http_request_inner(
         &mut self,
         req: &[u8],
         boots: u64,
@@ -3342,10 +4400,102 @@ impl LivedNet {
             Ok(v) => v,
             Err(_) => return 0,
         };
+
+        // 0a. Structured readiness probe (`GET /readyz`).
+        if view.method == HttpMethod::Get && view.path == b"/readyz" {
+            if let Some(sh) = shell.as_deref_mut()
+                && let Err(e) = sh.svc.mediate_endpoint(
+                    IpcOp::HttpGetStatus,
+                    true,
+                    false,
+                    &mut sh.audit,
+                )
+            {
+                self.aux_mut().metrics.rbac_denied =
+                    self.aux_mut().metrics.rbac_denied.wrapping_add(1);
+                return build_service_error_response(e, out);
+            }
+            let snap = self.build_readiness_snapshot(boots, shell.as_deref());
+            let mut jbuf = [0u8; 512];
+            let Ok(jlen) = render_readyz_json(&snap, &mut jbuf) else {
+                return build_http_503_response(out);
+            };
+            let status = if snap.ready { 200 } else { 503 };
+            return HttpImpl::build_response(status, JSON_CONTENT_TYPE, &jbuf[..jlen], out)
+                .unwrap_or(0);
+        }
+
+        // 0b. Auth-gated OpenMetrics / Prometheus telemetry (`GET /metrics`).
+        if view.method == HttpMethod::Get && view.path == b"/metrics" {
+            let Some(sh) = shell.as_deref_mut() else {
+                self.aux_mut().metrics.auth_unauth_rejected =
+                    self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                return build_service_error_response(
+                    crate::svc_runtime::ServiceError::Unauthenticated,
+                    out,
+                );
+            };
+            let has_valid = extract_session_token(view.headers_raw)
+                .and_then(|tok| sh.validate_session(tok))
+                .is_some();
+            if let Err(e) = sh.svc.mediate_endpoint(
+                IpcOp::HttpGetMemTelemetry,
+                true,
+                has_valid,
+                &mut sh.audit,
+            ) {
+                if e == crate::svc_runtime::ServiceError::Unauthenticated {
+                    self.aux_mut().metrics.auth_unauth_rejected =
+                        self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                } else {
+                    self.aux_mut().metrics.rbac_denied =
+                        self.aux_mut().metrics.rbac_denied.wrapping_add(1);
+                }
+                return build_service_error_response(e, out);
+            }
+            let m = self.metrics_snapshot(boots, Some(sh));
+            let mut pbuf = alloc::vec![0u8; 16_384];
+            let Ok(plen) = m.render_prometheus(&mut pbuf) else {
+                return build_http_503_response(out);
+            };
+            return HttpImpl::build_response(200, PROMETHEUS_CONTENT_TYPE, &pbuf[..plen], out)
+                .unwrap_or(0);
+        }
+
+        // 0c. Health / Status (`GET /status`, `GET /healthz`, `GET /`):
+        //     Preserve exact legacy plain-text `CUTTLE-STATUS boots=N\n` by default,
+        //     returning structured JSON when `?format=json` or `Accept: application/json`.
+        let wants_json = view.path == b"/status?format=json"
+            || view.path == b"/healthz?format=json"
+            || accept_wants_json(view.headers_raw);
         let ok_path = view.path == b"/status"
             || view.path == b"/healthz"
-            || view.path == b"/";
+            || view.path == b"/"
+            || view.path == b"/status?format=json"
+            || view.path == b"/healthz?format=json";
         if view.method == HttpMethod::Get && ok_path {
+            if wants_json {
+                if let Some(sh) = shell.as_deref_mut()
+                    && let Err(e) = sh.svc.mediate_endpoint(
+                        IpcOp::HttpGetStatus,
+                        true,
+                        false,
+                        &mut sh.audit,
+                    )
+                {
+                    self.aux_mut().metrics.rbac_denied =
+                        self.aux_mut().metrics.rbac_denied.wrapping_add(1);
+                    return build_service_error_response(e, out);
+                }
+                let snap = self.build_readiness_snapshot(boots, shell.as_deref());
+                let m = self.metrics_snapshot(boots, shell.as_deref());
+                let mut jbuf = [0u8; 1024];
+                let Ok(jlen) = render_status_json(&snap, &m, &mut jbuf) else {
+                    return build_http_503_response(out);
+                };
+                return HttpImpl::build_response(200, JSON_CONTENT_TYPE, &jbuf[..jlen], out)
+                    .unwrap_or(0);
+            }
             let mut body = [0u8; 48];
             if let Some(sh) = shell.as_deref_mut() {
                 match sh.dispatch_mailbox_op(
@@ -3456,9 +4606,9 @@ impl LivedNet {
                 )
                 .unwrap_or(0);
             }
-            let peer_ip = self.active_http_peer_ip;
-            let rate_limited = if peer_ip != [0, 0, 0, 0] {
-                self.is_peer_login_rate_limited(peer_ip)
+            let peer_addr = self.active_http_peer_addr;
+            let rate_limited = if !peer_addr.is_unspecified() {
+                self.is_peer_login_rate_limited(peer_addr)
             } else {
                 sh.is_login_rate_limited()
             };
@@ -3502,6 +4652,8 @@ impl LivedNet {
             }
             let watermark = self.last_http_login_seq.max(sh.http_login_seq);
             if seq <= watermark {
+                self.aux_mut().metrics.auth_login_fail =
+                    self.aux_mut().metrics.auth_login_fail.wrapping_add(1);
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-replay");
                 return HttpImpl::build_response(
                     401,
@@ -3513,9 +4665,11 @@ impl LivedNet {
             }
             let mut provided_mac = [0u8; 32];
             if !decode_hex_32(hmac_tok, &mut provided_mac) {
-                if peer_ip != [0, 0, 0, 0] {
-                    self.record_peer_login_failure(peer_ip);
+                if !peer_addr.is_unspecified() {
+                    self.record_peer_login_failure(peer_addr);
                 } else {
+                    self.aux_mut().metrics.auth_login_fail =
+                        self.aux_mut().metrics.auth_login_fail.wrapping_add(1);
                     sh.record_login_failure();
                 }
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-hex");
@@ -3538,9 +4692,11 @@ impl LivedNet {
             crate::durable_seal::zeroize_secret_bytes(&mut expected_mac);
             crate::durable_seal::zeroize_secret_bytes(&mut provided_mac);
             if diff != 0 {
-                if peer_ip != [0, 0, 0, 0] {
-                    self.record_peer_login_failure(peer_ip);
+                if !peer_addr.is_unspecified() {
+                    self.record_peer_login_failure(peer_addr);
                 } else {
+                    self.aux_mut().metrics.auth_login_fail =
+                        self.aux_mut().metrics.auth_login_fail.wrapping_add(1);
                     sh.record_login_failure();
                 }
                 sh.record_net_audit(AuditVerdict::Denied, b"net:http:login-hmac");
@@ -3552,9 +4708,11 @@ impl LivedNet {
                 )
                 .unwrap_or(0);
             }
-            if peer_ip != [0, 0, 0, 0] {
-                self.reset_peer_login_streak(peer_ip);
+            if !peer_addr.is_unspecified() {
+                self.reset_peer_login_streak(peer_addr);
             }
+            self.aux_mut().metrics.auth_login_ok =
+                self.aux_mut().metrics.auth_login_ok.wrapping_add(1);
             self.last_http_login_seq = seq;
             sh.http_login_seq = seq;
             let Some(sid) = sh.try_create_session(user, seq_tok) else {
@@ -3644,7 +4802,7 @@ impl LivedNet {
             || view.path.starts_with(b"/db?");
         if is_sql_base {
             if view.method == HttpMethod::Get {
-                let mut body = [0u8; 384];
+                let mut body = alloc::vec![0u8; 4096];
                 let q_opt = if view.path.starts_with(b"/sql?") {
                     Some(&view.path[5..])
                 } else if view.path.starts_with(b"/db?") {
@@ -3653,33 +4811,51 @@ impl LivedNet {
                     None
                 };
                 if let Some(raw_q) = q_opt {
-                    let mut decoded = [0u8; crate::svc_runtime::IPC_MAILBOX_BODY_CAP + 1];
-                    let mut dlen = 0usize;
+                    let cap = crate::svc_runtime::IPC_MAILBOX_BODY_CAP;
+                    let mut decoded = Vec::with_capacity(raw_q.len().min(cap + 1));
                     let mut qi = 0usize;
-                    while qi < raw_q.len() && dlen < decoded.len() {
-                        if raw_q[qi] == b'+' {
-                            decoded[dlen] = b' ';
-                            dlen += 1;
+                    let mut oversized = false;
+                    while qi < raw_q.len() {
+                        let byte = if raw_q[qi] == b'+' {
                             qi += 1;
+                            b' '
                         } else if raw_q[qi] == b'%' && qi + 2 < raw_q.len() {
                             if let (Some(hi), Some(lo)) =
                                 (hex_nibble(raw_q[qi + 1]), hex_nibble(raw_q[qi + 2]))
                             {
-                                decoded[dlen] = (hi << 4) | lo;
-                                dlen += 1;
                                 qi += 3;
+                                (hi << 4) | lo
                             } else {
-                                decoded[dlen] = raw_q[qi];
-                                dlen += 1;
+                                let b = raw_q[qi];
                                 qi += 1;
+                                b
                             }
                         } else {
-                            decoded[dlen] = raw_q[qi];
-                            dlen += 1;
+                            let b = raw_q[qi];
                             qi += 1;
+                            b
+                        };
+                        if decoded.len() >= cap {
+                            oversized = true;
+                            break;
                         }
+                        decoded.push(byte);
                     }
-                    let q_slice = &decoded[..dlen];
+                    if oversized {
+                        self.aux_mut().metrics.sql_errors =
+                            self.aux_mut().metrics.sql_errors.wrapping_add(1);
+                        if !sh.svc.role.allows(crate::svc_runtime::ServiceId::Http) {
+                            return build_service_error_response(
+                                crate::svc_runtime::ServiceError::RoleDisabled,
+                                out,
+                            );
+                        }
+                        return build_service_error_response(
+                            crate::svc_runtime::ServiceError::PayloadTooLarge,
+                            out,
+                        );
+                    }
+                    let q_slice = decoded.as_slice();
                     let sql_path = if view.path.starts_with(b"/db?") {
                         &b"/db"[..]
                     } else {
@@ -3694,11 +4870,12 @@ impl LivedNet {
                             sql_path,
                             q_slice,
                             &mut body,
-                        ) {
-                            if e != crate::svc_runtime::ServiceError::Unauthenticated {
-                                return build_service_error_response(e, out);
-                            }
+                        ) && e != crate::svc_runtime::ServiceError::Unauthenticated
+                        {
+                            return build_service_error_response(e, out);
                         }
+                        self.aux_mut().metrics.auth_unauth_rejected =
+                            self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
                         return HttpImpl::build_response(
                             401,
                             b"text/plain",
@@ -3710,6 +4887,8 @@ impl LivedNet {
                     let authed = extract_session_token(view.headers_raw)
                         .and_then(|tok| sh.validate_session(tok))
                         .is_some();
+                    self.aux_mut().metrics.sql_queries =
+                        self.aux_mut().metrics.sql_queries.wrapping_add(1);
                     return match sh.dispatch_mailbox_op(
                         IpcOp::SqlQuery,
                         true,
@@ -3720,15 +4899,25 @@ impl LivedNet {
                         &mut body,
                     ) {
                         Ok((status, blen)) => {
+                            if status >= 400 || body[..blen].starts_with(b"error:") {
+                                self.aux_mut().metrics.sql_errors =
+                                    self.aux_mut().metrics.sql_errors.wrapping_add(1);
+                            }
                             HttpImpl::build_response(status, b"text/plain", &body[..blen], out)
                                 .unwrap_or(0)
                         }
-                        Err(e) => build_service_error_response(e, out),
+                        Err(e) => {
+                            self.aux_mut().metrics.sql_errors =
+                                self.aux_mut().metrics.sql_errors.wrapping_add(1);
+                            build_service_error_response(e, out)
+                        }
                     };
                 }
                 let authed = extract_session_token(view.headers_raw)
                     .and_then(|tok| sh.validate_session(tok))
                     .is_some();
+                self.aux_mut().metrics.sql_queries =
+                    self.aux_mut().metrics.sql_queries.wrapping_add(1);
                 return match sh.dispatch_mailbox_op(
                     IpcOp::SqlQuery,
                     true,
@@ -3742,7 +4931,11 @@ impl LivedNet {
                         HttpImpl::build_response(status, b"text/plain", &body[..blen], out)
                             .unwrap_or(0)
                     }
-                    Err(e) => build_service_error_response(e, out),
+                    Err(e) => {
+                        self.aux_mut().metrics.sql_errors =
+                            self.aux_mut().metrics.sql_errors.wrapping_add(1);
+                        build_service_error_response(e, out)
+                    }
                 };
             }
             if view.method == HttpMethod::Post {
@@ -3751,11 +4944,15 @@ impl LivedNet {
                     .and_then(|tok| sh.validate_session(tok))
                     .is_some();
                 let op = if is_ro {
+                    self.aux_mut().metrics.sql_queries =
+                        self.aux_mut().metrics.sql_queries.wrapping_add(1);
                     IpcOp::SqlQuery
                 } else {
+                    self.aux_mut().metrics.sql_mutations =
+                        self.aux_mut().metrics.sql_mutations.wrapping_add(1);
                     IpcOp::SqlMutate
                 };
-                let mut body = [0u8; 384];
+                let mut body = alloc::vec![0u8; 4096];
                 return match sh.dispatch_mailbox_op(
                     op,
                     true,
@@ -3766,10 +4963,23 @@ impl LivedNet {
                     &mut body,
                 ) {
                     Ok((status, blen)) => {
+                        if status >= 400 || body[..blen].starts_with(b"error:") {
+                            self.aux_mut().metrics.sql_errors =
+                                self.aux_mut().metrics.sql_errors.wrapping_add(1);
+                        }
                         HttpImpl::build_response(status, b"text/plain", &body[..blen], out)
                             .unwrap_or(0)
                     }
-                    Err(e) => build_service_error_response(e, out),
+                    Err(e) => {
+                        if e == crate::svc_runtime::ServiceError::Unauthenticated {
+                            self.aux_mut().metrics.auth_unauth_rejected =
+                                self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                        } else {
+                            self.aux_mut().metrics.sql_errors =
+                                self.aux_mut().metrics.sql_errors.wrapping_add(1);
+                        }
+                        build_service_error_response(e, out)
+                    }
                 };
             }
         }
@@ -3824,6 +5034,8 @@ impl LivedNet {
         if view.path.len() > 4 && view.path.starts_with(b"/fs/") {
             let vfs_path = &view.path[3..]; // includes leading `/`
             if view.method == HttpMethod::Get {
+                self.aux_mut().metrics.vfs_reads =
+                    self.aux_mut().metrics.vfs_reads.wrapping_add(1);
                 return serve_vfs_get_response(sh, boots, vfs_path, out);
             }
             if view.method == HttpMethod::Put {
@@ -3841,10 +5053,26 @@ impl LivedNet {
                     &mut msg,
                 ) {
                     Ok((status, mpos)) => {
+                        if status < 400 {
+                            self.aux_mut().metrics.vfs_writes =
+                                self.aux_mut().metrics.vfs_writes.wrapping_add(1);
+                        } else if status == 403 {
+                            self.aux_mut().metrics.vfs_perm_denied =
+                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
+                        }
                         HttpImpl::build_response(status, b"text/plain", &msg[..mpos], out)
                             .unwrap_or(0)
                     }
-                    Err(e) => build_service_error_response(e, out),
+                    Err(e) => {
+                        if e == crate::svc_runtime::ServiceError::Unauthenticated {
+                            self.aux_mut().metrics.auth_unauth_rejected =
+                                self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                        } else {
+                            self.aux_mut().metrics.vfs_perm_denied =
+                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
+                        }
+                        build_service_error_response(e, out)
+                    }
                 };
             }
             if view.method == HttpMethod::Delete {
@@ -3862,10 +5090,26 @@ impl LivedNet {
                     &mut msg,
                 ) {
                     Ok((status, mpos)) => {
+                        if status < 400 {
+                            self.aux_mut().metrics.vfs_writes =
+                                self.aux_mut().metrics.vfs_writes.wrapping_add(1);
+                        } else if status == 403 {
+                            self.aux_mut().metrics.vfs_perm_denied =
+                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
+                        }
                         HttpImpl::build_response(status, b"text/plain", &msg[..mpos], out)
                             .unwrap_or(0)
                     }
-                    Err(e) => build_service_error_response(e, out),
+                    Err(e) => {
+                        if e == crate::svc_runtime::ServiceError::Unauthenticated {
+                            self.aux_mut().metrics.auth_unauth_rejected =
+                                self.aux_mut().metrics.auth_unauth_rejected.wrapping_add(1);
+                        } else {
+                            self.aux_mut().metrics.vfs_perm_denied =
+                                self.aux_mut().metrics.vfs_perm_denied.wrapping_add(1);
+                        }
+                        build_service_error_response(e, out)
+                    }
                 };
             }
         }
@@ -4296,12 +5540,13 @@ impl LivedNet {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_tcp(
+    fn emit_tcp_addr(
         &mut self,
         src_port: u16,
         dst_port: u16,
         dst_mac: [u8; 6],
-        reply_ip: [u8; 4],
+        local_addr: IpAddr,
+        reply_addr: IpAddr,
         seq: u32,
         ack: u32,
         flags: u8,
@@ -4309,23 +5554,47 @@ impl LivedNet {
         payload: &[u8],
         out: &mut ReplySet,
     ) {
-        let mut seg = [0u8; 1440];
-        let n = match TcpImpl::build_segment(
-            src_port,
-            dst_port,
-            seq,
-            ack,
-            flags,
-            window,
-            payload,
-            self.ip,
-            reply_ip,
-            &mut seg,
-        ) {
-            Ok(n) => n,
-            Err(_) => return,
-        };
-        self.emit_ipv4(dst_mac, reply_ip, IP_PROTO_TCP, &seg[..n], out);
+        match (local_addr, reply_addr) {
+            (IpAddr::V4(_), IpAddr::V4(reply_ip)) => {
+                let mut seg = [0u8; 1440];
+                let n = match TcpImpl::build_segment(
+                    src_port,
+                    dst_port,
+                    seq,
+                    ack,
+                    flags,
+                    window,
+                    payload,
+                    self.ip,
+                    reply_ip,
+                    &mut seg,
+                ) {
+                    Ok(n) => n,
+                    Err(_) => return,
+                };
+                self.emit_ipv4(dst_mac, reply_ip, IP_PROTO_TCP, &seg[..n], out);
+            }
+            (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
+                let mut seg = [0u8; 1440];
+                let Ok(n) = build_tcp_v6(
+                    src_port,
+                    dst_port,
+                    seq,
+                    ack,
+                    flags,
+                    window,
+                    payload,
+                    &src_v6,
+                    &dst_v6,
+                    &mut seg,
+                ) else {
+                    return;
+                };
+                let resolved_mac = self.resolve_ipv6_dst_mac(&dst_v6, dst_mac);
+                self.emit_ipv6(resolved_mac, src_v6, dst_v6, IP_PROTO_TCP, 64, &seg[..n], out);
+            }
+            _ => {}
+        }
     }
 
     fn emit_ipv4(
@@ -4364,7 +5633,10 @@ impl LivedNet {
         let ck = ipv4_header_checksum(&eth[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV4_HEADER_LEN]);
         eth[ETH_HEADER_LEN + 10..ETH_HEADER_LEN + 12].copy_from_slice(&ck.to_be_bytes());
         eth[ETH_HEADER_LEN + IPV4_HEADER_LEN..eth_len].copy_from_slice(payload);
-        out.push(&eth[..eth_len]);
+        if out.push(&eth[..eth_len]) {
+            self.aux_mut().metrics.ipv4_tx_packets =
+                self.aux_mut().metrics.ipv4_tx_packets.wrapping_add(1);
+        }
     }
 }
 
@@ -5051,6 +6323,15 @@ fn frame_next_http_request(buf: &mut alloc::vec::Vec<u8>) -> HttpFrameOutcome {
             HttpFrameOutcome::BadRequest
         }
     }
+}
+
+/// True if the request's `Accept` header requests `application/json`.
+fn accept_wants_json(headers_raw: &[u8]) -> bool {
+    let Some(val) = HttpImpl::find_header(headers_raw, b"Accept") else {
+        return false;
+    };
+    val.windows(16)
+        .any(|w| w.eq_ignore_ascii_case(b"application/json"))
 }
 
 /// True if the request carries a `close` token in any `Connection` header
@@ -5835,9 +7116,12 @@ mod tests {
     #[test]
     fn concurrent_16_slot_tcp_connections_syn_flood_priority_and_rto_work() {
         let mut net = LivedNet::new(MAC);
+        // Loopback test exercises table-wide slot saturation + SYN-cookie flood from one PEER_IP.
+        net.set_max_conns_per_ip(0);
+        net.set_syn_rate_limit(0, 0);
         let mut server_isns = [0u32; TCP_MAX_SLOTS];
 
-        // 1. Open 16 simultaneous TCP connections on ports 50000..50015 without closing any:
+        // 1. Open TCP_MAX_SLOTS simultaneous TCP connections on ports 50000.. without closing any:
         for slot in 0..TCP_MAX_SLOTS {
             let cport = 50000 + (slot as u16);
             let cisn = 0x1000_0000 + ((slot as u32) << 16);
@@ -5863,10 +7147,10 @@ mod tests {
             assert_eq!(sa.flags, tcp_flags::SYN | tcp_flags::ACK);
             server_isns[slot] = sa.seq;
         }
-        assert_eq!(net.active_tcp_slots(), 16);
+        assert_eq!(net.active_tcp_slots(), TCP_MAX_SLOTS);
 
         // 2. Complete the 3-way handshake + HTTP GET on slot 0 (port 50000) so it is `Established`,
-        //    leaving slots 1..15 in half-open `SynReceived` state:
+        //    leaving remaining slots in half-open `SynReceived` state:
         let req = b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n";
         let mut pkt0 = [0u8; 128];
         let n0 = TcpImpl::build_segment(
@@ -5887,7 +7171,7 @@ mod tests {
         net.handle_frame(&frame0[..flen0], 7, &mut out0);
         assert_eq!(out0.len(), 1);
 
-        // 3. Red Team SYN-flood resistance: even if we touch slots 1..15 or send a burst of
+        // 3. Red Team SYN-flood resistance: even if we touch remaining slots or send a burst of
         //    20 new half-open SYN flood packets, slot 0 (`Established`) MUST NEVER be evicted
         //    while any half-open `SynReceived` slot exists!
         for flood in 0..20u16 {
@@ -5911,22 +7195,22 @@ mod tests {
             assert_eq!(fout.len(), 1);
         }
         assert_eq!(
-            net.tcbs[0].state,
+            net.slots_slice()[0].tcb.state,
             TcpState::Established,
             "Red Team SYN flood must evict half-open SynReceived slots before Established slot 0"
         );
-        assert_eq!(net.tcbs[0].remote_port, 50000);
+        assert_eq!(net.slots_slice()[0].tcb.remote_port, 50000);
 
         // 4. Advance RTO timer (`tick_tcp_rto`): after 20 ticks (~80 ms at 250 Hz), half-open
         //    `SynReceived` slots MUST still be alive (since `TCP_HALF_OPEN_RECLAIM_MS = 2,000 ms`),
-        //    and after reaching `net.half_open_reclaim_ticks()` (`500` ticks = 2.0 s), all 15
+        //    and after reaching `net.half_open_reclaim_ticks()` (`500` ticks = 2.0 s), all
         //    half-open `SynReceived` slots are reclaimed while `Established` slot 0 remains active:
         for _ in 0..20 {
             let _ = net.tick_tcp_rto();
         }
         assert_eq!(
             net.active_tcp_slots(),
-            16,
+            TCP_MAX_SLOTS,
             "Half-open SynReceived slots must not be reclaimed after only 20 ticks (~80 ms at 250 Hz)"
         );
         for _ in 20..net.half_open_reclaim_ticks() {
@@ -6593,13 +7877,14 @@ mod tests {
             "got: {resp}"
         );
 
-        // 4. Oversized IPC mailbox path (> 64 bytes) or body (> 256 bytes) returns 413 Payload Too Large:
-        let mut big_sql = [b'A'; 360];
+        // 4. Oversized IPC mailbox path (> 64 bytes) or body (> IPC_MAILBOX_BODY_CAP) returns 413 Payload Too Large:
+        let over_body = crate::svc_runtime::IPC_MAILBOX_BODY_CAP + 4;
+        let mut big_sql = alloc::vec![b'A'; 128 + over_body];
         let mut p = 0usize;
         p += copy_msg(b"POST /sql HTTP/1.1\r\nCookie: sid=", &mut big_sql[p..]);
         p += copy_msg(&sid, &mut big_sql[p..]);
         p += copy_msg(b"\r\n\r\nSELECT '", &mut big_sql[p..]);
-        p += 260;
+        p += over_body;
         let n_413 = net.handle_http_request(&big_sql[..p], 1, Some(&mut sh), &mut out);
         assert!(
             out[..n_413].starts_with(b"HTTP/1.1 413 "),
@@ -6650,12 +7935,13 @@ mod tests {
         let sid = sh.create_session(b"admin", b"item2-http");
         let mut out = [0u8; 768];
 
-        let mut big_sql = [b'A'; 360];
+        let over_body = crate::svc_runtime::IPC_MAILBOX_BODY_CAP + 4;
+        let mut big_sql = alloc::vec![b'A'; 128 + over_body];
         let mut p = 0usize;
         p += copy_msg(b"POST /sql HTTP/1.1\r\nCookie: sid=", &mut big_sql[p..]);
         p += copy_msg(&sid, &mut big_sql[p..]);
         p += copy_msg(b"\r\n\r\nSELECT '", &mut big_sql[p..]);
-        p += 260;
+        p += over_body;
         let n_413 = net.handle_http_request(&big_sql[..p], 1, Some(&mut sh), &mut out);
         assert!(
             out[..n_413].starts_with(b"HTTP/1.1 413 "),
@@ -7320,14 +8606,14 @@ mod tests {
             }
         }
         assert!(saw_server_fin, "server must emit FIN after Connection: close response");
-        assert_eq!(net.tcbs[0].state, TcpState::FinWait1);
+        assert_eq!(net.slots_slice()[0].tcb.state, TcpState::FinWait1);
 
         // 3. Client first ACKs the server's FIN without sending its own FIN yet -> FinWait2.
         out = ReplySet::new();
         let bare_ack = build_tcp_frame(43000, 80, cseq, sseq, tcp_flags::ACK, b"");
         net.handle_frame(&bare_ack, 1, &mut out);
         assert_eq!(
-            net.tcbs[0].state,
+            net.slots_slice()[0].tcb.state,
             TcpState::FinWait2,
             "slot must stay in FinWait2 after bare ACK of server FIN so a late client FIN is answered"
         );
@@ -7349,7 +8635,7 @@ mod tests {
             TcpImpl::parse_segment(&out.get(0).unwrap()[34..], GUEST_IP, peer_ip).unwrap();
         assert_eq!(fin_ack.flags, tcp_flags::ACK);
         assert_eq!(fin_ack.ack, cseq.wrapping_add(1));
-        assert_eq!(net.tcbs[0].state, TcpState::Closed);
+        assert_eq!(net.slots_slice()[0].tcb.state, TcpState::Closed);
         assert_eq!(net.active_tcp_slots(), 0);
     }
 
@@ -8685,7 +9971,7 @@ mod tests {
         // 4. Per-IP login rate-limiting: 5 failed login attempts from `10.0.2.99` lock out ONLY `10.0.2.99` (`429`),
         //    while legitimate peer `10.0.2.2` still logs in with `200 OK`!
         let attacker_ip = [10, 0, 2, 99];
-        net.active_http_peer_ip = attacker_ip;
+        net.active_http_peer_addr = IpAddr::V4(attacker_ip);
         for seq in 10..15u64 {
             let mut bad_req = [0u8; 200];
             let mut bp = 0usize;
@@ -8711,7 +9997,7 @@ mod tests {
         );
 
         // Legitimate peer `10.0.2.2` is NOT locked out:
-        net.active_http_peer_ip = PEER_IP;
+        net.active_http_peer_addr = IpAddr::V4(PEER_IP);
         LivedNet::compute_http_login_tag(&DEFAULT_NET_AUTH_KEY, b"20", b"admin", &mut ok_mac);
         hex_encode_bytes(&ok_mac, &mut hex_ok);
         let mut ok_peer_req = [0u8; 200];
@@ -8728,7 +10014,7 @@ mod tests {
             "legitimate peer IP must not be locked out by attacker IP's failed logins: {:?}",
             core::str::from_utf8(&out[..n_legit])
         );
-        net.active_http_peer_ip = [0, 0, 0, 0];
+        net.active_http_peer_addr = IpAddr::UNSPECIFIED_V4;
     }
 
     #[test]
@@ -8781,9 +10067,11 @@ mod tests {
             "A -> B -> A state hash return must not be falsely rejected as rollback: {v3:?}"
         );
 
-        // 2. When all 16 TCP slots hold active `Established` connections, a 17th `SYN` flood packet
+        // 2. When all TCP_MAX_SLOTS TCP slots hold active `Established` connections, an extra `SYN` flood packet
         //    must NOT evict an `Established` connection!
         let mut net = LivedNet::new(MAC);
+        net.set_max_conns_per_ip(TCP_MAX_SLOTS);
+        net.set_syn_rate_limit(0, 0);
         for slot_i in 0..TCP_MAX_SLOTS {
             let sport = 41000u16 + slot_i as u16;
             let mut seg_buf = [0u8; 40];
@@ -8855,7 +10143,7 @@ mod tests {
             "17th SYN must be dropped when all 16 slots are active Established connections"
         );
         assert!(
-            net.tcbs.iter().all(|t| t.state == TcpState::Established),
+            net.slots_slice().iter().all(|s| s.tcb.state == TcpState::Established),
             "SYN flood must never evict an active Established TCB"
         );
     }
@@ -9485,10 +10773,10 @@ mod tests {
 
         // 1. Two concurrent TCP slots receive strictly distinct anonymous SQL owner IDs,
         //    and a recycled slot receives a monotonically bumped epoch owner ID.
-        let s0 = net.claim_verified_tcp_slot(HTTP_PORT, false).unwrap();
-        net.tcbs[s0].state = TcpState::Established;
-        let s1 = net.claim_verified_tcp_slot(HTTP_PORT, false).unwrap();
-        net.tcbs[s1].state = TcpState::Established;
+        let s0 = net.claim_verified_tcp_slot(IpAddr::V4(GUEST_IP), HTTP_PORT, false).unwrap();
+        net.ensure_slots()[s0].tcb.state = TcpState::Established;
+        let s1 = net.claim_verified_tcp_slot(IpAddr::V4(GUEST_IP), HTTP_PORT, false).unwrap();
+        net.ensure_slots()[s1].tcb.state = TcpState::Established;
         assert_ne!(s0, s1);
         let owner_s0_first = net.slot_anon_sql_owner(s0);
         let owner_s1 = net.slot_anon_sql_owner(s1);
@@ -9496,8 +10784,8 @@ mod tests {
         assert_ne!(owner_s0_first, crate::sql::SQL_OWNER_HTTP_ANON);
         assert_ne!(owner_s1, crate::sql::SQL_OWNER_HTTP_ANON);
 
-        net.tcbs[s0] = Tcb::EMPTY;
-        let s0_reused = net.claim_verified_tcp_slot(HTTP_PORT, false).unwrap();
+        net.ensure_slots()[s0].tcb = Tcb::EMPTY;
+        let s0_reused = net.claim_verified_tcp_slot(IpAddr::V4(GUEST_IP), HTTP_PORT, false).unwrap();
         assert_eq!(s0_reused, s0);
         let owner_s0_second = net.slot_anon_sql_owner(s0_reused);
         assert_ne!(
@@ -10274,9 +11562,9 @@ mod tests {
             "inbound frames must never advance net.ticks without tick_tcp_rto_with_replies"
         );
         assert!(
-            net.tcbs
+            net.slots_slice()
                 .iter()
-                .any(|t| t.state == TcpState::SynReceived && t.remote_port == 53002),
+                .any(|s| s.tcb.state == TcpState::SynReceived && s.tcb.remote_port == 53002),
             "packet flood without timer ticks must not expire half-open TCP slots"
         );
     }
@@ -10416,11 +11704,11 @@ mod tests {
             rcv_nxt = rcv_nxt.wrapping_add(s.payload.len() as u32);
         }
         let slot = net
-            .tcbs
+            .slots_slice()
             .iter()
-            .position(|t| t.remote_port == c_port)
+            .position(|s| s.tcb.remote_port == c_port)
             .unwrap();
-        assert!(!net.http_tx[slot].is_empty(), "remaining response bytes must stay queued");
+        assert!(!net.slots_slice()[slot].http_tx.is_empty(), "remaining response bytes must stay queued");
 
         // 2. RFC 793 §3.9 WL1/WL2 check: a reordered older seq (`c_isn`, < `c_isn + 1 + req.len()`)
         //    advertising `window = 0` must NOT overwrite `snd_wnd`!
@@ -10441,7 +11729,7 @@ mod tests {
         out.clear();
         net.handle_frame_with_shell(&fstale[..flstale], 1, &mut sh, &mut out);
         assert_eq!(
-            net.tcbs[slot].snd_wnd, 1024,
+            net.slots_slice()[slot].tcb.snd_wnd, 1024,
             "stale out-of-order segment with older seq must not shrink snd_wnd"
         );
 
@@ -10464,9 +11752,9 @@ mod tests {
         let (fzw, flzw) = eth_ip(IP_PROTO_TCP, PEER_IP, GUEST_IP, &seg[..n_zw]);
         out.clear();
         net.handle_frame_with_shell(&fzw[..flzw], 1, &mut sh, &mut out);
-        assert_eq!(net.tcbs[slot].snd_wnd, 0);
+        assert_eq!(net.slots_slice()[slot].tcb.snd_wnd, 0);
         assert_eq!(net.total_inflight_tx_bytes(), 0);
-        assert!(!net.http_tx[slot].is_empty());
+        assert!(!net.slots_slice()[slot].http_tx.is_empty());
 
         // Advance timer past RTO -> must emit a 1-byte zero-window persist probe!
         let rto_ticks = ms_to_timer_ticks(TCP_RTO_RETRANSMIT_MS, DEFAULT_TIMER_HZ as u64);
@@ -10517,7 +11805,7 @@ mod tests {
                     }
                 }
             }
-            if net.http_tx[slot].is_empty() {
+            if net.slots_slice()[slot].http_tx.is_empty() {
                 break;
             }
         }
@@ -10588,9 +11876,9 @@ mod tests {
         net.handle_frame_with_shell(&fa[..fla], 1, &mut sh, &mut out);
 
         let slot = net
-            .tcbs
+            .slots_slice()
             .iter()
-            .position(|t| t.remote_port == 54300)
+            .position(|s| s.tcb.remote_port == 54300)
             .unwrap();
         let req = b"GET /fs/etc/dup HTTP/1.1\r\nHost: cuttle\r\nConnection: close\r\n\r\n";
         let ng = TcpImpl::build_segment(
@@ -10609,7 +11897,7 @@ mod tests {
         let (fg, flg) = eth_ip(IP_PROTO_TCP, PEER_IP, GUEST_IP, &seg[..ng]);
         out.clear();
         net.handle_frame_with_shell(&fg[..flg], 1, &mut sh, &mut out);
-        assert!(!net.http_tx[slot].is_empty());
+        assert!(!net.slots_slice()[slot].http_tx.is_empty());
 
         // Buffer a future OOO segment (`seq = c_seq + 64`) so `ooo_segs[slot]` is populated.
         let c_seq = c_isn.wrapping_add(1 + req.len() as u32);
@@ -10629,7 +11917,7 @@ mod tests {
         let (fooo, flooo) = eth_ip(IP_PROTO_TCP, PEER_IP, GUEST_IP, &seg[..nooo]);
         out.clear();
         net.handle_frame_with_shell(&fooo[..flooo], 1, &mut sh, &mut out);
-        assert!(net.ooo_segs[slot].iter().any(|e| e.present));
+        assert!(net.has_staged_ooo(slot));
 
         // Send a window-opening OOO segment (`seq = c_seq + 64`, `ack = s_isn + 1`, `window = 65535`)
         // so `handle_ooo_or_dup_segment` exercises its window-update + immediate TX flush path!
@@ -10657,10 +11945,10 @@ mod tests {
         // 3. ACK all payload bytes (leaving ONLY the server's FIN un-ACKed in FinWait1):
         //    OOO slots must be scrubbed when connection begins closing, and FIN must retransmit on RTO!
         assert!(
-            net.ooo_segs[slot].iter().all(|e| !e.present),
+            !net.has_staged_ooo(slot),
             "closing connection (FinWait1) must scrub buffered OOO segments"
         );
-        let fin_seq = net.tcbs[slot].snd_nxt.wrapping_sub(1);
+        let fin_seq = net.slots_slice()[slot].tcb.snd_nxt.wrapping_sub(1);
         let n_ack_body = TcpImpl::build_segment(
             54300,
             HTTP_PORT,
@@ -10677,7 +11965,7 @@ mod tests {
         let (fab, flab) = eth_ip(IP_PROTO_TCP, PEER_IP, GUEST_IP, &seg[..n_ack_body]);
         out.clear();
         net.handle_frame_with_shell(&fab[..flab], 1, &mut sh, &mut out);
-        assert_eq!(net.tcbs[slot].state, TcpState::FinWait1);
+        assert_eq!(net.slots_slice()[slot].tcb.state, TcpState::FinWait1);
 
         let mut saw_fin_retx = false;
         for _ in 0..=(rto_ticks + 4) {
@@ -11133,5 +12421,812 @@ mod tests {
             ref_sum = (ref_sum & 0xFFFF) + (ref_sum >> 16);
         }
         assert_eq!(ck, !(ref_sum as u16));
+    }
+
+    fn eth_ip6(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        next_hdr: u8,
+        hop_limit: u8,
+        src_v6: [u8; 16],
+        dst_v6: [u8; 16],
+        payload: &[u8],
+    ) -> alloc::vec::Vec<u8> {
+        let mut f = alloc::vec![0u8; ETH_HEADER_LEN + IPV6_HEADER_LEN + payload.len()];
+        f[0..6].copy_from_slice(&dst_mac);
+        f[6..12].copy_from_slice(&src_mac);
+        f[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+        let ip6 = &mut f[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV6_HEADER_LEN];
+        ip6[0] = 0x60;
+        ip6[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        ip6[6] = next_hdr;
+        ip6[7] = hop_limit;
+        ip6[8..24].copy_from_slice(&src_v6);
+        ip6[24..40].copy_from_slice(&dst_v6);
+        f[ETH_HEADER_LEN + IPV6_HEADER_LEN..].copy_from_slice(payload);
+        f
+    }
+
+    #[test]
+    fn track_d_lived_net_stack_size_within_2048_bytes() {
+        assert!(
+            core::mem::size_of::<LivedNet>() <= 2048,
+            "LivedNet stack size {} exceeds 2048-byte budget",
+            core::mem::size_of::<LivedNet>()
+        );
+        let empty = LivedNet::empty();
+        assert!(empty.slots.is_none());
+        assert!(empty.aux.is_none());
+        assert_eq!(empty.max_tcp_slots(), TCP_MAX_SLOTS);
+        assert_eq!(TCP_MAX_SLOTS, 64);
+        assert_eq!(empty.max_active_tls_sessions(), MAX_ACTIVE_TLS_SESSIONS);
+        assert_eq!(empty.max_conns_per_ip(), DEFAULT_MAX_CONNS_PER_IP);
+    }
+
+    #[test]
+    fn track_d_scale_64_and_128_tcp_slots_and_idle_eviction() {
+        // 1. Default 64-slot scale across 8 distinct IPs (8 conns/IP <= 16 default cap).
+        let mut net = LivedNet::new(MAC);
+        let mut out = ReplySet::new();
+        let mut last_isn = 0u32;
+        for slot in 0..64usize {
+            let peer_ip = [10, 0, 3, 1 + (slot / 8) as u8];
+            let cport = 40000 + slot as u16;
+            let cisn = 0x2000_0000 + ((slot as u32) << 12);
+            let mut seg = [0u8; 40];
+            let ns = TcpImpl::build_segment(
+                cport, HTTP_PORT, cisn, 0, tcp_flags::SYN, 65535, b"", peer_ip, GUEST_IP, &mut seg,
+            )
+            .unwrap();
+            let (f, fl) = eth_ip(IP_PROTO_TCP, peer_ip, GUEST_IP, &seg[..ns]);
+            out.clear();
+            net.handle_frame(&f[..fl], 42, &mut out);
+            assert_eq!(out.len(), 1, "slot {slot} SYN must receive SYN-ACK");
+            let sa = TcpImpl::parse_segment(&out.get(0).unwrap()[34..], GUEST_IP, peer_ip).unwrap();
+            assert_eq!(sa.flags, tcp_flags::SYN | tcp_flags::ACK);
+            last_isn = sa.seq;
+
+            let na = TcpImpl::build_segment(
+                cport,
+                HTTP_PORT,
+                cisn.wrapping_add(1),
+                sa.seq.wrapping_add(1),
+                tcp_flags::ACK,
+                65535,
+                b"",
+                peer_ip,
+                GUEST_IP,
+                &mut seg,
+            )
+            .unwrap();
+            let (fa, fla) = eth_ip(IP_PROTO_TCP, peer_ip, GUEST_IP, &seg[..na]);
+            out.clear();
+            net.handle_frame(&fa[..fla], 42, &mut out);
+        }
+        assert_eq!(net.active_tcp_slots(), 64);
+
+        // Serve HTTP GET /status on slot #63 while all 64 slots are live.
+        let p63 = [10, 0, 3, 8];
+        let mut req_seg = [0u8; 128];
+        let nreq = TcpImpl::build_segment(
+            40063,
+            HTTP_PORT,
+            (0x2000_0000 + (63u32 << 12)).wrapping_add(1),
+            last_isn.wrapping_add(1),
+            tcp_flags::ACK | tcp_flags::PSH,
+            65535,
+            b"GET /status HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+            p63,
+            GUEST_IP,
+            &mut req_seg,
+        )
+        .unwrap();
+        let (fr, flr) = eth_ip(IP_PROTO_TCP, p63, GUEST_IP, &req_seg[..nreq]);
+        out.clear();
+        net.handle_frame(&fr[..flr], 42, &mut out);
+        assert!(out.len() >= 1);
+        let resp_seg = TcpImpl::parse_segment(&out.get(0).unwrap()[34..], GUEST_IP, p63).unwrap();
+        let body = core::str::from_utf8(resp_seg.payload).unwrap();
+        assert!(body.contains("CUTTLE-STATUS boots=42"), "got {body:?}");
+
+        // 2. Scale up to 128 concurrent TCP slots across 16 IPs (8 conns/IP).
+        let mut net128 = LivedNet::new(MAC);
+        net128.set_max_tcp_slots(128);
+        assert_eq!(net128.max_tcp_slots(), 128);
+        for slot in 0..128usize {
+            let peer_ip = [10, 0, 4, 1 + (slot / 8) as u8];
+            let cport = 42000 + slot as u16;
+            let cisn = 0x3000_0000 + ((slot as u32) << 12);
+            let mut seg = [0u8; 40];
+            let ns = TcpImpl::build_segment(
+                cport, HTTP_PORT, cisn, 0, tcp_flags::SYN, 65535, b"", peer_ip, GUEST_IP, &mut seg,
+            )
+            .unwrap();
+            let (f, fl) = eth_ip(IP_PROTO_TCP, peer_ip, GUEST_IP, &seg[..ns]);
+            out.clear();
+            net128.handle_frame(&f[..fl], 99, &mut out);
+            assert_eq!(out.len(), 1, "128-slot mode slot {slot} SYN must succeed");
+            let sa = TcpImpl::parse_segment(&out.get(0).unwrap()[34..], GUEST_IP, peer_ip).unwrap();
+            let na = TcpImpl::build_segment(
+                cport,
+                HTTP_PORT,
+                cisn.wrapping_add(1),
+                sa.seq.wrapping_add(1),
+                tcp_flags::ACK,
+                65535,
+                b"",
+                peer_ip,
+                GUEST_IP,
+                &mut seg,
+            )
+            .unwrap();
+            let (fa, fla) = eth_ip(IP_PROTO_TCP, peer_ip, GUEST_IP, &seg[..na]);
+            out.clear();
+            net128.handle_frame(&fa[..fla], 99, &mut out);
+        }
+        assert_eq!(net128.active_tcp_slots(), 128);
+        let m128 = net128.metrics_snapshot(99, None);
+        assert_eq!(m128.tcp_peak_slots, 128);
+        assert_eq!(m128.tcp_max_slots, 128);
+
+        // 3. Idle timeout deterministically reclaims all 128 slots back to 0.
+        let idle = net128.idle_timeout_ticks();
+        for _ in 0..=idle {
+            let _ = net128.tick_tcp_rto();
+        }
+        assert_eq!(net128.active_tcp_slots(), 0);
+        let m_after = net128.metrics_snapshot(99, None);
+        assert_eq!(m_after.tcp_slots_evicted, 128);
+    }
+
+    #[test]
+    fn track_d_per_ip_syn_rate_limit_and_conn_cap_without_starving_other_ips() {
+        // 1. Default max_conns_per_ip == 16 caps IP A at 16 without starving IP B.
+        let mut net = LivedNet::new(MAC);
+        let ip_a = [10, 0, 5, 10];
+        let ip_b = [10, 0, 5, 20];
+        let mut out = ReplySet::new();
+        for i in 0..DEFAULT_MAX_CONNS_PER_IP {
+            let mut seg = [0u8; 40];
+            let ns = TcpImpl::build_segment(
+                45000 + i as u16,
+                HTTP_PORT,
+                100 + i as u32,
+                0,
+                tcp_flags::SYN,
+                65535,
+                b"",
+                ip_a,
+                GUEST_IP,
+                &mut seg,
+            )
+            .unwrap();
+            let (f, fl) = eth_ip(IP_PROTO_TCP, ip_a, GUEST_IP, &seg[..ns]);
+            out.clear();
+            net.handle_frame(&f[..fl], 1, &mut out);
+            assert_eq!(out.len(), 1);
+        }
+        // 17th connection from ip_a MUST be dropped by per-IP cap.
+        let mut seg17 = [0u8; 40];
+        let n17 = TcpImpl::build_segment(
+            45100, HTTP_PORT, 999, 0, tcp_flags::SYN, 65535, b"", ip_a, GUEST_IP, &mut seg17,
+        )
+        .unwrap();
+        let (f17, fl17) = eth_ip(IP_PROTO_TCP, ip_a, GUEST_IP, &seg17[..n17]);
+        out.clear();
+        net.handle_frame(&f17[..fl17], 1, &mut out);
+        assert_eq!(out.len(), 0, "17th connection from same IP must be capped");
+        assert_eq!(net.metrics_snapshot(1, None).tcp_conn_cap_rejected, 1);
+
+        // Distinct ip_b MUST still connect cleanly.
+        let mut seg_b = [0u8; 40];
+        let nb = TcpImpl::build_segment(
+            45200, HTTP_PORT, 1000, 0, tcp_flags::SYN, 65535, b"", ip_b, GUEST_IP, &mut seg_b,
+        )
+        .unwrap();
+        let (fb, flb) = eth_ip(IP_PROTO_TCP, ip_b, GUEST_IP, &seg_b[..nb]);
+        out.clear();
+        net.handle_frame(&fb[..flb], 1, &mut out);
+        assert_eq!(out.len(), 1, "other IP must not be starved by ip_a's conn cap");
+
+        // 2. Per-IP SYN token-bucket rate limit (burst=4, refill=2/sec) + refill after 1 sec.
+        let mut net_rl = LivedNet::new(MAC);
+        net_rl.set_syn_rate_limit(4, 2);
+        let ip_c = [10, 0, 6, 10];
+        let ip_d = [10, 0, 6, 20];
+        for i in 0..4u16 {
+            let mut seg = [0u8; 40];
+            let ns = TcpImpl::build_segment(
+                46000 + i, HTTP_PORT, 500 + i as u32, 0, tcp_flags::SYN, 65535, b"", ip_c, GUEST_IP, &mut seg,
+            )
+            .unwrap();
+            let (f, fl) = eth_ip(IP_PROTO_TCP, ip_c, GUEST_IP, &seg[..ns]);
+            out.clear();
+            net_rl.handle_frame(&f[..fl], 1, &mut out);
+            assert_eq!(out.len(), 1);
+        }
+        // 5th SYN in same tick is rate-limited.
+        let mut seg5 = [0u8; 40];
+        let n5 = TcpImpl::build_segment(
+            46010, HTTP_PORT, 600, 0, tcp_flags::SYN, 65535, b"", ip_c, GUEST_IP, &mut seg5,
+        )
+        .unwrap();
+        let (f5, fl5) = eth_ip(IP_PROTO_TCP, ip_c, GUEST_IP, &seg5[..n5]);
+        out.clear();
+        net_rl.handle_frame(&f5[..fl5], 1, &mut out);
+        assert_eq!(out.len(), 0, "5th SYN must be dropped by token bucket");
+        assert_eq!(net_rl.metrics_snapshot(1, None).tcp_syn_rate_limited, 1);
+
+        // ip_d is unaffected.
+        let mut segd = [0u8; 40];
+        let nd = TcpImpl::build_segment(
+            46020, HTTP_PORT, 700, 0, tcp_flags::SYN, 65535, b"", ip_d, GUEST_IP, &mut segd,
+        )
+        .unwrap();
+        let (fd, fld) = eth_ip(IP_PROTO_TCP, ip_d, GUEST_IP, &segd[..nd]);
+        out.clear();
+        net_rl.handle_frame(&fd[..fld], 1, &mut out);
+        assert_eq!(out.len(), 1);
+
+        // Advance 1 second of timer ticks -> token bucket refills, ip_c succeeds again.
+        for _ in 0..net_rl.timer_hz() {
+            let _ = net_rl.tick_tcp_rto();
+        }
+        out.clear();
+        net_rl.handle_frame(&f5[..fl5], 1, &mut out);
+        assert_eq!(out.len(), 1, "SYN bucket must refill after 1 second");
+    }
+
+    #[test]
+    fn track_d_tls_32_session_cap_and_512k_reserve_oom_refusal() {
+        crate::tls_provider::SYSTEM_RNG.reseed([0x33u8; 32]);
+        let secret = [0x44u8; 32];
+        let identity = crate::https::ServerIdentity::derive(&secret, MAC);
+        let cfg = crate::https::server_config(&identity, crate::tls_provider::system_provider())
+            .expect("TLS 1.3 server_config");
+
+        let mut net = LivedNet::with_auth_key(MAC, secret);
+        net.enable_tls(cfg);
+        net.set_heap_headroom_guard(|req| req <= 512 * 1024);
+        let mut sh = crate::shell::OsShell::new();
+        let ch = crate::kernel_fixtures::HTTPS_GOLDEN_CLIENT_FLIGHTS[0];
+        let mut out = ReplySet::new();
+
+        // Open 32 concurrent TLS 1.3 sessions across 4 distinct IPs (8/IP <= 16 default).
+        for idx in 0..MAX_ACTIVE_TLS_SESSIONS {
+            let peer_ip = [10, 0, 7, 1 + (idx / 8) as u8];
+            let cport = 48000 + idx as u16;
+            let cisn = 0x6000_0000 + ((idx as u32) << 12);
+            let mut syn = [0u8; 40];
+            let ns = TcpImpl::build_segment(
+                cport, HTTPS_PORT, cisn, 0, tcp_flags::SYN, 65535, b"", peer_ip, GUEST_IP, &mut syn,
+            )
+            .unwrap();
+            let (fs, fls) = eth_ip(IP_PROTO_TCP, peer_ip, GUEST_IP, &syn[..ns]);
+            out.clear();
+            net.handle_frame_with_shell(&fs[..fls], 1, &mut sh, &mut out);
+            let sa = TcpImpl::parse_segment(&out.get(0).unwrap()[34..], GUEST_IP, peer_ip).unwrap();
+
+            let mut ch_seg = alloc::vec![0u8; 20 + ch.len()];
+            let nc = TcpImpl::build_segment(
+                cport,
+                HTTPS_PORT,
+                cisn.wrapping_add(1),
+                sa.seq.wrapping_add(1),
+                tcp_flags::ACK | tcp_flags::PSH,
+                65535,
+                ch,
+                peer_ip,
+                GUEST_IP,
+                &mut ch_seg,
+            )
+            .unwrap();
+            let (fc, flc) = eth_ip(IP_PROTO_TCP, peer_ip, GUEST_IP, &ch_seg[..nc]);
+            out.clear();
+            net.handle_frame_with_shell(&fc[..flc], 1, &mut sh, &mut out);
+        }
+        assert_eq!(net.active_tls_sessions(), MAX_ACTIVE_TLS_SESSIONS);
+        assert_eq!(net.tls_sessions_started, MAX_ACTIVE_TLS_SESSIONS as u64);
+
+        // 33rd HTTPS connection MUST be refused cleanly by MAX_ACTIVE_TLS_SESSIONS cap (emits FIN, 0 extra TLS allocs).
+        let peer33 = [10, 0, 7, 99];
+        let mut syn33 = [0u8; 40];
+        let ns33 = TcpImpl::build_segment(
+            49000, HTTPS_PORT, 0x7000_0000, 0, tcp_flags::SYN, 65535, b"", peer33, GUEST_IP, &mut syn33,
+        )
+        .unwrap();
+        let (fs33, fls33) = eth_ip(IP_PROTO_TCP, peer33, GUEST_IP, &syn33[..ns33]);
+        out.clear();
+        net.handle_frame_with_shell(&fs33[..fls33], 1, &mut sh, &mut out);
+        let sa33 = TcpImpl::parse_segment(&out.get(0).unwrap()[34..], GUEST_IP, peer33).unwrap();
+
+        let mut ch33 = alloc::vec![0u8; 20 + ch.len()];
+        let nc33 = TcpImpl::build_segment(
+            49000,
+            HTTPS_PORT,
+            0x7000_0001,
+            sa33.seq.wrapping_add(1),
+            tcp_flags::ACK | tcp_flags::PSH,
+            65535,
+            ch,
+            peer33,
+            GUEST_IP,
+            &mut ch33,
+        )
+        .unwrap();
+        let (fc33, flc33) = eth_ip(IP_PROTO_TCP, peer33, GUEST_IP, &ch33[..nc33]);
+        out.clear();
+        net.handle_frame_with_shell(&fc33[..flc33], 1, &mut sh, &mut out);
+        assert_eq!(net.active_tls_sessions(), MAX_ACTIVE_TLS_SESSIONS);
+        assert_eq!(net.metrics_snapshot(1, Some(&sh)).tls_cap_rejected, 1);
+        let mut saw_fin = false;
+        for i in 0..out.len() {
+            let s = TcpImpl::parse_segment(&out.get(i).unwrap()[34..], GUEST_IP, peer33).unwrap();
+            if (s.flags & tcp_flags::FIN) != 0 {
+                saw_fin = true;
+            }
+        }
+        assert!(saw_fin, "33rd TLS session beyond cap must emit FIN");
+    }
+
+    #[test]
+    fn track_d_dual_stack_ipv6_http_80_and_udp_8080_8081_and_zero_checksum_refusal() {
+        let auth_key = [0x55u8; 32];
+        let mut net = LivedNet::with_auth_key(MAC, auth_key);
+        let mut sh = crate::shell::OsShell::new();
+        sh.set_durable_provisioned(true);
+        let ula = net.ipv6_ula();
+        let peer_v6 = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77];
+        let mut out = ReplySet::new();
+
+        // 1. IPv6 TCP 3-way handshake + GET /status over port 80.
+        let mut tcp_buf = [0u8; 256];
+        let n_syn = build_tcp_v6(
+            51000, HTTP_PORT, 0x1111_0000, 0, tcp_flags::SYN, 65535, b"", &peer_v6, &ula, &mut tcp_buf,
+        )
+        .unwrap();
+        let f_syn = eth_ip6(PEER_MAC, MAC, IP_PROTO_TCP, 64, peer_v6, ula, &tcp_buf[..n_syn]);
+        net.handle_frame_with_shell(&f_syn, 17, &mut sh, &mut out);
+        assert_eq!(out.len(), 1);
+        let rep0 = out.get(0).unwrap();
+        assert_eq!(u16::from_be_bytes([rep0[12], rep0[13]]), ETHERTYPE_IPV6);
+        let (_, sa_payload) = parse_ipv6_packet(&rep0[ETH_HEADER_LEN..]).unwrap();
+        let sa = parse_tcp_v6(sa_payload, &ula, &peer_v6).unwrap();
+        assert_eq!(sa.header.flags, tcp_flags::SYN | tcp_flags::ACK);
+
+        let req = b"GET /status HTTP/1.1\r\nHost: [fd00::1]\r\n\r\n";
+        let n_get = build_tcp_v6(
+            51000,
+            HTTP_PORT,
+            0x1111_0001,
+            sa.header.seq.wrapping_add(1),
+            tcp_flags::ACK | tcp_flags::PSH,
+            65535,
+            req,
+            &peer_v6,
+            &ula,
+            &mut tcp_buf,
+        )
+        .unwrap();
+        let f_get = eth_ip6(PEER_MAC, MAC, IP_PROTO_TCP, 64, peer_v6, ula, &tcp_buf[..n_get]);
+        out.clear();
+        net.handle_frame_with_shell(&f_get, 17, &mut sh, &mut out);
+        assert!(out.len() >= 1);
+        let (_, resp_p) = parse_ipv6_packet(&out.get(0).unwrap()[ETH_HEADER_LEN..]).unwrap();
+        let resp_seg = parse_tcp_v6(resp_p, &ula, &peer_v6).unwrap();
+        let http_text = core::str::from_utf8(resp_seg.payload).unwrap();
+        assert!(
+            http_text.starts_with("HTTP/1.1 200") && http_text.contains("CUTTLE-STATUS boots=17"),
+            "IPv6 HTTP GET /status failed: {http_text:?}"
+        );
+
+        // 2. IPv6 UDP :8080 STATUS? + CMD + AUTH + UDP :8081 TRIAD_STATUS.
+        let mut udp_buf = [0u8; 256];
+        let nu = build_udp_v6(41000, UDP_STATUS_PORT, b"STATUS?", &peer_v6, &ula, &mut udp_buf).unwrap();
+        let fu = eth_ip6(PEER_MAC, MAC, IP_PROTO_UDP, 64, peer_v6, ula, &udp_buf[..nu]);
+        out.clear();
+        net.handle_frame_with_shell(&fu, 17, &mut sh, &mut out);
+        assert_eq!(out.len(), 1);
+        let (_, up) = parse_ipv6_packet(&out.get(0).unwrap()[ETH_HEADER_LEN..]).unwrap();
+        let ud = parse_udp_v6(up, &ula, &peer_v6).unwrap();
+        assert!(core::str::from_utf8(ud.payload).unwrap().contains("CUTTLE-STATUS boots=17"));
+
+        // UDP :8081 TRIAD_STATUS over IPv6
+        let nt = build_udp_v6(41001, TRIAD_REPL_PORT, b"TRIAD_STATUS", &peer_v6, &ula, &mut udp_buf).unwrap();
+        let ft = eth_ip6(PEER_MAC, MAC, IP_PROTO_UDP, 64, peer_v6, ula, &udp_buf[..nt]);
+        out.clear();
+        net.handle_frame_with_shell(&ft, 17, &mut sh, &mut out);
+        assert_eq!(out.len(), 1);
+        let (_, tp) = parse_ipv6_packet(&out.get(0).unwrap()[ETH_HEADER_LEN..]).unwrap();
+        let td = parse_udp_v6(tp, &ula, &peer_v6).unwrap();
+        assert!(core::str::from_utf8(td.payload).unwrap().contains("triad: node="));
+
+        // 3. RFC 8200 §8.1: UDPv6 datagram with checksum == 0 MUST be strictly dropped.
+        let mut zero_udp = udp_buf;
+        zero_udp[6] = 0;
+        zero_udp[7] = 0;
+        let fz = eth_ip6(PEER_MAC, MAC, IP_PROTO_UDP, 64, peer_v6, ula, &zero_udp[..nt]);
+        out.clear();
+        net.handle_frame_with_shell(&fz, 17, &mut sh, &mut out);
+        assert_eq!(out.len(), 0, "UDPv6 with zero checksum must be dropped");
+    }
+
+    #[test]
+    fn track_d_dual_stack_ipv6_https_tls13_443_parity() {
+        use sha2::{Digest, Sha256};
+
+        let _guard = crate::tls_provider::GOLDEN_LOCK.lock();
+        let mut net = crate::https::golden_server().expect("golden_server");
+        let ll = net.ipv6_link_local();
+        let peer_v6 = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+        let cport = crate::https::golden::CLIENT_PORT;
+        let boots = crate::https::golden::BOOTS;
+        let mut cseq = 0x5500_0000u32;
+        let mut out = ReplySet::new();
+
+        // 1. IPv6 TCP 3-way handshake on port 443.
+        let mut seg = [0u8; 1500];
+        let ns = build_tcp_v6(
+            cport, HTTPS_PORT, cseq, 0, tcp_flags::SYN, 65535, b"", &peer_v6, &ll, &mut seg,
+        )
+        .unwrap();
+        let fs = eth_ip6(PEER_MAC, crate::https::golden::MAC, IP_PROTO_TCP, 64, peer_v6, ll, &seg[..ns]);
+        net.handle_frame(&fs, boots, &mut out);
+        assert_eq!(out.len(), 1);
+        let (_, sa_p) = parse_ipv6_packet(&out.get(0).unwrap()[ETH_HEADER_LEN..]).unwrap();
+        let sa = parse_tcp_v6(sa_p, &ll, &peer_v6).unwrap();
+        assert_eq!(sa.header.flags, tcp_flags::SYN | tcp_flags::ACK);
+        cseq = cseq.wrapping_add(1);
+        let mut sseq = sa.header.seq.wrapping_add(1);
+
+        let na = build_tcp_v6(
+            cport, HTTPS_PORT, cseq, sseq, tcp_flags::ACK, 65535, b"", &peer_v6, &ll, &mut seg,
+        )
+        .unwrap();
+        let fa = eth_ip6(PEER_MAC, crate::https::golden::MAC, IP_PROTO_TCP, 64, peer_v6, ll, &seg[..na]);
+        out.clear();
+        net.handle_frame(&fa, boots, &mut out);
+
+        // 2. Replay the exact recorded TLS 1.3 golden client flights over IPv6 `:443`!
+        let mut server_tls_bytes = alloc::vec::Vec::new();
+        for flight in crate::kernel_fixtures::HTTPS_GOLDEN_CLIENT_FLIGHTS {
+            let np = build_tcp_v6(
+                cport,
+                HTTPS_PORT,
+                cseq,
+                sseq,
+                tcp_flags::ACK | tcp_flags::PSH,
+                65535,
+                flight,
+                &peer_v6,
+                &ll,
+                &mut seg,
+            )
+            .unwrap();
+            let fp = eth_ip6(PEER_MAC, crate::https::golden::MAC, IP_PROTO_TCP, 64, peer_v6, ll, &seg[..np]);
+            out.clear();
+            net.handle_frame(&fp, boots, &mut out);
+            cseq = cseq.wrapping_add(flight.len() as u32);
+            loop {
+                let mut got_data = false;
+                for i in 0..out.len() {
+                    let (_, p) = parse_ipv6_packet(&out.get(i).unwrap()[ETH_HEADER_LEN..]).unwrap();
+                    let s = parse_tcp_v6(p, &ll, &peer_v6).unwrap();
+                    if !s.payload.is_empty() && s.header.seq == sseq {
+                        server_tls_bytes.extend_from_slice(s.payload);
+                        sseq = sseq.wrapping_add(s.payload.len() as u32);
+                        got_data = true;
+                    }
+                    if (s.header.flags & tcp_flags::FIN) != 0 {
+                        sseq = sseq.wrapping_add(1);
+                    }
+                }
+                if !got_data {
+                    break;
+                }
+                let nack = build_tcp_v6(
+                    cport, HTTPS_PORT, cseq, sseq, tcp_flags::ACK, 65535, b"", &peer_v6, &ll, &mut seg,
+                )
+                .unwrap();
+                let fack = eth_ip6(PEER_MAC, crate::https::golden::MAC, IP_PROTO_TCP, 64, peer_v6, ll, &seg[..nack]);
+                out.clear();
+                net.handle_frame(&fack, boots, &mut out);
+            }
+        }
+
+        // Send client FIN and drain any trailing close_notify bytes.
+        let nfin = build_tcp_v6(
+            cport, HTTPS_PORT, cseq, sseq, tcp_flags::FIN | tcp_flags::ACK, 65535, b"", &peer_v6, &ll, &mut seg,
+        )
+        .unwrap();
+        let ffin = eth_ip6(PEER_MAC, crate::https::golden::MAC, IP_PROTO_TCP, 64, peer_v6, ll, &seg[..nfin]);
+        out.clear();
+        net.handle_frame(&ffin, boots, &mut out);
+        for i in 0..out.len() {
+            let (_, p) = parse_ipv6_packet(&out.get(i).unwrap()[ETH_HEADER_LEN..]).unwrap();
+            let s = parse_tcp_v6(p, &ll, &peer_v6).unwrap();
+            if !s.payload.is_empty() && s.header.seq == sseq {
+                server_tls_bytes.extend_from_slice(s.payload);
+                sseq = sseq.wrapping_add(s.payload.len() as u32);
+            }
+        }
+
+        assert_eq!(net.tls_sessions_started, 1);
+        assert_eq!(server_tls_bytes.len(), crate::kernel_fixtures::HTTPS_GOLDEN_SERVER_LEN);
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&server_tls_bytes));
+        assert_eq!(
+            digest,
+            crate::kernel_fixtures::HTTPS_GOLDEN_SERVER_SHA256,
+            "IPv6 TLS 1.3 :443 transcript must match golden SHA-256 byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn track_d_ipv6_ra_ndp_routing_and_fw6_cidr_mediation() {
+        let mut net = LivedNet::new(MAC);
+        let mut sh = crate::shell::OsShell::new();
+        let router_ip = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let router_mac = [0x52, 0x54, 0x00, 0xde, 0xad, 0x01];
+        let all_nodes = crate::ipv6_svc::IPV6_ALL_NODES_MULTICAST;
+        let prefix = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let mut ra = alloc::vec![0u8; 16 + 8 + 8 + 32];
+        ra[0] = ICMPV6_TYPE_ROUTER_ADVERTISEMENT;
+        ra[4] = 64;
+        ra[6..8].copy_from_slice(&1800u16.to_be_bytes());
+        ra[16] = crate::ipv6_svc::NDP_OPT_SOURCE_LLA;
+        ra[17] = 1;
+        ra[18..24].copy_from_slice(&router_mac);
+        ra[24] = crate::ipv6_svc::NDP_OPT_MTU;
+        ra[25] = 1;
+        ra[28..32].copy_from_slice(&1500u32.to_be_bytes());
+        ra[32] = crate::ipv6_svc::NDP_OPT_PREFIX_INFO;
+        ra[33] = 4;
+        ra[34] = 64;
+        ra[35] = 0xC0; // L | A
+        ra[36..40].copy_from_slice(&3600u32.to_be_bytes());
+        ra[40..44].copy_from_slice(&1800u32.to_be_bytes());
+        ra[48..64].copy_from_slice(&prefix);
+        let ck = crate::ipv6_svc::ipv6_pseudo_checksum_zeroing(
+            &router_ip,
+            &all_nodes,
+            IP_PROTO_ICMPV6,
+            &ra,
+            Some(2),
+        );
+        ra[2..4].copy_from_slice(&ck.to_be_bytes());
+
+        // 1. RA with hop_limit != 255 MUST be ignored.
+        let mut out = ReplySet::new();
+        let bad_hl_frame = eth_ip6(router_mac, MAC, IP_PROTO_ICMPV6, 64, router_ip, all_nodes, &ra);
+        net.handle_frame_with_shell(&bad_hl_frame, 1, &mut sh, &mut out);
+        assert_eq!(net.metrics_snapshot(1, None).ipv6_ra_accepted, 0);
+        assert!(net.ipv6_routes().and_then(|r| r.default_gateway()).is_none());
+
+        // 2. Valid RA (hop_limit == 255) installs default gateway, SLAAC global IP, and NDP entry.
+        let good_ra = eth_ip6(router_mac, MAC, IP_PROTO_ICMPV6, 255, router_ip, all_nodes, &ra);
+        net.handle_frame_with_shell(&good_ra, 1, &mut sh, &mut out);
+        assert_eq!(net.metrics_snapshot(1, None).ipv6_ra_accepted, 1);
+        assert_eq!(net.ipv6_routes().unwrap().default_gateway(), Some(router_ip));
+        assert_eq!(net.ndp_cache().unwrap().lookup(&router_ip), Some(router_mac));
+        let global_ip = net.ipv6_routes().unwrap().global_addr.expect("SLAAC global addr");
+
+        // 3. Install IPv6 CIDR firewall: drop 2001:db8:2::/48 tcp:80, allow 2001:db8:2::42/128 tcp:80.
+        net.ipv6_firewall_mut()
+            .insert(crate::ipv6_svc::parse_rule_v6(b"drop 2001:db8:2::/48 proto tcp dport 80").unwrap())
+            .unwrap();
+        net.ipv6_firewall_mut()
+            .insert(crate::ipv6_svc::parse_rule_v6(b"allow 2001:db8:2::42/128 proto tcp dport 80").unwrap())
+            .unwrap();
+
+        let blocked_peer = crate::ipv6_svc::parse_ipv6_addr(b"2001:db8:2::99").unwrap();
+        let allowed_peer = crate::ipv6_svc::parse_ipv6_addr(b"2001:db8:2::42").unwrap();
+        let mut seg = [0u8; 64];
+
+        let nb = build_tcp_v6(
+            52000, HTTP_PORT, 100, 0, tcp_flags::SYN, 65535, b"", &blocked_peer, &global_ip, &mut seg,
+        )
+        .unwrap();
+        let fb = eth_ip6(PEER_MAC, MAC, IP_PROTO_TCP, 64, blocked_peer, global_ip, &seg[..nb]);
+        out.clear();
+        net.handle_frame_with_shell(&fb, 1, &mut sh, &mut out);
+        assert_eq!(out.len(), 0, "blocked IPv6 /48 peer must be dropped by FirewallV6Table");
+        assert_eq!(net.metrics_snapshot(1, Some(&sh)).fw6_drops, 1);
+
+        // Allowed /128 peer connects AND reply Ethernet frame routes via RA router_mac!
+        let na = build_tcp_v6(
+            52001, HTTP_PORT, 200, 0, tcp_flags::SYN, 65535, b"", &allowed_peer, &global_ip, &mut seg,
+        )
+        .unwrap();
+        let fa = eth_ip6(PEER_MAC, MAC, IP_PROTO_TCP, 64, allowed_peer, global_ip, &seg[..na]);
+        out.clear();
+        net.handle_frame_with_shell(&fa, 1, &mut sh, &mut out);
+        assert_eq!(out.len(), 1, "more-specific /128 allow rule must beat /48 drop rule");
+        assert_eq!(
+            &out.get(0).unwrap()[0..6],
+            &router_mac,
+            "off-link IPv6 reply must resolve next-hop router MAC from RA + NDP cache"
+        );
+    }
+
+    #[test]
+    fn track_d_metrics_readyz_status_json_and_unauth_refusal_all_roles() {
+        use crate::svc_runtime::NodeRole;
+
+        let auth_key = [0x7Au8; 32];
+        let role_cases = [
+            (NodeRole::Full, "HTTP/1.1 401", "HTTP/1.1 200"),
+            (NodeRole::Wfe, "HTTP/1.1 401", "HTTP/1.1 200"),
+            (NodeRole::Sql, "HTTP/1.1 503", "HTTP/1.1 503"),
+            (NodeRole::Shell, "HTTP/1.1 503", "HTTP/1.1 503"),
+        ];
+
+        // 1. Unauthenticated GET /metrics without shell (boot window) -> 401.
+        {
+            let mut net = LivedNet::with_auth_key(MAC, auth_key);
+            let mut resp = alloc::vec![0u8; 4096];
+            let n = net.handle_http_request(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n", 3, None, &mut resp);
+            assert!(core::str::from_utf8(&resp[..n]).unwrap().starts_with("HTTP/1.1 401"));
+        }
+
+        // 2. Unauthenticated GET /metrics and /readyz across all 4 node roles.
+        for (role, expected_metrics_unauth, expected_readyz_prefix) in role_cases {
+            let mut net = LivedNet::with_auth_key(MAC, auth_key);
+            let mut sh = crate::shell::OsShell::new();
+            sh.set_durable_provisioned(true);
+            sh.svc.set_role(role, &mut sh.audit);
+            let mut resp = alloc::vec![0u8; 10_240];
+
+            let n = net.handle_http_request(
+                b"GET /metrics HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+                5,
+                Some(&mut sh),
+                &mut resp,
+            );
+            let s = core::str::from_utf8(&resp[..n]).unwrap();
+            assert!(
+                s.starts_with(expected_metrics_unauth),
+                "role {role:?} unauth GET /metrics expected {expected_metrics_unauth}, got {s}"
+            );
+
+            let nr = net.handle_http_request(
+                b"GET /readyz HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+                5,
+                Some(&mut sh),
+                &mut resp,
+            );
+            let sr = core::str::from_utf8(&resp[..nr]).unwrap();
+            assert!(
+                sr.starts_with(expected_readyz_prefix),
+                "role {role:?} GET /readyz expected {expected_readyz_prefix}, got {sr}"
+            );
+        }
+
+        // 3. Authenticated GET /metrics returns OpenMetrics; /readyz flips 200 <-> 503;
+        //    /status & /healthz preserve legacy plain-text while supporting JSON mode.
+        let mut net = LivedNet::with_auth_key(MAC, auth_key);
+        let mut sh = crate::shell::OsShell::new();
+        sh.set_durable_provisioned(true);
+        let sid = sh.try_create_session(b"ops", b"chal-m").unwrap();
+        let req_m = alloc::format!(
+            "GET /metrics HTTP/1.1\r\nHost: cuttle\r\nX-Session-Token: {}\r\n\r\n",
+            core::str::from_utf8(&sid).unwrap()
+        );
+        let mut resp = alloc::vec![0u8; 16_384];
+        let nm = net.handle_http_request(req_m.as_bytes(), 12, Some(&mut sh), &mut resp);
+        let sm = core::str::from_utf8(&resp[..nm]).unwrap();
+        assert!(
+            sm.starts_with("HTTP/1.1 200 OK\r\n"),
+            "authenticated GET /metrics expected 200 OK, got: {:?}",
+            &sm[..sm.len().min(160)]
+        );
+        assert!(sm.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+        assert!(sm.contains("cuttle_tcp_max_slots 64\n"));
+        assert!(sm.contains("cuttle_boot_count 12\n"));
+        assert!(sm.ends_with("# EOF\n"));
+
+        // Legacy plain-text /status and /healthz unchanged.
+        let ns_plain = net.handle_http_request(
+            b"GET /status HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+            12,
+            Some(&mut sh),
+            &mut resp,
+        );
+        let sp = core::str::from_utf8(&resp[..ns_plain]).unwrap();
+        assert!(sp.contains("Content-Type: text/plain") && sp.contains("CUTTLE-STATUS boots=12"));
+
+        // Structured JSON via ?format=json and Accept: application/json.
+        let ns_q = net.handle_http_request(
+            b"GET /status?format=json HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+            12,
+            Some(&mut sh),
+            &mut resp,
+        );
+        let sq = core::str::from_utf8(&resp[..ns_q]).unwrap();
+        assert!(sq.contains("Content-Type: application/json") && sq.contains("\"boots\":12"));
+
+        let nh_a = net.handle_http_request(
+            b"GET /healthz HTTP/1.1\r\nHost: cuttle\r\nAccept: application/json\r\n\r\n",
+            12,
+            Some(&mut sh),
+            &mut resp,
+        );
+        let sha = core::str::from_utf8(&resp[..nh_a]).unwrap();
+        assert!(sha.contains("Content-Type: application/json") && sha.contains("\"status\":\"ok\""));
+
+        // Unprovisioned node returns 503 on /readyz with ready:false.
+        sh.set_durable_provisioned(false);
+        let nr_bad = net.handle_http_request(
+            b"GET /readyz HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+            12,
+            Some(&mut sh),
+            &mut resp,
+        );
+        let srb = core::str::from_utf8(&resp[..nr_bad]).unwrap();
+        assert!(srb.starts_with("HTTP/1.1 503") && srb.contains("\"ready\":false"));
+    }
+
+    #[test]
+    fn track_d_sql_url_decode_rejects_oversized_413_and_4k_reply_buffer() {
+        let auth_key = [0x88u8; 32];
+        let mut net = LivedNet::with_auth_key(MAC, auth_key);
+        let mut sh = crate::shell::OsShell::new();
+        sh.set_durable_provisioned(true);
+        let sid = sh.try_create_session(b"ops", b"chal-sql").unwrap();
+
+        // 1. Oversized percent-encoded GET /sql? query (> IPC_MAILBOX_BODY_CAP) MUST return 413, never truncate!
+        let over_len = crate::svc_runtime::IPC_MAILBOX_BODY_CAP + 16;
+        let mut over_req = alloc::vec::Vec::from(&b"GET /sql?SELECT%20"[..]);
+        for _ in 0..over_len {
+            over_req.push(b'a');
+        }
+        over_req.extend_from_slice(b" HTTP/1.1\r\nHost: cuttle\r\n\r\n");
+        let mut resp = alloc::vec![0u8; 8192];
+        let n_over = net.handle_http_request(&over_req, 1, Some(&mut sh), &mut resp);
+        let s_over = core::str::from_utf8(&resp[..n_over]).unwrap();
+        assert!(
+            s_over.starts_with("HTTP/1.1 413"),
+            "oversized URL-decoded /sql query must return 413, got: {s_over}"
+        );
+
+        // 2. Populate kv rows exceeding the legacy 384-byte stack reply cap -> both GET and POST return full reply!
+        for idx in 0..24u32 {
+            let ins = alloc::format!(
+                "INSERT INTO kv VALUES ('bigkey_{idx:02}', 'val_0123456789ab_{idx:02}', {idx})"
+            );
+            let mut out_tmp = [0u8; 128];
+            let n_ins = sh.db.exec(ins.as_bytes(), &mut out_tmp);
+            let res_str = core::str::from_utf8(&out_tmp[..n_ins]).unwrap();
+            assert!(
+                !res_str.starts_with("error:"),
+                "insert {idx} failed: {res_str}"
+            );
+        }
+        let n_get = net.handle_http_request(
+            b"GET /sql?SELECT+*+FROM+kv HTTP/1.1\r\nHost: cuttle\r\n\r\n",
+            1,
+            Some(&mut sh),
+            &mut resp,
+        );
+        let s_get = core::str::from_utf8(&resp[..n_get]).unwrap();
+        assert!(
+            s_get.starts_with("HTTP/1.1 200 OK") && s_get.len() > 600 && s_get.contains("bigkey_23"),
+            "GET /sql must use 4 KiB heap reply buffer (len={}), got tail: {:?}",
+            s_get.len(),
+            &s_get[s_get.len().saturating_sub(120)..]
+        );
+
+        let post_sql = alloc::format!(
+            "POST /sql HTTP/1.1\r\nHost: cuttle\r\nX-Session-Token: {}\r\nContent-Length: 16\r\n\r\nSELECT * FROM kv",
+            core::str::from_utf8(&sid).unwrap()
+        );
+        let n_post = net.handle_http_request(post_sql.as_bytes(), 1, Some(&mut sh), &mut resp);
+        let s_post = core::str::from_utf8(&resp[..n_post]).unwrap();
+        assert!(
+            s_post.starts_with("HTTP/1.1 200 OK") && s_post.len() > 600 && s_post.contains("bigkey_23"),
+            "POST /sql must use 4 KiB heap reply buffer (len={})",
+            s_post.len()
+        );
     }
 }
