@@ -103,6 +103,15 @@ use crate::shell::{OsShell, StatePackError, StateRestore};
 use crate::wal::crc32_ieee;
 use sha2::{Digest, Sha256};
 
+/// RAII guard that volatile-zeroizes a secret byte slice on every exit path (including `?`).
+struct ZeroizeBytesGuard<'a>(&'a mut [u8]);
+
+impl Drop for ZeroizeBytesGuard<'_> {
+    fn drop(&mut self) {
+        zeroize_secret_bytes(self.0);
+    }
+}
+
 /// Size of one device sector in bytes.
 pub const SECTOR_BYTES: usize = 512;
 /// Sectors holding the sealed shell header (`CTTLSHL1`) and its `2 KiB` journal.
@@ -1907,6 +1916,16 @@ impl ShellStore {
         sh: &mut OsShell,
         boots: u64,
     ) -> Result<Committed, PersistError> {
+        self.commit_inner(dev, sh, boots, None)
+    }
+
+    fn commit_inner<D: SectorIo>(
+        &mut self,
+        dev: &mut D,
+        sh: &mut OsShell,
+        boots: u64,
+        staged_paged_anchor: Option<crate::paged_store::PagedAnchor>,
+    ) -> Result<Committed, PersistError> {
         if self.faulted {
             return Err(PersistError::StoreFaulted);
         }
@@ -1923,70 +1942,79 @@ impl ShellStore {
         let paged_cap = self.supports_paged_for(dev);
         let max_logical = self.max_logical_for(dev);
         if paged_cap {
-            if !sh.is_paged_mode() {
+            if let Some(staged) = staged_paged_anchor {
+                // Anchor was already staged durably by `checkpoint_to_slot_zero` or `migrate_and_grow`.
+                // Write `AB_FORMAT_V3` pointing at `staged` without rolling back `self.paged` or
+                // advancing `self.durable_anchor` until `AB_FORMAT_V3` succeeds.
                 sh.set_paged_mode(true);
-                sh.mark_all_paged_dirty();
-            }
-            sh.set_paged_max_logical(max_logical);
-            if !self.durable_anchor.is_active() {
-                if self.paged.tx_lsn() != 0 {
-                    self.paged.reset();
-                }
-                sh.mark_all_paged_dirty();
-            } else if self.paged.tx_lsn() != self.durable_anchor.tx_lsn
-                || self.paged.merkle_root() != self.durable_anchor.merkle_root
-            {
-                match self
-                    .paged
-                    .recover_at_anchor(dev, &key, &self.durable_anchor)
-                {
-                    Ok(_) => sh.mark_all_paged_dirty(),
-                    Err(e) => {
-                        self.faulted |= Self::paged_err_touched_device(&e);
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                }
-            } else if sh.paged_anchor() != self.durable_anchor {
-                sh.mark_all_paged_dirty();
-            }
-
-            let need_paged_commit = !self.durable_anchor.is_active()
-                || sh.db.has_dirty_pages()
-                || sh.fs.is_dir_dirty();
-            if need_paged_commit {
-                if sh.fs.is_dir_dirty() {
-                    if let Err(e) = sh.prune_removed_vfs_pages(&mut self.paged) {
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                }
-                let sql_rows = match sh.db.sync_to_paged_store(&mut self.paged, max_logical) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                };
-                if let Err(e) = sh.sync_vfs_to_paged_store(&mut self.paged, max_logical) {
-                    sh.set_paged_anchor(self.durable_anchor);
-                    sh.mark_all_paged_dirty();
-                    return Err(Self::map_paged_commit_err(e));
-                }
-                let (uf, ub) = sh.user_file_summary();
-                self.paged.set_summary_counts(sql_rows, uf, ub);
-                match self.paged.commit_dirty(dev, &key, boots) {
-                    Ok(anchor) => sh.set_paged_anchor(anchor),
-                    Err(e) => {
-                        self.faulted |= Self::paged_err_touched_device(&e);
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                }
+                sh.set_paged_max_logical(max_logical);
+                sh.set_paged_anchor(staged);
             } else {
-                sh.set_paged_anchor(self.durable_anchor);
+                if !sh.is_paged_mode() {
+                    sh.set_paged_mode(true);
+                    sh.mark_all_paged_dirty();
+                }
+                sh.set_paged_max_logical(max_logical);
+                if !self.durable_anchor.is_active() {
+                    if self.paged.tx_lsn() != 0 {
+                        self.paged.reset();
+                    }
+                    sh.mark_all_paged_dirty();
+                } else if self.paged.tx_lsn() != self.durable_anchor.tx_lsn
+                    || self.paged.merkle_root() != self.durable_anchor.merkle_root
+                {
+                    match self
+                        .paged
+                        .recover_at_anchor(dev, &key, &self.durable_anchor)
+                    {
+                        Ok(_) => sh.mark_all_paged_dirty(),
+                        Err(e) => {
+                            self.faulted |= Self::paged_err_touched_device(&e);
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    }
+                } else if sh.paged_anchor() != self.durable_anchor {
+                    sh.mark_all_paged_dirty();
+                }
+
+                let need_paged_commit = !self.durable_anchor.is_active()
+                    || sh.db.has_dirty_pages()
+                    || sh.fs.is_dir_dirty();
+                if need_paged_commit {
+                    if sh.fs.is_dir_dirty() {
+                        if let Err(e) = sh.prune_removed_vfs_pages(&mut self.paged) {
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    }
+                    let sql_rows = match sh.db.sync_to_paged_store(&mut self.paged, max_logical) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    };
+                    if let Err(e) = sh.sync_vfs_to_paged_store(&mut self.paged, max_logical) {
+                        sh.set_paged_anchor(self.durable_anchor);
+                        sh.mark_all_paged_dirty();
+                        return Err(Self::map_paged_commit_err(e));
+                    }
+                    let (uf, ub) = sh.user_file_summary();
+                    self.paged.set_summary_counts(sql_rows, uf, ub);
+                    match self.paged.commit_dirty(dev, &key, boots) {
+                        Ok(anchor) => sh.set_paged_anchor(anchor),
+                        Err(e) => {
+                            self.faulted |= Self::paged_err_touched_device(&e);
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    }
+                } else {
+                    sh.set_paged_anchor(self.durable_anchor);
+                }
             }
         }
 
@@ -2001,7 +2029,7 @@ impl ShellStore {
             }
         };
         let plain_digests = self.image.digests();
-        if self.stored_plain == Some(plain_digests) {
+        if staged_paged_anchor.is_none() && self.stored_plain == Some(plain_digests) {
             return Ok(Committed::Unchanged);
         }
         let seq = self
@@ -2065,6 +2093,54 @@ impl ShellStore {
         self.migrate_and_grow_with_tpm::<D, crate::tpm::MemTpmTisBus>(dev, sh, boots, None)
     }
 
+    /// Commit an `AB_FORMAT_V3` record for a [`crate::paged_store::PagedAnchor`] already staged on `dev`
+    /// by `checkpoint_to_slot_zero` or `migrate_and_grow`.
+    ///
+    /// Never advances `self.durable_anchor` until `AB_FORMAT_V3` succeeds; on any error after `self.paged`
+    /// has written the staged superblock, restores `sh`'s anchor/budget to `(prev_durable, prev_max_logical)`
+    /// and marks `self.faulted = true` so subsequent commits cannot overwrite the old superblock slot.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_staged_paged_anchor<D: SectorIo, B: crate::tpm::TpmTisBus>(
+        &mut self,
+        dev: &mut D,
+        sh: &mut OsShell,
+        boots: u64,
+        tpm: Option<&mut crate::tpm::TpmTisDriver<B>>,
+        staged_anchor: crate::paged_store::PagedAnchor,
+        prev_durable: crate::paged_store::PagedAnchor,
+        prev_max_logical: usize,
+    ) -> Result<Committed, PersistError> {
+        self.stored_plain = None;
+        let res = if let Some(drv) = tpm
+            && drv.probe_did_vid().is_some()
+        {
+            let r = self.commit_anchored_with_present_tpm(
+                dev,
+                sh,
+                boots,
+                drv,
+                true,
+                0,
+                CommitAnchorReason::ExplicitSync,
+                Some(staged_anchor),
+            );
+            drv.relinquish_locality_0();
+            r
+        } else if self.tpm_anchored {
+            Err(PersistError::TpmAnchor(cuttle_contracts::TpmError::BadTag))
+        } else {
+            self.commit_inner(dev, sh, boots, Some(staged_anchor))
+        };
+        if res.is_err() {
+            sh.set_paged_anchor(prev_durable);
+            sh.set_paged_max_logical(prev_max_logical);
+            sh.mark_all_paged_dirty();
+            self.stored_plain = None;
+            self.faulted = true;
+        }
+        res
+    }
+
     /// Perform a crash-atomic online migration / volume growth of the underlying
     /// [`crate::paged_store::PagedBlockStore`] and anchor the new epoch in `AB_FORMAT_V3`,
     /// advancing hardware TPM 2.0 NV counter `0x0150_0010` when present.
@@ -2097,6 +2173,8 @@ impl ShellStore {
         if self.paged.active_layout_version() == crate::paged_store::PAGED_SB_VERSION_V1
             && self.paged.active_slot() != 0
         {
+            let prev_durable = self.durable_anchor;
+            let prev_max_logical = sh.paged_max_logical();
             let ckpt_anchor = self
                 .paged
                 .checkpoint_to_slot_zero(dev, &key, boots)
@@ -2104,18 +2182,19 @@ impl ShellStore {
                     self.faulted |= Self::paged_err_touched_device(&e);
                     Self::map_paged_commit_err(e)
                 })?;
-            sh.set_paged_anchor(ckpt_anchor);
-            self.stored_plain = None;
-            let _ = self.commit_with_tpm_reason(
+            let _ = self.commit_staged_paged_anchor(
                 dev,
                 sh,
                 boots,
                 tpm.as_deref_mut(),
-                0,
-                CommitAnchorReason::ExplicitSync,
+                ckpt_anchor,
+                prev_durable,
+                prev_max_logical,
             )?;
         }
 
+        let prev_durable = self.durable_anchor;
+        let prev_max_logical = sh.paged_max_logical();
         let new_anchor = self
             .paged
             .migrate_and_grow(dev, &key, boots)
@@ -2123,11 +2202,15 @@ impl ShellStore {
                 self.faulted |= Self::paged_err_touched_device(&e);
                 Self::map_paged_commit_err(e)
             })?;
-        sh.set_paged_anchor(new_anchor);
-        sh.set_paged_max_logical(self.max_logical_for(dev));
-        self.durable_anchor = new_anchor;
-        self.stored_plain = None;
-        self.commit_with_tpm_reason(dev, sh, boots, tpm, 0, CommitAnchorReason::ExplicitSync)
+        self.commit_staged_paged_anchor(
+            dev,
+            sh,
+            boots,
+            tpm,
+            new_anchor,
+            prev_durable,
+            prev_max_logical,
+        )
     }
 
     /// Decrypt `self.image` in place when it carries a `CTTLAE03` AEAD envelope,
@@ -2701,14 +2784,13 @@ impl ShellStore {
         &self,
         dev: &mut D,
         seal_key: &[u8; DURABLE_DIGEST_LEN],
-    ) -> Result<(Option<AbCommitHeader>, Option<AbCommitHeader>, bool), BootError> {
+    ) -> Result<(Option<AbCommitHeader>, Option<AbCommitHeader>), BootError> {
         let pair = read_commit_pair(dev, seal_key, &self.layout);
         let primary = pair
             .selected
             .filter(|h| h.format_version == AB_FORMAT_V3 && h.tpm_anchored);
-        let commit_healed = pair.needs_primary_heal || pair.needs_mirror_heal;
         if primary.is_some() {
-            return Ok((primary, primary, commit_healed));
+            return Ok((primary, primary));
         }
         let mut any = None;
         if quarantine_present(dev, self.quarantine_lba).map_err(BootError::Io)? {
@@ -2718,7 +2800,7 @@ impl ShellStore {
                 .selected
                 .filter(|h| h.format_version == AB_FORMAT_V3 && h.tpm_anchored);
         }
-        Ok((None, any, commit_healed))
+        Ok((None, any))
     }
 
     fn verify_any_slot_matches_header<D: SectorIo>(
@@ -2755,6 +2837,7 @@ impl ShellStore {
         force_write: bool,
         now_ticks: u64,
         reason: CommitAnchorReason,
+        staged_paged_anchor: Option<crate::paged_store::PagedAnchor>,
     ) -> Result<Committed, PersistError> {
         if self.faulted {
             return Err(PersistError::StoreFaulted);
@@ -2772,72 +2855,78 @@ impl ShellStore {
         let paged_cap = self.supports_paged_for(dev);
         let max_logical = self.max_logical_for(dev);
         if paged_cap {
-            if !sh.is_paged_mode() {
+            if let Some(staged) = staged_paged_anchor {
                 sh.set_paged_mode(true);
-                sh.mark_all_paged_dirty();
-            }
-            sh.set_paged_max_logical(max_logical);
-            if !self.durable_anchor.is_active() {
-                if self.paged.tx_lsn() != 0 {
-                    self.paged.reset();
-                }
-                sh.mark_all_paged_dirty();
-            } else if self.paged.tx_lsn() != self.durable_anchor.tx_lsn
-                || self.paged.merkle_root() != self.durable_anchor.merkle_root
-            {
-                match self
-                    .paged
-                    .recover_at_anchor(dev, &key, &self.durable_anchor)
-                {
-                    Ok(_) => sh.mark_all_paged_dirty(),
-                    Err(e) => {
-                        self.total_io_faults = self.total_io_faults.saturating_add(1);
-                        self.faulted |= Self::paged_err_touched_device(&e);
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                }
-            } else if sh.paged_anchor() != self.durable_anchor {
-                sh.mark_all_paged_dirty();
-            }
-
-            let need_paged_commit = !self.durable_anchor.is_active()
-                || sh.db.has_dirty_pages()
-                || sh.fs.is_dir_dirty();
-            if need_paged_commit {
-                if sh.fs.is_dir_dirty() {
-                    if let Err(e) = sh.prune_removed_vfs_pages(&mut self.paged) {
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                }
-                let sql_rows = match sh.db.sync_to_paged_store(&mut self.paged, max_logical) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                };
-                if let Err(e) = sh.sync_vfs_to_paged_store(&mut self.paged, max_logical) {
-                    sh.set_paged_anchor(self.durable_anchor);
-                    sh.mark_all_paged_dirty();
-                    return Err(Self::map_paged_commit_err(e));
-                }
-                let (uf, ub) = sh.user_file_summary();
-                self.paged.set_summary_counts(sql_rows, uf, ub);
-                match self.paged.commit_dirty(dev, &key, boots) {
-                    Ok(anchor) => sh.set_paged_anchor(anchor),
-                    Err(e) => {
-                        self.total_io_faults = self.total_io_faults.saturating_add(1);
-                        self.faulted |= Self::paged_err_touched_device(&e);
-                        sh.set_paged_anchor(self.durable_anchor);
-                        sh.mark_all_paged_dirty();
-                        return Err(Self::map_paged_commit_err(e));
-                    }
-                }
+                sh.set_paged_max_logical(max_logical);
+                sh.set_paged_anchor(staged);
             } else {
-                sh.set_paged_anchor(self.durable_anchor);
+                if !sh.is_paged_mode() {
+                    sh.set_paged_mode(true);
+                    sh.mark_all_paged_dirty();
+                }
+                sh.set_paged_max_logical(max_logical);
+                if !self.durable_anchor.is_active() {
+                    if self.paged.tx_lsn() != 0 {
+                        self.paged.reset();
+                    }
+                    sh.mark_all_paged_dirty();
+                } else if self.paged.tx_lsn() != self.durable_anchor.tx_lsn
+                    || self.paged.merkle_root() != self.durable_anchor.merkle_root
+                {
+                    match self
+                        .paged
+                        .recover_at_anchor(dev, &key, &self.durable_anchor)
+                    {
+                        Ok(_) => sh.mark_all_paged_dirty(),
+                        Err(e) => {
+                            self.total_io_faults = self.total_io_faults.saturating_add(1);
+                            self.faulted |= Self::paged_err_touched_device(&e);
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    }
+                } else if sh.paged_anchor() != self.durable_anchor {
+                    sh.mark_all_paged_dirty();
+                }
+
+                let need_paged_commit = !self.durable_anchor.is_active()
+                    || sh.db.has_dirty_pages()
+                    || sh.fs.is_dir_dirty();
+                if need_paged_commit {
+                    if sh.fs.is_dir_dirty() {
+                        if let Err(e) = sh.prune_removed_vfs_pages(&mut self.paged) {
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    }
+                    let sql_rows = match sh.db.sync_to_paged_store(&mut self.paged, max_logical) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    };
+                    if let Err(e) = sh.sync_vfs_to_paged_store(&mut self.paged, max_logical) {
+                        sh.set_paged_anchor(self.durable_anchor);
+                        sh.mark_all_paged_dirty();
+                        return Err(Self::map_paged_commit_err(e));
+                    }
+                    let (uf, ub) = sh.user_file_summary();
+                    self.paged.set_summary_counts(sql_rows, uf, ub);
+                    match self.paged.commit_dirty(dev, &key, boots) {
+                        Ok(anchor) => sh.set_paged_anchor(anchor),
+                        Err(e) => {
+                            self.total_io_faults = self.total_io_faults.saturating_add(1);
+                            self.faulted |= Self::paged_err_touched_device(&e);
+                            sh.set_paged_anchor(self.durable_anchor);
+                            sh.mark_all_paged_dirty();
+                            return Err(Self::map_paged_commit_err(e));
+                        }
+                    }
+                } else {
+                    sh.set_paged_anchor(self.durable_anchor);
+                }
             }
         }
 
@@ -2932,7 +3021,8 @@ impl ShellStore {
         };
 
         let retries_before = drv.retry_count();
-        let mut ctr_auth = crate::tpm::derive_tpm_nv_counter_auth(&key);
+        let mut ctr_auth_buf = crate::tpm::derive_tpm_nv_counter_auth(&key);
+        let ctr_auth = ZeroizeBytesGuard(&mut ctr_auth_buf);
 
         let (in_flight, new_tpm_ctr, new_delta, did_increment) = if !should_advance_tpm {
             // Bounded hash-chained commit (Claude High 2): pin to `self.tpm_nv_counter` without
@@ -2948,7 +3038,6 @@ impl ShellStore {
                 chain_prev_sha,
             );
             if let Err(e) = write_in_flight_commit_record(dev, &key, &self.layout, &hdr) {
-                zeroize_secret_bytes(&mut ctr_auth);
                 self.stored_plain = None;
                 self.total_io_faults = self.total_io_faults.saturating_add(1);
                 self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
@@ -2966,12 +3055,10 @@ impl ShellStore {
             let next_ctr = match self.tpm_nv_counter.checked_add(1) {
                 Some(c) => c,
                 None => {
-                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(PersistError::Commit(CommitError::BadLayout));
                 }
             };
             if let Err(e) = drv.ensure_started() {
-                zeroize_secret_bytes(&mut ctr_auth);
                 self.tpm_retries = self
                     .tpm_retries
                     .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -2993,7 +3080,6 @@ impl ShellStore {
                 chain_prev_sha,
             );
             if let Err(e) = write_in_flight_commit_record(dev, &key, &self.layout, &hdr) {
-                zeroize_secret_bytes(&mut ctr_auth);
                 self.stored_plain = None;
                 self.total_io_faults = self.total_io_faults.saturating_add(1);
                 self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
@@ -3004,14 +3090,13 @@ impl ShellStore {
                 return Err(PersistError::Commit(e));
             }
             let auth_slice: &[u8] = if self.tpm_counter_auth_hardened {
-                &ctr_auth
+                ctr_auth.0
             } else {
                 &[]
             };
             if let Err(e) =
                 drv.nv_increment_only(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR, auth_slice)
             {
-                zeroize_secret_bytes(&mut ctr_auth);
                 self.tpm_retries = self
                     .tpm_retries
                     .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -3030,7 +3115,6 @@ impl ShellStore {
             // (`counter_high_water`) is unknown until the first increment, so define (with hardened
             // `TPMA_NV_AUTHWRITE` when absent) and increment+read first, then write `IN_FLIGHT`.
             if let Err(e) = drv.ensure_started() {
-                zeroize_secret_bytes(&mut ctr_auth);
                 self.tpm_retries = self
                     .tpm_retries
                     .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -3047,9 +3131,8 @@ impl ShellStore {
                 Ok(info) if info.probe == crate::tpm::TpmCounterProbe::Undefined => {
                     if let Err(e) = drv.nv_define_counter_with_auth(
                         crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
-                        &ctr_auth,
+                        ctr_auth.0,
                     ) {
-                        zeroize_secret_bytes(&mut ctr_auth);
                         self.tpm_retries = self
                             .tpm_retries
                             .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -3064,7 +3147,6 @@ impl ShellStore {
                 }
                 Ok(info) => info.auth_hardened,
                 Err(e) => {
-                    zeroize_secret_bytes(&mut ctr_auth);
                     self.tpm_retries = self
                         .tpm_retries
                         .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -3077,13 +3159,12 @@ impl ShellStore {
                 }
             };
             self.tpm_counter_auth_hardened = auth_hardened;
-            let auth_slice: &[u8] = if auth_hardened { &ctr_auth } else { &[] };
+            let auth_slice: &[u8] = if auth_hardened { ctr_auth.0 } else { &[] };
             let learned_ctr = match drv
                 .nv_increment_and_read(crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR, auth_slice)
             {
                 Ok(c) => c,
                 Err(e) => {
-                    zeroize_secret_bytes(&mut ctr_auth);
                     self.tpm_retries = self
                         .tpm_retries
                         .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -3106,7 +3187,6 @@ impl ShellStore {
                 chain_prev_sha,
             );
             if let Err(e) = write_in_flight_commit_record(dev, &key, &self.layout, &hdr) {
-                zeroize_secret_bytes(&mut ctr_auth);
                 self.stored_plain = None;
                 self.total_io_faults = self.total_io_faults.saturating_add(1);
                 self.faulted |= matches!(e, CommitError::Io { .. } | CommitError::Verify { .. });
@@ -3118,7 +3198,7 @@ impl ShellStore {
             }
             (hdr, learned_ctr, 0u16, true)
         };
-        zeroize_secret_bytes(&mut ctr_auth);
+        drop(ctr_auth);
         self.tpm_retries = self
             .tpm_retries
             .saturating_add(drv.retry_count().saturating_sub(retries_before));
@@ -3181,7 +3261,6 @@ impl ShellStore {
         reanchor_token: Option<&[u8; TPM_REANCHOR_TOKEN_LEN]>,
         primary_anchored: Option<AbCommitHeader>,
         any_anchored: Option<AbCommitHeader>,
-        commit_healed: bool,
     ) -> Result<BootReport, BootError> {
         let retries_before = drv.retry_count();
         drv.ensure_started()
@@ -3193,9 +3272,10 @@ impl ShellStore {
             .tpm_retries
             .saturating_add(drv.retry_count().saturating_sub(retries_before));
         let probe = probe_info.probe;
-        let mut ctr_auth = crate::tpm::derive_tpm_nv_counter_auth(&keys.seal);
+        let mut ctr_auth_buf = crate::tpm::derive_tpm_nv_counter_auth(&keys.seal);
+        let ctr_auth = ZeroizeBytesGuard(&mut ctr_auth_buf);
 
-        let result = match (probe, reanchor_token) {
+        match (probe, reanchor_token) {
             (
                 crate::tpm::TpmCounterProbe::Undefined | crate::tpm::TpmCounterProbe::Unwritten,
                 Some(tok),
@@ -3206,7 +3286,7 @@ impl ShellStore {
                     if probe == crate::tpm::TpmCounterProbe::Undefined {
                         drv.nv_define_counter_with_auth(
                             crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
-                            &ctr_auth,
+                            ctr_auth.0,
                         )
                         .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
                         self.tpm_counter_auth_hardened = true;
@@ -3224,6 +3304,7 @@ impl ShellStore {
                         true,
                         0,
                         CommitAnchorReason::SecurityCritical,
+                        None,
                     )
                     .map_err(BootError::Persist)?;
                     Ok(report)
@@ -3244,7 +3325,7 @@ impl ShellStore {
                     if probe == crate::tpm::TpmCounterProbe::Undefined {
                         drv.nv_define_counter_with_auth(
                             crate::tpm::TPM_NV_INDEX_ROLLBACK_CTR,
-                            &ctr_auth,
+                            ctr_auth.0,
                         )
                         .map_err(|e| BootError::TpmAnchor(TpmBootFault::TpmDeviceError(e)))?;
                         self.tpm_counter_auth_hardened = true;
@@ -3263,6 +3344,7 @@ impl ShellStore {
                             true,
                             0,
                             CommitAnchorReason::Boot,
+                            None,
                         )
                         .map_err(BootError::Persist)?;
                     }
@@ -3285,6 +3367,7 @@ impl ShellStore {
                         true,
                         0,
                         CommitAnchorReason::SecurityCritical,
+                        None,
                     )
                     .map_err(BootError::Persist)?;
                     Ok(report)
@@ -3295,7 +3378,6 @@ impl ShellStore {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
-                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::TpmAnchor(
                         TpmBootFault::CounterMissingOrUnanchored { tpm_counter: c_tpm },
                     ));
@@ -3306,7 +3388,6 @@ impl ShellStore {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
-                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::Rollback {
                         found: hdr.tpm_nv_counter,
                         min_expected: c_tpm,
@@ -3325,7 +3406,6 @@ impl ShellStore {
                     self.paged.reset();
                     self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                     reset_shell(sh, keys, counter_boots);
-                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::TpmAnchor(TpmBootFault::DiskAheadOfTpm {
                         disk_counter: hdr.tpm_nv_counter,
                         tpm_counter: c_tpm,
@@ -3351,11 +3431,10 @@ impl ShellStore {
                         self.paged.reset();
                         self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                         reset_shell(sh, keys, counter_boots);
-                        zeroize_secret_bytes(&mut ctr_auth);
                         return Err(BootError::Io(IoFault::DeviceError));
                     }
                     let auth_slice: &[u8] = if probe_info.auth_hardened {
-                        &ctr_auth
+                        ctr_auth.0
                     } else {
                         &[]
                     };
@@ -3390,7 +3469,6 @@ impl ShellStore {
                             self.paged.reset();
                             self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                             reset_shell(sh, keys, counter_boots);
-                            zeroize_secret_bytes(&mut ctr_auth);
                             return Err(BootError::Io(IoFault::DeviceError));
                         }
                         Err(e) => {
@@ -3399,7 +3477,6 @@ impl ShellStore {
                                 self.durable_anchor = crate::paged_store::PagedAnchor::zero();
                                 reset_shell(sh, keys, counter_boots);
                             }
-                            zeroize_secret_bytes(&mut ctr_auth);
                             return Err(e);
                         }
                     };
@@ -3414,7 +3491,6 @@ impl ShellStore {
                         sh.set_paged_max_logical(max_logical);
                         sh.mark_all_paged_dirty();
                     }
-                    zeroize_secret_bytes(&mut ctr_auth);
                     return Err(BootError::Rollback {
                         found: hdr.commit_seq,
                         min_expected: self.min_commit_seq,
@@ -3425,16 +3501,11 @@ impl ShellStore {
                         recovery.source,
                         RecoverySource::ShadowHeal | RecoverySource::JournalReplay
                     )
+                    && let Some(fault) = recovery.repair_fault
                 {
-                    if let Some(fault) = recovery.repair_fault {
-                        zeroize_secret_bytes(&mut ctr_auth);
-                        return Err(BootError::Io(fault));
-                    }
+                    return Err(BootError::Io(fault));
                 }
 
-                if commit_healed && recovery.repair_fault.is_none() {
-                    self.commit_mirror_heals = self.commit_mirror_heals.saturating_add(1);
-                }
                 self.commit_seq = hdr.commit_seq;
                 if self.commit_seq > self.min_commit_seq {
                     self.min_commit_seq = self.commit_seq;
@@ -3463,9 +3534,7 @@ impl ShellStore {
                     boots,
                 })
             }
-        };
-        zeroize_secret_bytes(&mut ctr_auth);
-        result
+        }
     }
 
     /// Boot the store while enforcing hardware TPM 2.0 NV monotonic anti-rollback anchoring (`0x0150_0010`).
@@ -3484,7 +3553,7 @@ impl ShellStore {
         if !quarantine_fits(&self.layout, self.quarantine_lba, dev.capacity_sectors()) {
             return Err(BootError::BadLayout);
         }
-        let (primary_anchored, any_anchored, commit_healed) =
+        let (primary_anchored, any_anchored) =
             self.peek_anchored_commit_headers(dev, &keys.seal)?;
 
         if let Some(drv) = tpm
@@ -3499,7 +3568,6 @@ impl ShellStore {
                 reanchor_token,
                 primary_anchored,
                 any_anchored,
-                commit_healed,
             );
             drv.relinquish_locality_0();
             return res;
@@ -3510,11 +3578,7 @@ impl ShellStore {
             reset_shell(sh, keys, counter_boots);
             return Err(BootError::TpmAnchor(TpmBootFault::AnchoredDiskMissingTpm));
         }
-        let rep = self.boot(dev, sh, keys, counter_boots)?;
-        if commit_healed {
-            self.commit_mirror_heals = self.commit_mirror_heals.saturating_add(1);
-        }
-        Ok(rep)
+        self.boot(dev, sh, keys, counter_boots)
     }
 
     /// Commit `sh` to `dev` honoring [`TpmAnchorPolicy`] and `reason` (Claude High 2).
@@ -3538,6 +3602,7 @@ impl ShellStore {
                 false,
                 now_ticks,
                 reason,
+                None,
             );
             drv.relinquish_locality_0();
             return res;
@@ -8047,7 +8112,7 @@ mod node_tests {
                 disk.peek(AHCI_STATE_LAYOUT.commit_mirror_lba),
                 "bad commit sector {bad_lba} was not self-healed"
             );
-            assert!(st.telemetry(DISK_SECTORS as u64).commit_mirror_heals >= 1);
+            assert_eq!(st.telemetry(DISK_SECTORS as u64).commit_mirror_heals, 1);
         }
 
         // 2. TPM-anchored node: corrupt OR make unreadable primary OR mirror commit sector ->
@@ -8097,7 +8162,7 @@ mod node_tests {
                 disk.peek(AHCI_STATE_LAYOUT.commit_lba),
                 disk.peek(AHCI_STATE_LAYOUT.commit_mirror_lba)
             );
-            assert!(st2.telemetry(4096).commit_mirror_heals >= 1);
+            assert_eq!(st2.telemetry(4096).commit_mirror_heals, 1);
         }
     }
 
@@ -8184,6 +8249,158 @@ mod node_tests {
         assert_eq!(generation(&mut sh4), "grow-gen1");
         assert_eq!(sql(&mut sh4, "SELECT COUNT(*) FROM ledger"), "count\n64\n");
         assert_eq!(st4.paged_store().active_layout_version(), 3);
+    }
+
+    #[test]
+    fn verifier_regression_migrate_and_grow_fault_safety_and_v1_slot1_checkpoint() {
+        use crate::tpm::{
+            MemTpmTisBus, TpmTisBus, TpmTisDriver, TPM_DEFAULT_DID_VID, TPM_DID_VID_0,
+        };
+        use cuttle_contracts::TPM_SU_CLEAR;
+
+        // Faulty TPM bus that reports DID_VID present (`probe_did_vid().is_some()`) so
+        // `commit_staged_paged_anchor` enters `commit_anchored_with_present_tpm`, then fails
+        // on `ensure_started()` before writing `AB_FORMAT_V3`.
+        struct FaultyAfterProbeTisBus;
+        impl TpmTisBus for FaultyAfterProbeTisBus {
+            fn read_u8(&mut self, offset: usize) -> u8 {
+                if (TPM_DID_VID_0..TPM_DID_VID_0 + 4).contains(&offset) {
+                    TPM_DEFAULT_DID_VID.to_le_bytes()[offset - TPM_DID_VID_0]
+                } else {
+                    0
+                }
+            }
+            fn write_u8(&mut self, _offset: usize, _val: u8) {}
+        }
+
+        // Part A (Finding 1a): TPM failure on `AB_FORMAT_V3` step after `paged.migrate_and_grow`
+        // MUST preserve `durable_anchor`, restore `sh.paged_anchor()` / `sh.paged_max_logical()`,
+        // set `faulted = true`, block follow-up commits with `StoreFaulted`, and leave the old
+        // `v1` anchor 100% recoverable on reboot.
+        let mut tpm = TpmTisDriver::new(MemTpmTisBus::new());
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut disk_4m = MemDisk::new(8_192);
+        let mut st = store();
+        let mut sh = Box::new(OsShell::empty());
+        st.boot_with_tpm(&mut disk_4m, &mut sh, &keys(), 1, Some(&mut tpm), None)
+            .unwrap();
+        apply_generation(&mut sh, "v1-fault-guard");
+        st.commit_with_tpm(&mut disk_4m, &mut sh, 1, Some(&mut tpm))
+            .unwrap();
+        assert_eq!(st.paged_store().active_layout_version(), 1);
+        assert_eq!(st.paged_store().active_slot(), 0);
+        let v1_anchor = sh.paged_anchor();
+
+        let mut disk_12m = MemDisk::new(24_576);
+        for l in 0..8_192u64 {
+            let sec = disk_4m.peek(l);
+            disk_12m.poke(l, |d| *d = sec);
+        }
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st_live = store();
+        let mut sh_live = Box::new(OsShell::empty());
+        st_live
+            .boot_with_tpm(&mut disk_12m, &mut sh_live, &keys(), 2, Some(&mut tpm), None)
+            .unwrap();
+        let v1_live_anchor = st_live.durable_anchor;
+        assert_eq!(v1_live_anchor.tx_lsn, v1_anchor.tx_lsn);
+        assert_eq!(v1_live_anchor.merkle_root, v1_anchor.merkle_root);
+        assert_eq!(sh_live.paged_anchor(), v1_live_anchor);
+        assert_eq!(sh_live.paged_max_logical(), 256);
+
+        let mut faulty_tpm = TpmTisDriver::new(FaultyAfterProbeTisBus);
+        let mig_err = st_live
+            .migrate_and_grow_with_tpm(&mut disk_12m, &mut sh_live, 2, Some(&mut faulty_tpm))
+            .expect_err("faulty TPM during AB_FORMAT_V3 anchor step must fail");
+        assert!(matches!(mig_err, PersistError::TpmAnchor(_)), "{mig_err:?}");
+        assert!(
+            st_live.is_faulted(),
+            "store must be faulted after staged migration failed to anchor in AB_FORMAT_V3"
+        );
+        assert_eq!(st_live.durable_anchor, v1_live_anchor);
+        assert_eq!(sh_live.paged_anchor(), v1_live_anchor);
+        assert_eq!(sh_live.paged_max_logical(), 256);
+
+        // Any subsequent commit MUST be refused with `StoreFaulted` without touching the disk!
+        let ops_before = disk_12m.ops;
+        apply_generation(&mut sh_live, "must-not-overwrite");
+        assert_eq!(
+            st_live.commit_with_tpm(&mut disk_12m, &mut sh_live, 2, Some(&mut tpm)),
+            Err(PersistError::StoreFaulted)
+        );
+        assert_eq!(disk_12m.ops, ops_before);
+
+        // Reboot with healthy TPM recovers exact `v1` state (`v1-fault-guard`) intact!
+        disk_12m.reboot();
+        tpm.startup(TPM_SU_CLEAR).unwrap();
+        let mut st_rec = store();
+        let mut sh_rec = Box::new(OsShell::empty());
+        st_rec
+            .boot_with_tpm(&mut disk_12m, &mut sh_rec, &keys(), 3, Some(&mut tpm), None)
+            .expect("reboot after aborted migration anchor must recover v1 intact");
+        assert_eq!(generation(&mut sh_rec), "v1-fault-guard");
+        assert_eq!(st_rec.paged_store().active_layout_version(), 1);
+        assert_eq!(st_rec.durable_anchor, v1_live_anchor);
+        assert_eq!(sh_rec.paged_anchor(), v1_live_anchor);
+
+        // Part B (Finding 1b): `ShellStore::migrate_and_grow_with_tpm` starting from `v1`
+        // `active_slot == 1` (`SB_B`) must checkpoint to Slot 0 cleanly (`tx_lsn + 1`) and
+        // migrate to `v2` (`tx_lsn + 2`) with ZERO rollback or wasted LSN!
+        let mut tpm_b = TpmTisDriver::new(MemTpmTisBus::new());
+        tpm_b.startup(TPM_SU_CLEAR).unwrap();
+        let mut disk_b4 = MemDisk::new(8_192);
+        let mut st_b = store();
+        let mut sh_b = Box::new(OsShell::empty());
+        st_b.boot_with_tpm(&mut disk_b4, &mut sh_b, &keys(), 1, Some(&mut tpm_b), None)
+            .unwrap();
+        apply_generation(&mut sh_b, "slot0-lsn1");
+        st_b.commit_with_tpm(&mut disk_b4, &mut sh_b, 1, Some(&mut tpm_b))
+            .unwrap();
+        assert_eq!(st_b.paged_store().active_slot(), 0);
+        assert_eq!(st_b.paged_store().tx_lsn(), 1);
+        apply_generation(&mut sh_b, "slot1-lsn2");
+        st_b.commit_with_tpm(&mut disk_b4, &mut sh_b, 1, Some(&mut tpm_b))
+            .unwrap();
+        assert_eq!(st_b.paged_store().active_slot(), 1);
+        assert_eq!(st_b.paged_store().tx_lsn(), 2);
+
+        let mut disk_b12 = MemDisk::new(24_576);
+        for l in 0..8_192u64 {
+            let sec = disk_b4.peek(l);
+            disk_b12.poke(l, |d| *d = sec);
+        }
+        tpm_b.startup(TPM_SU_CLEAR).unwrap();
+        let mut st_b2 = store();
+        let mut sh_b2 = Box::new(OsShell::empty());
+        st_b2
+            .boot_with_tpm(&mut disk_b12, &mut sh_b2, &keys(), 2, Some(&mut tpm_b), None)
+            .unwrap();
+        assert_eq!(st_b2.paged_store().active_layout_version(), 1);
+        assert_eq!(st_b2.paged_store().active_slot(), 1);
+        assert_eq!(st_b2.paged_store().tx_lsn(), 2);
+
+        let mig_b = st_b2
+            .migrate_and_grow_with_tpm(&mut disk_b12, &mut sh_b2, 2, Some(&mut tpm_b))
+            .expect("v1 slot-1 -> v2 migration must succeed without rollback");
+        assert!(matches!(mig_b, Committed::Written { .. }), "{mig_b:?}");
+        assert_eq!(st_b2.paged_store().active_layout_version(), 2);
+        assert_eq!(
+            st_b2.paged_store().tx_lsn(),
+            4,
+            "expected exact +2 LSN (lsn=3 slot-0 checkpoint, lsn=4 v2 migration; no rollback waste)"
+        );
+        assert_eq!(sh_b2.paged_max_logical(), 1024);
+
+        disk_b12.reboot();
+        tpm_b.startup(TPM_SU_CLEAR).unwrap();
+        let mut st_b3 = store();
+        let mut sh_b3 = Box::new(OsShell::empty());
+        st_b3
+            .boot_with_tpm(&mut disk_b12, &mut sh_b3, &keys(), 3, Some(&mut tpm_b), None)
+            .expect("reboot after v1 slot-1 -> v2 migration");
+        assert_eq!(generation(&mut sh_b3), "slot1-lsn2");
+        assert_eq!(st_b3.paged_store().active_layout_version(), 2);
+        assert_eq!(st_b3.paged_store().tx_lsn(), 4);
     }
 
     #[test]

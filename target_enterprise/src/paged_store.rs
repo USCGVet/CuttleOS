@@ -685,7 +685,8 @@ pub fn build_dir_merkle_proof(
     logical_id: u16,
 ) -> Option<PageMerkleProof> {
     let n = entries.len();
-    if n < PAGED_MAX_LOGICAL_PAGES || n > PAGED_V3_MAX_LOGICAL_PAGES || !n.is_power_of_two() {
+    if !(PAGED_MAX_LOGICAL_PAGES..=PAGED_V3_MAX_LOGICAL_PAGES).contains(&n) || !n.is_power_of_two()
+    {
         return None;
     }
     let idx0 = logical_id as usize;
@@ -1113,7 +1114,7 @@ fn decode_dir_sectors(
         return None;
     }
     let mut entries = alloc::vec![PageDirEntry::empty(); layout.dir_slots];
-    let bitmap_words = (layout.max_phys_cap + 63) / 64;
+    let bitmap_words = layout.max_phys_cap.div_ceil(64);
     let mut seen_phys = alloc::vec![0u64; bitmap_words];
     let mut i = 0usize;
     while i < layout.dir_slots {
