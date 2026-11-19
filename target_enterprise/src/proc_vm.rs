@@ -1387,7 +1387,9 @@ impl ProcessTable {
         // 1. Standard Cuttle contract syscalls (`0..SYS_MAX`), gated via `CapProof` in `dispatch_syscall`.
         //    Save and restore `RUNTIME_CAP_TABLE[cap_task_slot]` on every exit path!
         if nr < SYS_MAX {
-            let prev_cap = crate::syscall::get_task_cap_mask(cap_task_slot).unwrap_or(u64::MAX);
+            // `cap_task_slot` is always in range, so the read cannot fail. If it
+            // ever could, the value put back must be "no capabilities", not all.
+            let prev_cap = crate::syscall::get_task_cap_mask(cap_task_slot).unwrap_or(0);
             let _ = crate::syscall::set_task_cap_mask(cap_task_slot, cap_mask);
             let outcome = self.handle_std_syscall(
                 slot,

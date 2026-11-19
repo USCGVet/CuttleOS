@@ -2632,9 +2632,19 @@ impl ShellStore {
                 let paged_cap = self.supports_paged_for(dev);
                 let max_logical = self.max_logical_for(dev);
 
+                // Recovery closes an interrupted commit by rewriting its record
+                // as QUIESCENT. The record it reports then differs from the one
+                // peeked above in `state` and in nothing else, and it is the
+                // same commit: the one this boot just checked against the TPM.
+                let same_commit = |found: Option<AbCommitHeader>| {
+                    found.map(|c| AbCommitHeader {
+                        state: hdr.state,
+                        ..c
+                    }) == Some(hdr)
+                };
                 let (recovery, restore, boots) =
                     match self.recover_and_load(dev, &layout, sh, keys, counter_boots) {
-                        Ok(Some((rec, res, b))) if rec.commit == Some(hdr) => (rec, res, b),
+                        Ok(Some((rec, res, b))) if same_commit(rec.commit) => (rec, res, b),
                         Ok(_) => {
                             self.paged.reset();
                             self.durable_anchor = crate::paged_store::PagedAnchor::zero();
@@ -2984,29 +2994,63 @@ fn slot_buf_verify_aead(
     wal_ok & fs_ok & sql_ok
 }
 
+/// What a read-only look at one store layout (its commit record and both
+/// slots) found.
+struct LayoutInspection {
+    /// A slot authenticated under the seal key.
+    authenticated: bool,
+    /// Some sector that could be read holds data.
+    any_nonzero: bool,
+    /// The first read the device refused, if any.
+    read_fault: Option<IoFault>,
+}
+
+/// Look at one store layout without writing to it.
+///
+/// A sector the device cannot read is damage like any other. The store keeps
+/// two copies of the state so that one can vouch when the other is damaged,
+/// and [`ShellStore::boot`] then repairs the damaged one. The same has to hold
+/// here: a read the device refuses is recorded and the other copy is still
+/// tried, or a disk that boot would have healed is refused before boot sees it.
 fn inspect_layout_readonly<D: SectorIo>(
     dev: &mut D,
     seal_key: &[u8; DURABLE_DIGEST_LEN],
     layout: &StoreLayout,
     scratch: &mut [[u8; SECTOR_BYTES]],
-) -> Result<(bool, bool), IoFault> {
-    let mut any_nonzero = false;
+) -> LayoutInspection {
+    let mut found = LayoutInspection {
+        authenticated: false,
+        any_nonzero: false,
+        read_fault: None,
+    };
     let mut commit_sec = [0u8; SECTOR_BYTES];
-    dev.read_sector(layout.commit_lba, &mut commit_sec)?;
-    any_nonzero |= sector_has_nonzero(&commit_sec);
-    let hdr = if is_seal_key_set(seal_key) {
-        verify_ab_commit_sector(seal_key, &commit_sec)
-            .filter(|h| h.format_version == AB_FORMAT_V2 || h.format_version == AB_FORMAT_V3)
-    } else {
-        None
+    let hdr = match dev.read_sector(layout.commit_lba, &mut commit_sec) {
+        Ok(()) => {
+            found.any_nonzero |= sector_has_nonzero(&commit_sec);
+            if is_seal_key_set(seal_key) {
+                verify_ab_commit_sector(seal_key, &commit_sec).filter(|h| {
+                    h.format_version == AB_FORMAT_V2 || h.format_version == AB_FORMAT_V3
+                })
+            } else {
+                None
+            }
+        }
+        Err(fault) => {
+            found.read_fault = Some(fault);
+            None
+        }
     };
 
     let mut authenticated = false;
     for base in [layout.primary_lba, layout.shadow_lba] {
-        dev.read_sectors(base, scratch)?;
+        if let Err(fault) = dev.read_sectors(base, scratch) {
+            found.read_fault.get_or_insert(fault);
+            zeroize_secret_bytes(scratch.as_flattened_mut());
+            continue;
+        }
         let mut s = 0usize;
         while s < scratch.len() {
-            any_nonzero |= sector_has_nonzero(&scratch[s]);
+            found.any_nonzero |= sector_has_nonzero(&scratch[s]);
             s += 1;
         }
         if authenticated {
@@ -3038,7 +3082,8 @@ fn inspect_layout_readonly<D: SectorIo>(
         }
         zeroize_secret_bytes(scratch.as_flattened_mut());
     }
-    Ok((authenticated, any_nonzero))
+    found.authenticated = authenticated;
+    found
 }
 
 fn classify_candidate_disk<D: SectorIo>(
@@ -3051,11 +3096,18 @@ fn classify_candidate_disk<D: SectorIo>(
         return Err(IoFault::OutOfRange);
     }
     let mut scratch = alloc::vec![[0u8; SECTOR_BYTES]; STATE_IMAGE_SECTORS];
-    let (main_auth, mut any_nonzero) =
-        inspect_layout_readonly(dev, seal_key, layout, &mut scratch)?;
-    if main_auth {
+    let main = inspect_layout_readonly(dev, seal_key, layout, &mut scratch);
+    if main.authenticated {
+        // One copy vouches for this disk. If the other could not be read,
+        // boot repairs it from this one.
         return Ok(CandidateDiskClass::Authenticated);
     }
+    // Nothing on this disk vouched for it and part of it could not be read, so
+    // it can be called neither blank nor foreign.
+    if let Some(fault) = main.read_fault {
+        return Err(fault);
+    }
+    let mut any_nonzero = main.any_nonzero;
 
     let q_marker_lba = checked_quarantine_marker_lba(quarantine_lba, dev.capacity_sectors())?;
     let mut q_marker = [0u8; SECTOR_BYTES];
@@ -3064,10 +3116,13 @@ fn classify_candidate_disk<D: SectorIo>(
     if quarantine_marker(&q_marker) {
         any_nonzero = true;
         let q_layout = quarantine_layout(quarantine_lba);
-        let (q_auth, q_nz) = inspect_layout_readonly(dev, seal_key, &q_layout, &mut scratch)?;
-        any_nonzero |= q_nz;
-        if q_auth {
+        let quarantined = inspect_layout_readonly(dev, seal_key, &q_layout, &mut scratch);
+        any_nonzero |= quarantined.any_nonzero;
+        if quarantined.authenticated {
             return Ok(CandidateDiskClass::Authenticated);
+        }
+        if let Some(fault) = quarantined.read_fault {
+            return Err(fault);
         }
     }
 
@@ -3205,6 +3260,17 @@ pub fn select_state_backend<A: SectorIo, N: SectorIo, V: SectorIo>(
             });
         }
     };
+
+    // One disk attached: there is nothing to choose between. Every decision
+    // about that disk (repair a slot from its other copy, reject it, halt)
+    // belongs to `ShellStore::boot`, which holds the recovery rules. Reading
+    // the whole store here first would only add a way to refuse the disk.
+    match (opt_a.is_some(), opt_n.is_some(), opt_v.is_some()) {
+        (true, false, false) => return Ok((StateBackendKind::Ahci, opt_a, None, None)),
+        (false, true, false) => return Ok((StateBackendKind::Nvme, None, opt_n, None)),
+        (false, false, true) => return Ok((StateBackendKind::Virtio, None, None, opt_v)),
+        _ => {}
+    }
 
     let mut ready = [(StateBackendKind::Ahci, CandidateDiskClass::Blank); 3];
     let mut ready_len = 0usize;
@@ -6069,6 +6135,97 @@ mod node_tests {
         }
     }
 
+    /// Power is lost at every device operation of a commit on a TPM-anchored
+    /// node. The next boot must come up holding the previous state or the new
+    /// one, whole. In particular it must not refuse a disk on the boot that
+    /// has just finished rolling the interrupted commit forward.
+    #[test]
+    fn a_power_cut_anywhere_in_a_tpm_anchored_commit_is_recovered_by_the_next_boot() {
+        use crate::tpm::{MemTpmTisBus, TpmTisDriver};
+        use cuttle_contracts::TPM_SU_CLEAR;
+
+        // An anchored node holding generation "one", about to commit "two".
+        let prepared = || {
+            let mut tpm = TpmTisDriver::new(MemTpmTisBus::new());
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut disk = MemDisk::new(4096);
+            let mut st = store();
+            let mut sh = Box::new(OsShell::empty());
+            st.boot_with_tpm(&mut disk, &mut sh, &keys(), 1, Some(&mut tpm), None)
+                .expect("fresh boot");
+            apply_generation(&mut sh, "one");
+            assert!(matches!(
+                st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                    .expect("commit one"),
+                Committed::Written { commit, .. } if commit.tpm_anchored
+            ));
+            apply_generation(&mut sh, "two");
+            disk.ops = 0;
+            (tpm, disk, st, sh)
+        };
+
+        let (mut tpm, mut dry, mut st, mut sh) = prepared();
+        st.commit_with_tpm(&mut dry, &mut sh, 1, Some(&mut tpm))
+            .expect("dry run");
+        let total = dry.ops;
+
+        let (mut old, mut new, mut replayed) = (0usize, 0usize, 0usize);
+        for cut in 0..total {
+            let (mut tpm, mut disk, mut st, mut sh) = prepared();
+            disk.power_cut_at = Some(cut);
+            disk.cache_loss = match cut % 3 {
+                0 => CacheLoss::DropAll,
+                1 => CacheLoss::KeepAll,
+                _ => CacheLoss::Random(cut as u64),
+            };
+            st.commit_with_tpm(&mut disk, &mut sh, 1, Some(&mut tpm))
+                .expect_err("power cut");
+
+            disk.reboot();
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut st2 = store();
+            let mut sh2 = Box::new(OsShell::empty());
+            let report = st2
+                .boot_with_tpm(&mut disk, &mut sh2, &keys(), 2, Some(&mut tpm), None)
+                .unwrap_or_else(|e| panic!("cut at op {cut}: the next boot was refused: {e:?}"));
+            match report.outcome {
+                BootOutcome::Restored { source, .. } => {
+                    if source == RecoverySource::JournalReplay {
+                        replayed += 1;
+                    }
+                }
+                other => panic!("cut at op {cut}: {other:?}"),
+            }
+            match generation(&mut sh2).as_str() {
+                "one" => old += 1,
+                "two" => new += 1,
+                other => panic!("cut at op {cut}: {other}"),
+            }
+
+            // And the node keeps working: it commits, and that commit is what
+            // the following boot finds.
+            apply_generation(&mut sh2, "three");
+            assert!(
+                matches!(
+                    st2.commit_with_tpm(&mut disk, &mut sh2, 2, Some(&mut tpm)),
+                    Ok(Committed::Written { .. })
+                ),
+                "cut at op {cut}: commit after recovery"
+            );
+            disk.reboot();
+            tpm.startup(TPM_SU_CLEAR).unwrap();
+            let mut st3 = store();
+            let mut sh3 = Box::new(OsShell::empty());
+            st3.boot_with_tpm(&mut disk, &mut sh3, &keys(), 3, Some(&mut tpm), None)
+                .unwrap_or_else(|e| panic!("cut at op {cut}: boot after the next commit: {e:?}"));
+            assert_eq!(generation(&mut sh3), "three", "cut at op {cut}");
+        }
+        assert!(
+            old > 0 && new > 0 && replayed > 0,
+            "old={old} new={new} replayed={replayed}"
+        );
+    }
+
     #[test]
     fn operator_reanchor_token_recovers_restored_disk_and_rejects_bad_tokens() {
         use crate::tpm::{MemTpmTisBus, TpmTisDriver, TPM_NV_INDEX_ROLLBACK_CTR};
@@ -6419,6 +6576,142 @@ mod node_tests {
                 occupied: StateBackendKind::Virtio,
             }
         );
+    }
+
+    /// One sector the device cannot read, in a store whose other copy is
+    /// intact, is what the two slots are for: boot serves the state and
+    /// repairs the damage. Choosing the state disk runs before boot and must
+    /// not refuse that disk first, whether it is the only disk or one of
+    /// several.
+    #[test]
+    fn one_unreadable_sector_does_not_cost_the_node_its_state_disk() {
+        use super::{
+            select_state_backend, BackendCandidateProbe, StateBackendFault, StateBackendKind,
+            StateBackendPin, AHCI_QUARANTINE_LBA, AHCI_STATE_LAYOUT,
+        };
+        use BackendCandidateProbe::{Absent, Ready};
+
+        let committed = || {
+            let mut d = MemDisk::new(4096);
+            let (_, mut sh, mut st) = boot(&mut d, &keys(), 1);
+            apply_generation(&mut sh, "kept");
+            st.commit(&mut d, &mut sh, 1).unwrap();
+            d.reboot();
+            d
+        };
+        let select = |a, n, v| {
+            select_state_backend::<MemDisk, MemDisk, MemDisk>(
+                StateBackendPin::Auto,
+                &keys().seal,
+                &AHCI_STATE_LAYOUT,
+                AHCI_QUARANTINE_LBA,
+                a,
+                n,
+                v,
+            )
+        };
+        let boots_with_its_state = |mut d: MemDisk, what: &str| {
+            let (report, mut sh, _) = boot(&mut d, &keys(), 2);
+            assert!(
+                matches!(report.outcome, BootOutcome::Restored { .. }),
+                "{what}: {:?}",
+                report.outcome
+            );
+            assert_eq!(generation(&mut sh), "kept", "{what}");
+        };
+
+        for bad in [
+            AHCI_STATE_LAYOUT.primary_lba,
+            AHCI_STATE_LAYOUT.primary_lba + 20,
+            AHCI_STATE_LAYOUT.shadow_lba + 3,
+            AHCI_STATE_LAYOUT.commit_lba,
+        ] {
+            // The only disk attached.
+            let mut d = committed();
+            d.unreadable.push(bad);
+            match select(Ready(d), Absent, Absent) {
+                Ok((StateBackendKind::Ahci, Some(d), None, None)) => {
+                    boots_with_its_state(d, &std::format!("single disk, LBA {bad}"))
+                }
+                Ok((k, ..)) => panic!("single disk, LBA {bad}: chose {k:?}"),
+                Err(e) => panic!("single disk, LBA {bad}: refused with {e:?}"),
+            }
+
+            // The same disk next to two blank ones: it is still the state
+            // disk, and the node does not start fresh on a blank one.
+            let mut d = committed();
+            d.unreadable.push(bad);
+            match select(Ready(MemDisk::new(4096)), Ready(d), Ready(MemDisk::new(4096))) {
+                Ok((StateBackendKind::Nvme, None, Some(d), None)) => {
+                    boots_with_its_state(d, &std::format!("three disks, LBA {bad}"))
+                }
+                Ok((k, ..)) => panic!("three disks, LBA {bad}: chose {k:?}"),
+                Err(e) => panic!("three disks, LBA {bad}: refused with {e:?}"),
+            }
+        }
+
+        // Neither copy can be read, next to a blank disk. Nothing vouches for
+        // the damaged disk and it cannot be called blank, so selection stops
+        // instead of starting the node fresh on the other one.
+        let mut d = committed();
+        d.unreadable.push(AHCI_STATE_LAYOUT.primary_lba);
+        d.unreadable.push(AHCI_STATE_LAYOUT.shadow_lba);
+        match select(Ready(MemDisk::new(4096)), Ready(d), Absent) {
+            Err(StateBackendFault::ProbeFailed {
+                kind: StateBackendKind::Nvme,
+                ..
+            }) => {}
+            Err(e) => panic!("both slots unreadable: {e:?}"),
+            Ok((k, ..)) => panic!("both slots unreadable: chose {k:?}"),
+        }
+    }
+
+    /// The page-store layout is chosen from the size of the disk, not from
+    /// what the disk holds. A store written on a disk under 8 MiB is therefore
+    /// not found once the same contents sit on a larger disk (a grown volume,
+    /// or an image restored onto a bigger device). There is no migration yet.
+    /// This pins what keeps that safe meanwhile: the node stops instead of
+    /// starting over, it writes nothing, and the same contents on a disk of
+    /// the original size still hold everything.
+    #[test]
+    fn a_page_store_moved_to_a_disk_past_8_mib_is_refused_untouched_not_started_over() {
+        const SMALL: usize = 8192;
+        const GROWN: usize = 16_384;
+
+        let mut small = MemDisk::new(SMALL);
+        let (_, mut sh, mut st) = boot(&mut small, &keys(), 1);
+        apply_generation(&mut sh, "before-grow");
+        st.commit(&mut small, &mut sh, 1).unwrap();
+        small.reboot();
+
+        let mut grown = MemDisk::new(GROWN);
+        for lba in 0..SMALL as u64 {
+            let sec = small.peek(lba);
+            grown.poke(lba, |d| *d = sec);
+        }
+        let before: Vec<[u8; SECTOR_BYTES]> = (0..GROWN as u64).map(|l| grown.peek(l)).collect();
+
+        let mut sh2 = Box::new(OsShell::empty());
+        let mut st2 = store();
+        let err = st2
+            .boot(&mut grown, &mut sh2, &keys(), 2)
+            .expect_err("a store in the small-disk layout is not readable on the larger disk");
+        assert!(matches!(err, BootError::PagedStore(_)), "{err:?}");
+        let after: Vec<[u8; SECTOR_BYTES]> = (0..GROWN as u64).map(|l| grown.peek(l)).collect();
+        assert!(before == after, "the refused boot wrote to the disk");
+
+        let mut back = MemDisk::new(SMALL);
+        for lba in 0..SMALL as u64 {
+            let sec = grown.peek(lba);
+            back.poke(lba, |d| *d = sec);
+        }
+        let (report, mut sh3, _) = boot(&mut back, &keys(), 3);
+        assert!(
+            matches!(report.outcome, BootOutcome::Restored { .. }),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(generation(&mut sh3), "before-grow");
     }
 
     #[test]

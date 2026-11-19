@@ -2791,8 +2791,10 @@ fn blkdebug_sector_io_faults_heal_from_shadow_and_fail_closed_on_double_slot_eio
 
     let key_path = images_dir.join("device_secret_key.bin");
     factory_builder::ensure_device_secret_key(&key_path).expect("ensure_device_secret_key");
-    let pin_path = images_dir.join("backend_pin.txt");
-    std::fs::write(&pin_path, b"ahci\n").expect("write backend_pin.txt");
+    // No `opt/cuttle_storage_backend` pin: this runs the default configuration,
+    // where the state disk is chosen automatically. A pinned backend skips the
+    // selection step, and that step once refused a disk with one unreadable
+    // sector before boot could repair it.
 
     let ahci_disk = images_dir.join("ahci.img");
     std::fs::write(&ahci_disk, vec![0u8; 4 * 1024 * 1024]).expect("init 4 MiB ahci.img");
@@ -2824,8 +2826,6 @@ fn blkdebug_sector_io_faults_heal_from_shadow_and_fail_closed_on_double_slot_eio
                 "name={},file={rel_dir}/device_secret_key.bin",
                 factory_builder::FW_CFG_DEVICE_KEY_NAME,
             ))
-            .arg("-fw_cfg")
-            .arg(format!("name=opt/cuttle_storage_backend,file={rel_dir}/backend_pin.txt"))
             .arg("-drive")
             .arg(format!("format=raw,file={rel_dir}/bios.img,if=ide"))
             .arg("-drive")
