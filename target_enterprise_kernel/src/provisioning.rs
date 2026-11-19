@@ -283,13 +283,30 @@ impl target_enterprise::tpm::TpmTisBus for HwTpmTisBus {
     }
 
     fn delay_us(&mut self, us: u32) {
-        let mut rem = us;
-        while rem > 0 {
-            // SAFETY: Running at CPL=0; ISA diagnostic port `0x80` read is a side-effect-free
-            // ~1 us I/O bus cycle delay on PC/QEMU/KVM chipsets.
-            let _ = unsafe { inb(0x80) };
+        if us == 0 {
+            return;
+        }
+        // Calibrate RDTSC once against 8254 PIT Channel 2 (`ensure_tsc_calibrated`) and wait
+        // using a wrap-safe `TscDeadline` so hardware TPM transient `TPM_RC_RETRY` /
+        // `TPM_RC_NV_RATE` backoffs wait real calibrated microseconds rather than uncalibrated I/O spins.
+        let tsc_hz = crate::smp_hw::ensure_tsc_calibrated();
+        let cycles = (((tsc_hz as u128).saturating_mul(us as u128)) / 1_000_000).max(1);
+        let delta = if cycles > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            cycles as u64
+        };
+        let deadline = target_enterprise::async_io::TscDeadline::from_ticks(
+            crate::smp_hw::read_tsc(),
+            delta,
+        );
+        let mut spins = 0u32;
+        while !deadline.is_expired(crate::smp_hw::read_tsc()) {
+            if us >= 100 && (spins & 0xFF) == 0 {
+                crate::serial_rx_pump();
+            }
             core::hint::spin_loop();
-            rem -= 1;
+            spins = spins.wrapping_add(1);
         }
     }
 }

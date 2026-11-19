@@ -605,9 +605,87 @@ static SHELL_STORE: spin::Mutex<target_enterprise::state_store::ShellStore> =
 /// [`target_enterprise::OsShell::durable_fingerprint`] at the last commit.
 static LAST_DURABLE_FP: spin::Mutex<[u8; 32]> = spin::Mutex::new([0u8; 32]);
 
+/// Fingerprint of security-critical shell state (`auth_seq`, `http_login_seq`, Triad
+/// anti-replay/epoch, seccomp masks, task caps, IMA PCR-10, firewall rules, protected
+/// `/etc/identity.cttl`, and non-default POSIX VFS metadata) at the last commit so any
+/// security mutation forces an immediate hardware TPM NV anchor (`CommitAnchorReason::SecurityCritical`).
+static LAST_SECURITY_FP: spin::Mutex<[u8; 32]> = spin::Mutex::new([0u8; 32]);
+
 /// What [`shell_store_boot`] found, for [`banner_shell_compose`].
 static SHELL_BOOT_REPORT: spin::Mutex<Option<target_enterprise::state_store::BootReport>> =
     spin::Mutex::new(None);
+
+/// Compute a 32-byte digest over security-critical durable shell state so mutations to
+/// authentication watermarks, firewall rules, seccomp/capabilities, IMA measurements, or
+/// identity/POSIX metadata always anchor the hardware TPM NV counter immediately.
+fn security_state_fingerprint(sh: &target_enterprise::OsShell) -> [u8; 32] {
+    let mut acc = [0u8; 32];
+    let fold = |acc: &mut [u8; 32], tag: u8, data: &[u8]| {
+        let mut buf = [0u8; 32 + 1 + 64];
+        let mut off = 0usize;
+        loop {
+            let chunk = data.len().saturating_sub(off).min(64);
+            buf[..32].copy_from_slice(acc);
+            buf[32] = tag;
+            buf[33..33 + chunk].copy_from_slice(&data[off..off + chunk]);
+            HashImpl::hash(&buf[..33 + chunk], acc);
+            off += chunk;
+            if off >= data.len() {
+                break;
+            }
+        }
+    };
+    fold(&mut acc, b'A', &sh.auth_seq.to_le_bytes());
+    fold(&mut acc, b'H', &sh.http_login_seq.to_le_bytes());
+    fold(&mut acc, b'R', &sh.triad_rpc_seq.to_le_bytes());
+    fold(&mut acc, b'E', &sh.triad_min_epoch.to_le_bytes());
+    fold(&mut acc, b'S', &sh.seccomp_mask);
+    for cap in sh.task_caps {
+        fold(&mut acc, b'C', &cap.to_le_bytes());
+    }
+    fold(&mut acc, b'I', &sh.ima_pcr10);
+    fold(&mut acc, b'M', &sh.ima_measurements.to_le_bytes());
+    for rule in sh.fw.as_slice() {
+        let mut rbytes = [0u8; 20];
+        rbytes[0..4].copy_from_slice(&rule.src_ip);
+        rbytes[4] = rule.src_mask;
+        rbytes[5..9].copy_from_slice(&rule.dst_ip);
+        rbytes[9] = rule.dst_mask;
+        rbytes[10] = rule.proto;
+        rbytes[11..13].copy_from_slice(&rule.src_port_start.to_le_bytes());
+        rbytes[13..15].copy_from_slice(&rule.src_port_end.to_le_bytes());
+        rbytes[15..17].copy_from_slice(&rule.dst_port_start.to_le_bytes());
+        rbytes[17..19].copy_from_slice(&rule.dst_port_end.to_le_bytes());
+        rbytes[19] = rule.action as u8;
+        fold(&mut acc, b'F', &rbytes);
+    }
+    let mut idx = 0usize;
+    while idx < target_enterprise::shell::SHELL_FS_INODES {
+        if let Some((path, data)) = sh.fs.inode_data(idx) {
+            if path == b"/etc/identity.cttl" {
+                fold(&mut acc, b'U', data);
+            }
+        }
+        idx += 1;
+    }
+    sh.fs.for_each_non_default_meta(|path, uid, gid, mode| {
+        fold(&mut acc, b'P', path);
+        let mut meta = [0u8; 6];
+        meta[0..2].copy_from_slice(&uid.to_le_bytes());
+        meta[2..4].copy_from_slice(&gid.to_le_bytes());
+        meta[4..6].copy_from_slice(&mode.to_le_bytes());
+        fold(&mut acc, b'p', &meta);
+    });
+    acc
+}
+
+/// Monotonic 100 Hz tick counter derived from calibrated `RDTSC`, matching
+/// [`target_enterprise::state_store::TpmAnchorPolicy::enterprise_bounded`]'s `6,000`-tick
+/// (`60 s` at `100 Hz`) ceiling regardless of LAPIC timer rate.
+fn tpm_anchor_now_ticks_100hz() -> u64 {
+    let hz = crate::smp_hw::ensure_tsc_calibrated().max(1);
+    ((crate::smp_hw::read_tsc() as u128).saturating_mul(100) / (hz as u128)) as u64
+}
 
 /// Stop the node: its durable state can no longer be guaranteed.
 ///
@@ -659,11 +737,13 @@ fn persist_error_str(e: &target_enterprise::state_store::PersistError) -> &'stat
 }
 
 /// Commit the shell's state to the AHCI disk, stamped with generation `boots`,
-/// advancing and binding hardware TPM 2.0 NV monotonic counter `0x0150_0010` when present.
+/// advancing and binding hardware TPM 2.0 NV monotonic counter `0x0150_0010` when present
+/// according to [`target_enterprise::state_store::TpmAnchorPolicy`] and `reason`.
 /// Returns once the state is durable in both slots, or says why it is not.
 pub(crate) fn persist_shell_to_ahci(
     sh: &mut target_enterprise::OsShell,
     boots: u64,
+    reason: target_enterprise::state_store::CommitAnchorReason,
 ) -> Result<target_enterprise::state_store::Committed, target_enterprise::state_store::PersistError>
 {
     use target_enterprise::state_store::{CommitError, CommitStage, PersistError};
@@ -677,9 +757,45 @@ pub(crate) fn persist_shell_to_ahci(
     let mut tpm = TpmTisDriver::new(HwTpmTisBus {
         base_phys: TPM_TIS_BASE_PHYS,
     });
+    let now_ticks = tpm_anchor_now_ticks_100hz();
     SHELL_STORE
         .lock()
-        .commit_with_tpm(&mut disk, sh, boots, Some(&mut tpm))
+        .commit_with_tpm_reason(&mut disk, sh, boots, Some(&mut tpm), now_ticks, reason)
+}
+
+/// Make the shell's state durable if anything durable changed since the last
+/// commit (or unconditionally with `force`), classifying the commit with `reason`
+/// for bounded TPM NV anchoring (automatically upgrading `Normal` to
+/// `SecurityCritical` whenever security-critical shell state changed).
+pub(crate) fn persist_shell_if_changed_with_reason(
+    sh: &mut target_enterprise::OsShell,
+    force: bool,
+    reason: target_enterprise::state_store::CommitAnchorReason,
+) {
+    use target_enterprise::state_store::CommitAnchorReason;
+    if !sh.is_durable_provisioned() {
+        return;
+    }
+    let fp = sh.durable_fingerprint();
+    if !force && *LAST_DURABLE_FP.lock() == fp {
+        return;
+    }
+    let sec_fp = security_state_fingerprint(sh);
+    let effective_reason = if matches!(reason, CommitAnchorReason::Normal)
+        && *LAST_SECURITY_FP.lock() != sec_fp
+    {
+        CommitAnchorReason::SecurityCritical
+    } else {
+        reason
+    };
+    let boots = CONTINUITY_BOOT_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+    match persist_shell_to_ahci(sh, boots, effective_reason) {
+        Ok(_) => {
+            *LAST_DURABLE_FP.lock() = fp;
+            *LAST_SECURITY_FP.lock() = sec_fp;
+        }
+        Err(e) => storage_fault(persist_error_str(&e)),
+    }
 }
 
 /// Make the shell's state durable if anything durable changed since the last
@@ -690,18 +806,13 @@ pub(crate) fn persist_shell_to_ahci(
 /// It returns only when the state is on disk. If the commit fails the node
 /// stops, so an acknowledgement is never sent for state that was not saved.
 pub(crate) fn persist_shell_if_changed(sh: &mut target_enterprise::OsShell, force: bool) {
-    if !sh.is_durable_provisioned() {
-        return;
-    }
-    let fp = sh.durable_fingerprint();
-    if !force && *LAST_DURABLE_FP.lock() == fp {
-        return;
-    }
-    let boots = CONTINUITY_BOOT_COUNT.load(core::sync::atomic::Ordering::Relaxed);
-    match persist_shell_to_ahci(sh, boots) {
-        Ok(_) => *LAST_DURABLE_FP.lock() = fp,
-        Err(e) => storage_fault(persist_error_str(&e)),
-    }
+    use target_enterprise::state_store::CommitAnchorReason;
+    let reason = if force {
+        CommitAnchorReason::ExplicitSync
+    } else {
+        CommitAnchorReason::Normal
+    };
+    persist_shell_if_changed_with_reason(sh, force, reason);
 }
 
 /// Bring [`KERNEL_SHELL`] to the state this boot starts from: restored from
@@ -732,6 +843,7 @@ pub(crate) fn shell_store_boot() {
             "SHELL resume EPHEMERAL: device key not provisioned; durable writes refused (EROFS)\n",
         );
         *LAST_DURABLE_FP.lock() = sh.durable_fingerprint();
+        *LAST_SECURITY_FP.lock() = security_state_fingerprint(sh);
         *SHELL_BOOT_REPORT.lock() = Some(BootReport {
             outcome: BootOutcome::Fresh,
             boots: counter,
@@ -750,7 +862,14 @@ pub(crate) fn shell_store_boot() {
             let mut tpm = target_enterprise::tpm::TpmTisDriver::new(HwTpmTisBus {
                 base_phys: target_enterprise::tpm::TPM_TIS_BASE_PHYS,
             });
-            SHELL_STORE.lock().boot_with_tpm(
+            let mut store = SHELL_STORE.lock();
+            // Bound hardware TPM NV wear (Claude High 2): anchor immediately on boot,
+            // explicit sync/halt/reboot, and security-critical commits, and at most every
+            // 16 normal commits or 60 s (`6,000` ticks at 100 Hz) with SHA-256 hash chaining.
+            store.set_tpm_anchor_policy(
+                target_enterprise::state_store::TpmAnchorPolicy::enterprise_bounded(),
+            );
+            store.boot_with_tpm(
                 &mut disk,
                 sh,
                 &keys,
@@ -868,6 +987,7 @@ pub(crate) fn shell_store_boot() {
     }
 
     *LAST_DURABLE_FP.lock() = sh.durable_fingerprint();
+    *LAST_SECURITY_FP.lock() = security_state_fingerprint(sh);
     *SHELL_BOOT_REPORT.lock() = Some(report);
 }
 
@@ -1042,7 +1162,11 @@ pub(crate) fn banner_shell_compose() {
         run_shell_compose_fixtures(sh, boots, &mut out);
         // Commit the sealed journal (F + T + W + Q = 4 records), 32-sector FS partition and
         // 16-sector SQL partition to the AHCI disk, then read the disk back into a second shell.
-        match persist_shell_to_ahci(sh, boots) {
+        match persist_shell_to_ahci(
+            sh,
+            boots,
+            target_enterprise::state_store::CommitAnchorReason::Boot,
+        ) {
             Ok(Committed::Written { records: 4, .. }) => {}
             Ok(_) => panic!("SHELL compose: AHCI persist expected 4 records"),
             Err(e) => storage_fault(persist_error_str(&e)),
@@ -1158,7 +1282,11 @@ pub(crate) fn banner_shell_compose() {
     }
     // Stamp this boot's generation on disk. A rejected disk is committed over
     // too: its previous contents were copied to the quarantine area first.
-    persist_shell_if_changed(sh, true);
+    persist_shell_if_changed_with_reason(
+        sh,
+        true,
+        target_enterprise::state_store::CommitAnchorReason::Boot,
+    );
 
     serial_write_str("SHELL compose OK tasks=5 files=5 audit=5\n");
     if seal_rejected {
@@ -1305,14 +1433,14 @@ fn verify_service_runtime_compose(vsh: &mut target_enterprise::OsShell) {
     );
 }
 
-/// HTTPS compose: fill fifteen of LivedNet's sixteen TCP slots with plain
-/// HTTP connections, open the sixteenth on port 443, and replay the recorded
-/// golden TLS 1.3 session (rustls server, RustCrypto provider, generated
-/// certificate) through `handle_frame`. Every server byte — ServerHello,
-/// encrypted Certificate/CertificateVerify/Finished, the encrypted
-/// `/healthz` response and the closing `close_notify` — must hash to the
-/// locked fixture. Emits
-/// `HTTPS compose OK slots=16 port=443 tls13=rustls bytes=<n> sha=<hex8>`.
+/// HTTPS compose: fill `TCP_MAX_SLOTS - 1` (63) of LivedNet's 64 TCP slots with
+/// plain HTTP connections distributed across distinct peer IPs (preserving the
+/// default `max_conns_per_ip = 16` DoS cap), open the 64th on port 443, and replay
+/// the recorded golden TLS 1.3 session (rustls server, RustCrypto provider,
+/// generated certificate) through `handle_frame`. Every server byte — ServerHello,
+/// encrypted Certificate/CertificateVerify/Finished, the encrypted `/healthz`
+/// response and the closing `close_notify` — must hash to the locked fixture.
+/// Emits `HTTPS compose OK slots=64 port=443 tls13=rustls bytes=<n> sha=<hex8>`.
 #[cfg(not(cuttle_prod))]
 #[inline(never)]
 fn verify_https_and_concurrent_tcp_compose() {
@@ -1320,9 +1448,6 @@ fn verify_https_and_concurrent_tcp_compose() {
     use target_enterprise::https::{golden, golden_server, replay_golden_flights, LoopbackClient};
     use target_enterprise::lived_net::{GUEST_IP, HTTP_PORT, TCP_MAX_SLOTS};
     use target_enterprise::tcp::TcpImpl;
-
-    const PEER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
-    const PEER_IP: [u8; 4] = [10, 0, 2, 2];
 
     let _golden = target_enterprise::tls_provider::GOLDEN_LOCK.lock();
     let mut net = match golden_server() {
@@ -1333,6 +1458,17 @@ fn verify_https_and_concurrent_tcp_compose() {
 
     let mut slot = 0usize;
     while slot + 1 < TCP_MAX_SLOTS {
+        // Spread connections 8-per-IP across `[10, 0, 3, 2..=9]` (outside slirp's `10.0.2.3+`
+        // NAT-rewrite range and disjoint from `GUEST_IP = [10, 0, 2, 15]` and LoopbackClient's
+        // `[10, 0, 2, 2]`) so default `max_conns_per_ip = 16` stays genuinely exercised.
+        let peer_group = slot / 8;
+        let peer_ip = [
+            10,
+            0,
+            3u8.wrapping_add((peer_group / 200) as u8),
+            2u8.wrapping_add((peer_group % 200) as u8),
+        ];
+        let peer_mac = [0x52, 0x55, 0x0a, 0x00, peer_ip[2], peer_ip[3]];
         let cport = 52000 + (slot as u16);
         let cisn = 0x5000_0000 + ((slot as u32) << 16);
         let mut frame = [0u8; 74];
@@ -1344,7 +1480,7 @@ fn verify_https_and_concurrent_tcp_compose() {
             tcp_flags::SYN,
             65535,
             b"",
-            PEER_IP,
+            peer_ip,
             GUEST_IP,
             &mut frame[34..],
         ) else {
@@ -1352,7 +1488,7 @@ fn verify_https_and_concurrent_tcp_compose() {
         };
         let ip_len = 20 + n;
         frame[..6].copy_from_slice(&golden::MAC);
-        frame[6..12].copy_from_slice(&PEER_MAC);
+        frame[6..12].copy_from_slice(&peer_mac);
         frame[12] = 0x08;
         frame[13] = 0x00;
         frame[14] = 0x45;
@@ -1360,14 +1496,14 @@ fn verify_https_and_concurrent_tcp_compose() {
         frame[20] = 0x40;
         frame[22] = 64;
         frame[23] = IP_PROTO_TCP;
-        frame[26..30].copy_from_slice(&PEER_IP);
+        frame[26..30].copy_from_slice(&peer_ip);
         frame[30..34].copy_from_slice(&GUEST_IP);
         let ck = target_enterprise::net::ipv4_header_checksum(&frame[14..34]);
         frame[24..26].copy_from_slice(&ck.to_be_bytes());
         *replies = target_enterprise::ReplySet::new();
         net.handle_frame(&frame[..14 + ip_len], golden::BOOTS, &mut replies);
         let synack = match replies.get(0) {
-            Some(f) => match TcpImpl::parse_segment(&f[34..], GUEST_IP, PEER_IP) {
+            Some(f) => match TcpImpl::parse_segment(&f[34..], GUEST_IP, peer_ip) {
                 Ok(s) => s,
                 Err(_) => panic!("HTTPS compose: parse SYN-ACK failed"),
             },
@@ -1384,7 +1520,7 @@ fn verify_https_and_concurrent_tcp_compose() {
         Err(why) => panic!("HTTPS compose: {}", why),
     };
     if client.net().active_tcp_slots() != TCP_MAX_SLOTS {
-        panic!("HTTPS compose: expected all 16 concurrent TCP slots active");
+        panic!("HTTPS compose: expected all concurrent TCP slots active");
     }
     let report = match replay_golden_flights(&mut client) {
         Ok(r) => r,
@@ -1395,9 +1531,13 @@ fn verify_https_and_concurrent_tcp_compose() {
     }
 
     let mut line = [0u8; 96];
-    let prefix = b"HTTPS compose OK slots=16 port=443 tls13=rustls bytes=";
+    let prefix = b"HTTPS compose OK slots=";
     line[..prefix.len()].copy_from_slice(prefix);
     let mut pos = prefix.len();
+    pos += dec_u64(TCP_MAX_SLOTS as u64, &mut line[pos..]);
+    let mid = b" port=443 tls13=rustls bytes=";
+    line[pos..pos + mid.len()].copy_from_slice(mid);
+    pos += mid.len();
     pos += dec_u64(report.server_bytes as u64, &mut line[pos..]);
     line[pos..pos + 5].copy_from_slice(b" sha=");
     pos += 5;

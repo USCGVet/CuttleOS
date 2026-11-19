@@ -470,7 +470,7 @@ const REQUIRED_BANNERS: &[&str] = &[
     "SECCOMP: OK engine=ebpf filter=enforced",
     "ATTEST: OK seed=",
     "FS partition OK lba=1045..1076 sectors=32 files=1 magic=CTTLFS01",
-    "HTTPS compose OK slots=16 port=443 tls13=rustls bytes=882 sha=83e47624",
+    "HTTPS compose OK slots=64 port=443 tls13=rustls bytes=882 sha=83e47624",
     "SVC_RUNTIME: OK role=full->wfe->full svcs=3 kpti=isolated seccomp=deny-default rot=1",
     "SHELL compose OK tasks=5 files=5 audit=5",
     "SMP_HW init OK cpus=4 threads=4 ctx_sw=4",
@@ -478,6 +478,7 @@ const REQUIRED_BANNERS: &[&str] = &[
     "PHYS_MM_SLAB OK pt_burst=128 scrub=zero leak=0 usable_frames=",
     "RING3_ELF_MP OK procs=11 preempts=",
     "faults_isolated=4 respawn=1 leak=0",
+    "RING3_ENTERPRISE OK spawn=1 pipe=1 mmap_wx=1 cap_drop=1 waitpid=1 leak=0",
     "ASYNC_DMA_IRQ OK blk_irqs=",
     "PAGED_STORE OK lsn=2 dirty=1 merkle=ok",
     "CUTTLE-TE HALT",
@@ -2566,7 +2567,7 @@ fn virtio_only_and_pinned_multi_disk_storage_selection_under_qemu() {
 
     let run_guest = |ahci: Option<&Path>,
                      nvme: Option<&Path>,
-                     nvme_4k: bool,
+                     nvme_meta8: bool,
                      virtio: Option<&Path>,
                      pin: Option<&[u8]>,
                      commands: &[&str],
@@ -2622,14 +2623,18 @@ fn virtio_only_and_pinned_multi_disk_storage_selection_under_qemu() {
                 .args(["-device", "ide-hd,drive=ahd0,bus=ahci0.0"]);
         }
         if let Some(n) = nvme {
-            let nvme_dev = if nvme_4k {
-                "nvme,drive=nvme0,serial=CUTTLE-NVME-HW,logical_block_size=4096,physical_block_size=4096"
-            } else {
-                "nvme,drive=nvme0,serial=CUTTLE-NVME-HW"
-            };
             cmd.arg("-drive")
-                .arg(format!("if=none,id=nvme0,format=raw,file={}", n.display()))
-                .args(["-device", nvme_dev]);
+                .arg(format!("if=none,id=nvme0,format=raw,file={}", n.display()));
+            if nvme_meta8 {
+                cmd.args([
+                    "-device",
+                    "nvme,id=nvme_ctl,serial=CUTTLE-NVME-HW",
+                    "-device",
+                    "nvme-ns,drive=nvme0,bus=nvme_ctl,nsid=1,logical_block_size=512,ms=8",
+                ]);
+            } else {
+                cmd.args(["-device", "nvme,drive=nvme0,serial=CUTTLE-NVME-HW"]);
+            }
         }
         let mut qproc = cmd
             .args(["-serial", "stdio", "-display", "none", "-no-reboot", "-m", "256M"])
@@ -2821,12 +2826,14 @@ fn virtio_only_and_pinned_multi_disk_storage_selection_under_qemu() {
         "Mistyped storage backend pin did not fail closed with STORAGE REFUSED + STORAGE FAULT!\nSerial log:\n{bad_log}"
     );
 
-    // 5) 4 KiB NVMe namespace (`logical_block_size=4096`) alongside blank AHCI under `auto`
-    //    MUST refuse NVMe (`NVME_HW REFUSED: ...`) and fail closed (`STORAGE REFUSED: present
-    //    storage controller failed initialization or sector probe`) rather than falling back to AHCI!
-    std::fs::write(&ahci_disk, vec![0u8; disk_bytes_len]).expect("blank ahci for 4k test");
-    std::fs::write(&nvme_disk, vec![0u8; disk_bytes_len]).expect("blank nvme for 4k test");
-    let (nvme4k_log, nvme4k_ok) = run_guest(
+    // 5) Unsupported NVMe namespace format (non-zero per-block metadata `ms=8`) alongside blank
+    //    AHCI under `auto` MUST refuse NVMe (`NVME_HW REFUSED: ...`) and fail closed
+    //    (`STORAGE REFUSED: present storage controller failed initialization or sector probe`)
+    //    rather than silently falling back to AHCI! (Plain 512B and 4Kn 4096B are supported.)
+    std::fs::write(&ahci_disk, vec![0u8; disk_bytes_len]).expect("blank ahci for meta8 test");
+    // QEMU `nvme-ns` with `logical_block_size=512,ms=8` requires backing size = blocks * (512 + 8).
+    std::fs::write(&nvme_disk, vec![0u8; 8192 * (512 + 8)]).expect("blank nvme for meta8 test");
+    let (nvme_meta_log, nvme_meta_ok) = run_guest(
         Some(&ahci_disk),
         Some(&nvme_disk),
         true,
@@ -2837,14 +2844,18 @@ fn virtio_only_and_pinned_multi_disk_storage_selection_under_qemu() {
     );
     let _ = std::fs::remove_dir_all(&images_dir);
     assert!(
-        nvme4k_ok
-            && nvme4k_log.contains("NVME_HW REFUSED: namespace is not formatted with plain 512-byte blocks")
-            && nvme4k_log.contains("STORAGE REFUSED: present storage controller failed initialization or sector probe")
-            && nvme4k_log.contains("STORAGE FAULT: state disk unusable at boot"),
-        "4 KiB NVMe namespace + blank AHCI under auto did not fail closed!\nSerial log:\n{nvme4k_log}"
+        nvme_meta_ok
+            && nvme_meta_log.contains(
+                "NVME_HW REFUSED: namespace is not formatted with plain 512-byte or 4096-byte blocks"
+            )
+            && nvme_meta_log.contains(
+                "STORAGE REFUSED: present storage controller failed initialization or sector probe"
+            )
+            && nvme_meta_log.contains("STORAGE FAULT: state disk unusable at boot"),
+        "Unsupported NVMe metadata namespace (ms=8) + blank AHCI under auto did not fail closed!\nSerial log:\n{nvme_meta_log}"
     );
     eprintln!(
-        "smoke[storage-sel]: VirtIO-only 2-boot resume + 3-disk VirtIO pin + 3-disk NVMe auto discovery + invalid-pin refusal + 4K-NVMe refusal PASSED"
+        "smoke[storage-sel]: VirtIO-only 2-boot resume + 3-disk VirtIO pin + 3-disk NVMe auto discovery + invalid-pin refusal + NVMe ms=8 refusal PASSED"
     );
 }
 
@@ -3537,6 +3548,512 @@ print("TLS_BURNIN_OK " + b_mem.strip())
 }
 
 #[test]
+#[ignore = "requires nightly rust-src + factory_builder_pkg + qemu-system-x86_64"]
+fn nvme_4kn_persistence_across_reboot_under_qemu() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let _guard = QEMU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(qemu) = find_qemu() else {
+        panic!("qemu-system-x86_64 not found");
+    };
+    let root = workspace_root();
+    let images_dir = root.join("target").join("cuttle_images").join("nvme_4kn_test");
+    let _ = std::fs::remove_dir_all(&images_dir);
+    std::fs::create_dir_all(&images_dir).expect("create nvme_4kn_test dir");
+
+    let bios = images_dir.join("bios.img");
+    let kernel_crate = root.join("target_enterprise_kernel");
+    let pkg_crate = factory_builder::locate_pkg_crate().expect("locate_pkg_crate");
+    let elf = factory_builder::build_kernel(&kernel_crate).expect("build_kernel");
+    factory_builder::package_kernel_via_pkg(&pkg_crate, &elf, &bios, None)
+        .expect("package_kernel_via_pkg for 4Kn NVMe test");
+
+    let key_path = images_dir.join("device_secret_key.bin");
+    factory_builder::ensure_device_secret_key(&key_path).expect("ensure_device_secret_key");
+
+    // 4 MiB = 1,024 native 4 KiB blocks = 8,192 512-byte sectors.
+    let nvme_disk = images_dir.join("nvme_4kn.img");
+    std::fs::write(&nvme_disk, vec![0u8; 4 * 1024 * 1024]).expect("init 4 MiB nvme_4kn.img");
+
+    let run_4kn_boot = |commands: &[&str]| -> (String, bool) {
+        let mut qproc = Command::new(&qemu)
+            .args(smoke_accel_args())
+            .arg("-cpu")
+            .arg(PINNED_QEMU_CPU_MODEL)
+            .args(["-smp", "4"])
+            .arg("-fw_cfg")
+            .arg(format!(
+                "name={},file={}",
+                factory_builder::FW_CFG_DEVICE_KEY_NAME,
+                key_path.display()
+            ))
+            .arg("-drive")
+            .arg(format!("format=raw,file={},if=ide", bios.display()))
+            .arg("-drive")
+            .arg(format!(
+                "if=none,id=nvme0,format=raw,file={}",
+                nvme_disk.display()
+            ))
+            .args([
+                "-device",
+                "nvme,drive=nvme0,serial=CUTTLE-NVME-4KN,logical_block_size=4096,physical_block_size=4096",
+            ])
+            .args([
+                "-serial",
+                "stdio",
+                "-display",
+                "none",
+                "-no-reboot",
+                "-m",
+                "256M",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn 4Kn NVMe QEMU");
+
+        let mut stdout = qproc.stdout.take().expect("4Kn qemu stdout");
+        let mut stdin = qproc.stdin.take().expect("4Kn qemu stdin");
+        let buf = Arc::new(Mutex::new(String::new()));
+        let buf_bg = Arc::clone(&buf);
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut g) = buf_bg.lock() {
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(75);
+        let mut sent = false;
+        let mut reached = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(80));
+            let snap = buf.lock().map(|g| g.clone()).unwrap_or_default();
+            if snap.contains("CUTTLE-TE PANIC") {
+                break;
+            }
+            if !sent && snap.contains("cuttle> ") {
+                std::thread::sleep(Duration::from_millis(50));
+                for c in commands {
+                    let prompts_before = buf
+                        .lock()
+                        .map(|g| g.matches("cuttle> ").count())
+                        .unwrap_or(0);
+                    let payload = format!("{c}\n");
+                    for ch in payload.as_bytes().chunks(8) {
+                        let _ = stdin.write_all(ch);
+                        let _ = stdin.flush();
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    if !matches!(*c, "halt" | "reboot" | "poweroff") {
+                        let wait_until = Instant::now() + Duration::from_secs(15);
+                        while Instant::now() < wait_until {
+                            let cur = buf
+                                .lock()
+                                .map(|g| g.matches("cuttle> ").count())
+                                .unwrap_or(0);
+                            if cur > prompts_before {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                sent = true;
+            }
+            if sent && snap.contains("system halting...") {
+                reached = true;
+                break;
+            }
+        }
+        drop(stdin);
+        let _ = qproc.kill();
+        let _ = qproc.wait();
+        let _ = reader.join();
+        let log = buf
+            .lock()
+            .map(|g| g.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        (log, reached)
+    };
+
+    let (log1, ok1) = run_4kn_boot(&[
+        "sql CREATE TABLE nvme4k (id INT, note TEXT)",
+        "sql INSERT INTO nvme4k VALUES (7, 'four-k-native')",
+        "write /var/nvme4k.txt persisted-on-4kn-nvme",
+        "sync",
+        "halt",
+    ]);
+    assert!(
+        ok1
+            && log1.contains("STORAGE_BACKEND OK kind=nvme sectors=8192")
+            && log1.contains("NVME_HW identify OK sn=CUTTLE-NVME-4KN")
+            && log1.contains("NVME_HW sector OK first_byte=5a")
+            && log1.contains("INSERT 1")
+            && log1.contains("wrote 22 bytes to /var/nvme4k.txt")
+            && log1.contains("sync: ok ")
+            && !log1.contains("CUTTLE-TE PANIC"),
+        "4Kn NVMe Boot #1 failed!\n{log1}"
+    );
+
+    let (log2, ok2) = run_4kn_boot(&[
+        "sql SELECT * FROM nvme4k",
+        "cat /var/nvme4k.txt",
+        "halt",
+    ]);
+    let _ = std::fs::remove_dir_all(&images_dir);
+    assert!(
+        ok2
+            && log2.contains("STORAGE_BACKEND OK kind=nvme sectors=8192")
+            && log2.contains("CONTINUITY resume OK")
+            && log2.contains("SHELL resume OK")
+            && log2.contains("7|four-k-native")
+            && log2.contains("persisted-on-4kn-nvme")
+            && !log2.contains("CUTTLE-TE PANIC"),
+        "4Kn NVMe Boot #2 failed to persist SQL + VFS across reboot!\n{log2}"
+    );
+    eprintln!(
+        "smoke[nvme-4kn]: 4096-byte native (4Kn) NVMe 2-boot SQL + VFS persistence PASSED"
+    );
+}
+
+#[test]
+#[ignore = "requires nightly rust-src + factory_builder_pkg + qemu-system-x86_64"]
+fn smp_16_vcpu_x2apic_boot_and_ring3_enterprise_under_qemu() {
+    let _guard = QEMU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(qemu) = find_qemu() else {
+        panic!("qemu-system-x86_64 not found");
+    };
+    let root = workspace_root();
+    let images_dir = root.join("target").join("cuttle_images").join("smp16_x2apic");
+    let _ = std::fs::remove_dir_all(&images_dir);
+    std::fs::create_dir_all(&images_dir).expect("create smp16_x2apic dir");
+
+    let bios = images_dir.join("bios.img");
+    let kernel_crate = root.join("target_enterprise_kernel");
+    let pkg_crate = factory_builder::locate_pkg_crate().expect("locate_pkg_crate");
+    let elf = factory_builder::build_kernel(&kernel_crate).expect("build_kernel");
+    factory_builder::package_kernel_via_pkg(&pkg_crate, &elf, &bios, None)
+        .expect("package_kernel_via_pkg for 16-vCPU x2APIC test");
+
+    let key_path = images_dir.join("device_secret_key.bin");
+    factory_builder::ensure_device_secret_key(&key_path).expect("ensure_device_secret_key");
+    let ahci_disk = images_dir.join("ahci_smp16.img");
+    std::fs::write(&ahci_disk, vec![0u8; 4 * 1024 * 1024]).expect("init 4 MiB ahci_smp16.img");
+    let serial_log = images_dir.join("serial.log");
+
+    let mut qproc = Command::new(&qemu)
+        .args(smoke_accel_args())
+        .args([
+            "-machine",
+            "pc",
+            "-cpu",
+            "qemu64,+x2apic,+rdrand,+fsgsbase,+smap,+smep",
+            "-smp",
+            "16",
+        ])
+        .arg("-fw_cfg")
+        .arg(format!(
+            "name={},file={}",
+            factory_builder::FW_CFG_DEVICE_KEY_NAME,
+            key_path.display()
+        ))
+        .arg("-drive")
+        .arg(format!("format=raw,file={},if=ide", bios.display()))
+        .arg("-drive")
+        .arg(format!(
+            "if=none,id=ahd0,format=raw,file={}",
+            ahci_disk.display()
+        ))
+        .args(["-device", "ahci,id=ahci0", "-device", "ide-hd,drive=ahd0,bus=ahci0.0"])
+        .arg("-serial")
+        .arg(format!("file:{}", serial_log.display()))
+        .args(["-display", "none", "-no-reboot", "-m", "256M"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn 16-vCPU x2APIC QEMU");
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        let snap = std::fs::read_to_string(&serial_log).unwrap_or_default();
+        if snap.contains("CUTTLE-TE HALT") || snap.contains("CUTTLE-TE PANIC") {
+            break;
+        }
+        if qproc.try_wait().ok().flatten().is_some() {
+            break;
+        }
+    }
+    let _ = qproc.kill();
+    let _ = qproc.wait();
+    let log = std::fs::read_to_string(&serial_log)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    let _ = std::fs::remove_dir_all(&images_dir);
+
+    assert!(
+        log.contains("SMP_HW init OK cpus=16 threads=4 ctx_sw=4")
+            && log.contains("OS_ARMOR OK mmio_nx=1 guarded_stacks=52 tss_ltr=16")
+            && log.contains("tlb_ipi=15")
+            && log.contains("RING3_ELF_MP OK ")
+            && log.contains("smp_cpus=16")
+            && log.contains("faults_isolated=4 respawn=1 leak=0")
+            && log.contains(
+                "RING3_ENTERPRISE OK spawn=1 pipe=1 mmap_wx=1 cap_drop=1 waitpid=1 leak=0"
+            )
+            && log.contains(
+                "HTTPS compose OK slots=64 port=443 tls13=rustls bytes=882 sha=83e47624"
+            )
+            && log.contains("CUTTLE-TE HALT")
+            && !log.contains("CUTTLE-TE PANIC"),
+        "16-vCPU x2APIC QEMU smoke failed!\n{log}"
+    );
+    eprintln!(
+        "smoke[smp16-x2apic]: 16-vCPU x2APIC SMP (cpus=16, guarded_stacks=52, tss_ltr=16, tlb_ipi=15) + RING3_ELF_MP + RING3_ENTERPRISE PASSED"
+    );
+}
+
+#[test]
+#[ignore = "requires nightly rust-src + factory_builder_pkg + qemu-system-x86_64"]
+fn paged_store_disk_growth_v1_to_12mib_read_first_persistence_under_qemu() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let _guard = QEMU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(qemu) = find_qemu() else {
+        panic!("qemu-system-x86_64 not found");
+    };
+    let root = workspace_root();
+    let images_dir = root.join("target").join("cuttle_images").join("disk_grow_v1_12mib");
+    let _ = std::fs::remove_dir_all(&images_dir);
+    std::fs::create_dir_all(&images_dir).expect("create disk_grow_v1_12mib dir");
+
+    let bios = images_dir.join("bios.img");
+    let kernel_crate = root.join("target_enterprise_kernel");
+    let pkg_crate = factory_builder::locate_pkg_crate().expect("locate_pkg_crate");
+    let elf = factory_builder::build_kernel(&kernel_crate).expect("build_kernel");
+    factory_builder::package_kernel_via_pkg(&pkg_crate, &elf, &bios, None)
+        .expect("package_kernel_via_pkg for disk-growth test");
+
+    let key_path = images_dir.join("device_secret_key.bin");
+    factory_builder::ensure_device_secret_key(&key_path).expect("ensure_device_secret_key");
+
+    // Start with a 4 MiB (8,192-sector) AHCI disk -> formats CTTLPGS1 v1.
+    let ahci_disk = images_dir.join("ahci_grow.img");
+    std::fs::write(&ahci_disk, vec![0u8; 4 * 1024 * 1024]).expect("init 4 MiB ahci_grow.img");
+
+    let run_ahci_boot = |commands: &[&str]| -> (String, bool) {
+        let mut qproc = Command::new(&qemu)
+            .args(smoke_accel_args())
+            .arg("-cpu")
+            .arg(PINNED_QEMU_CPU_MODEL)
+            .args(["-smp", "4"])
+            .arg("-fw_cfg")
+            .arg(format!(
+                "name={},file={}",
+                factory_builder::FW_CFG_DEVICE_KEY_NAME,
+                key_path.display()
+            ))
+            .arg("-drive")
+            .arg(format!("format=raw,file={},if=ide", bios.display()))
+            .arg("-drive")
+            .arg(format!(
+                "if=none,id=ahd0,format=raw,file={}",
+                ahci_disk.display()
+            ))
+            .args(["-device", "ahci,id=ahci0", "-device", "ide-hd,drive=ahd0,bus=ahci0.0"])
+            .args([
+                "-serial",
+                "stdio",
+                "-display",
+                "none",
+                "-no-reboot",
+                "-m",
+                "256M",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn disk-growth QEMU");
+
+        let mut stdout = qproc.stdout.take().expect("disk-growth qemu stdout");
+        let mut stdin = qproc.stdin.take().expect("disk-growth qemu stdin");
+        let buf = Arc::new(Mutex::new(String::new()));
+        let buf_bg = Arc::clone(&buf);
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut g) = buf_bg.lock() {
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(75);
+        let mut sent = false;
+        let mut reached = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(80));
+            let snap = buf.lock().map(|g| g.clone()).unwrap_or_default();
+            if snap.contains("CUTTLE-TE PANIC") {
+                break;
+            }
+            if !sent && snap.contains("cuttle> ") {
+                std::thread::sleep(Duration::from_millis(50));
+                for c in commands {
+                    let prompts_before = buf
+                        .lock()
+                        .map(|g| g.matches("cuttle> ").count())
+                        .unwrap_or(0);
+                    let payload = format!("{c}\n");
+                    for ch in payload.as_bytes().chunks(8) {
+                        let _ = stdin.write_all(ch);
+                        let _ = stdin.flush();
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    if !matches!(*c, "halt" | "reboot" | "poweroff") {
+                        let wait_until = Instant::now() + Duration::from_secs(15);
+                        while Instant::now() < wait_until {
+                            let cur = buf
+                                .lock()
+                                .map(|g| g.matches("cuttle> ").count())
+                                .unwrap_or(0);
+                            if cur > prompts_before {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                sent = true;
+            }
+            if sent && snap.contains("system halting...") {
+                reached = true;
+                break;
+            }
+        }
+        drop(stdin);
+        let _ = qproc.kill();
+        let _ = qproc.wait();
+        let _ = reader.join();
+        let log = buf
+            .lock()
+            .map(|g| g.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        (log, reached)
+    };
+
+    // Boot #1 on 4 MiB disk: write SQL + VFS state on CTTLPGS1 v1.
+    let (log1, ok1) = run_ahci_boot(&[
+        "sql CREATE TABLE grow_t (id INT, note TEXT)",
+        "sql INSERT INTO grow_t VALUES (1, 'written-on-4mib-v1')",
+        "write /var/grow_v1.txt v1-4mib-payload",
+        "sync",
+        "halt",
+    ]);
+    assert!(
+        ok1
+            && log1.contains("AHCI_HW identify OK sectors=8192")
+            && log1.contains("INSERT 1")
+            && log1.contains("wrote 16 bytes to /var/grow_v1.txt")
+            && log1.contains("sync: ok ")
+            && !log1.contains("STORAGE FAULT")
+            && !log1.contains("CUTTLE-TE PANIC"),
+        "Disk-growth Boot #1 (4 MiB v1) failed!\n{log1}"
+    );
+
+    // Confirm raw on-disk superblock at LBA 2048/2049 is CTTLPGS1 v1 (`ver == 1`, reserved `sec[52..56] == [0; 4]`).
+    let raw_v1 = std::fs::read(&ahci_disk).expect("read 4 MiB ahci_grow.img");
+    assert_eq!(raw_v1.len(), 4 * 1024 * 1024);
+    let found_v1_sb = [2048usize, 2049usize].into_iter().any(|lba| {
+        let off = lba * 512;
+        let sec = &raw_v1[off..off + 512];
+        let ver = u16::from_le_bytes([sec[8], sec[9]]);
+        &sec[0..8] == b"CTTLPGS1" && ver == 1 && sec[52..56] == [0u8; 4]
+    });
+    assert!(
+        found_v1_sb,
+        "4 MiB disk did not commit a CTTLPGS1 format v1 superblock (ver=1, reserved bytes [52..56]=0)!"
+    );
+
+    // Grow the backing disk image past the 8 MiB v1->v2 boundary (4 MiB -> 12 MiB).
+    let grow_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&ahci_disk)
+        .expect("open ahci_grow.img for growth");
+    grow_file
+        .set_len(12 * 1024 * 1024)
+        .expect("grow ahci_grow.img to 12 MiB");
+    drop(grow_file);
+
+    // Boot #2 on grown 12 MiB disk: read-first superblock recovery MUST restore all v1 SQL/VFS
+    // intact without STORAGE FAULT, and allow subsequent durable commits on the resized disk.
+    let (log2, ok2) = run_ahci_boot(&[
+        "sql SELECT * FROM grow_t",
+        "cat /var/grow_v1.txt",
+        "sql INSERT INTO grow_t VALUES (2, 'after-12mib-grow')",
+        "write /var/grow_v2.txt post-growth-payload",
+        "sync",
+        "halt",
+    ]);
+    assert!(
+        ok2
+            && log2.contains("AHCI_HW identify OK sectors=24576")
+            && log2.contains("CONTINUITY resume OK")
+            && log2.contains("SHELL resume OK")
+            && log2.contains("1|written-on-4mib-v1")
+            && log2.contains("v1-4mib-payload")
+            && log2.contains("INSERT 1")
+            && log2.contains("wrote 20 bytes to /var/grow_v2.txt")
+            && log2.contains("sync: ok ")
+            && !log2.contains("STORAGE FAULT")
+            && !log2.contains("CUTTLE-TE PANIC"),
+        "Disk-growth Boot #2 (4 MiB -> 12 MiB read-first recovery) failed!\n{log2}"
+    );
+
+    // Boot #3 on grown 12 MiB disk: verify BOTH pre-growth v1 and post-growth writes persist.
+    let (log3, ok3) = run_ahci_boot(&[
+        "sql SELECT * FROM grow_t",
+        "cat /var/grow_v1.txt",
+        "cat /var/grow_v2.txt",
+        "halt",
+    ]);
+    let _ = std::fs::remove_dir_all(&images_dir);
+    assert!(
+        ok3
+            && log3.contains("AHCI_HW identify OK sectors=24576")
+            && log3.contains("CONTINUITY resume OK")
+            && log3.contains("SHELL resume OK")
+            && log3.contains("1|written-on-4mib-v1")
+            && log3.contains("2|after-12mib-grow")
+            && log3.contains("v1-4mib-payload")
+            && log3.contains("post-growth-payload")
+            && !log3.contains("STORAGE FAULT")
+            && !log3.contains("CUTTLE-TE PANIC"),
+        "Disk-growth Boot #3 (post-growth persistence) failed!\n{log3}"
+    );
+    eprintln!(
+        "smoke[disk-growth]: 4 MiB CTTLPGS1 v1 -> 12 MiB live disk resize read-first recovery + 3-boot persistence PASSED"
+    );
+}
+
+#[test]
 fn workspace_root_has_kernel_and_pkg_dirs() {
     // Cheap non-ignored test: at least confirm the directory layout is
     // intact. Useful so we catch a missing kernel crate even when
@@ -3558,6 +4075,12 @@ fn workspace_root_has_kernel_and_pkg_dirs() {
 fn required_banners_include_https_up_with_rdrand_and_provisioned() {
     assert!(REQUIRED_BANNERS.contains(
         &"HTTPS UP port=443 tls13=rustls entropy=rdrand provisioned=1 cert_sha256="
+    ));
+    assert!(REQUIRED_BANNERS.contains(
+        &"HTTPS compose OK slots=64 port=443 tls13=rustls bytes=882 sha=83e47624"
+    ));
+    assert!(REQUIRED_BANNERS.contains(
+        &"RING3_ENTERPRISE OK spawn=1 pipe=1 mmap_wx=1 cap_drop=1 waitpid=1 leak=0"
     ));
 }
 
