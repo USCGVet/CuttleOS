@@ -1810,6 +1810,8 @@ impl ProcessTable {
         )
     }
 
+    // Internal process-creation helper threading capability mask, morph seed, service tag,
+    // parent PID, optional FD-inheritance source slot, and physical frame allocator.
     #[allow(clippy::too_many_arguments)]
     fn spawn_elf64_with_parent<S: PageFrameSource>(
         &mut self,
@@ -1931,7 +1933,11 @@ impl ProcessTable {
         if hdr.entry < load_bias {
             return Err(ProcError::EntryNotExecutable);
         }
-        let use_ext_elf = max_rel_end > (PROC_MAX_ELF_LOW_PAGES as u64) * 4096;
+        let low_limit = (PROC_MAX_ELF_LOW_PAGES as u64) * 4096;
+        if hdr.etype != ELF_ET_DYN && load_bias == slot_base_va && max_rel_end > low_limit {
+            return Err(ProcError::SegmentOutOfBounds);
+        }
+        let use_ext_elf = load_bias == slot_elf_ext_va || max_rel_end > low_limit;
         let total_elf_pages = max_rel_end.div_ceil(4096) as usize;
 
         // Initialize the PCB and `ProcAddressSpace` directly in place (`self.procs[slot]`).
@@ -2250,6 +2256,23 @@ impl ProcessTable {
             let chunk = (4096 - page_off).min(out.len() - done);
             source.read_frame_bytes(pa, page_off, &mut out[done..done + chunk]);
             done += chunk;
+        }
+        Ok(())
+    }
+
+    fn validate_user_readable(&self, slot: usize, user_va: u64, len: usize) -> Result<(), ProcError> {
+        if slot >= MAX_PROCS {
+            return Err(ProcError::InvalidPid);
+        }
+        let vm = &self.procs[slot].vm;
+        let mut chk = 0usize;
+        while chk < len {
+            let cur_va = user_va
+                .checked_add(chk as u64)
+                .ok_or(ProcError::BadUserPointer)?;
+            let (_pa, page_off, _writable) =
+                vm.translate_user_va(cur_va).ok_or(ProcError::BadUserPointer)?;
+            chk += (4096 - page_off).min(len - chk);
         }
         Ok(())
     }
@@ -2810,11 +2833,15 @@ impl ProcessTable {
             return (-PROC_E2BIG) as u64;
         }
         let elf_len = elf_len_u64 as usize;
+        // Validate every mapped user page BEFORE reserving up to 4 MiB of kernel heap.
+        if self.validate_user_readable(slot, elf_ptr, elf_len).is_err() {
+            return (-(Errno::EFAULT as i64)) as u64;
+        }
         let mut elf_buf = Vec::new();
         if elf_buf.try_reserve_exact(elf_len).is_err() {
             return (-PROC_ENOMEM) as u64;
         }
-        elf_buf.resize(elf_len, 0u8);
+        elf_buf.resize_with(elf_len, || 0u8);
         if self.read_user_bytes(slot, elf_ptr, &mut elf_buf, source).is_err() {
             return (-(Errno::EFAULT as i64)) as u64;
         }
@@ -2881,7 +2908,14 @@ impl ProcessTable {
         let want_pid: Option<u32> = if target_i64 <= 0 {
             None
         } else {
-            u32::try_from(target_i64).ok()
+            match u32::try_from(target_i64) {
+                Ok(wp) => Some(wp),
+                Err(_) => {
+                    tf.rax = (-PROC_ECHILD) as u64;
+                    self.procs[slot].trap_frame = tf;
+                    return SyscallStepOutcome::Continue;
+                }
+            }
         };
 
         let mut found_matching = false;
@@ -3161,6 +3195,8 @@ impl ProcessTable {
         SyscallStepOutcome::Continue
     }
 
+    // Private syscall dispatcher forwarding 6 architectural ABI registers plus slot, trap frame,
+    // PID, explicit capability mask, monotonic clock, and physical frame allocator.
     #[allow(clippy::too_many_arguments)]
     fn handle_std_syscall<S: PageFrameSource>(
         &mut self,
@@ -5457,6 +5493,188 @@ mod tests {
         );
         assert_eq!(table.open_pipe_count(), 0, "exit must auto-close all pipe FDs");
         assert_eq!(arena.allocated_count(), 0, "exit must reclaim 100% of frames");
+    }
+
+    #[test]
+    fn verifier2_regressions_waitpid_u64_spawn_efault_and_et_exec_load_bias() {
+        let mut arena = HostFrameArena::new(2048);
+        let mut table = ProcessTable::new();
+        let mut parent_elf = [0u8; 2048];
+        let mut child_elf = [0u8; 2048];
+        let p_len = build_elf64_program(ElfProgramKind::EnterpriseParentSuite, 21, &mut parent_elf);
+        let c_len = build_elf64_program(ElfProgramKind::EnterpriseChildWorker, 22, &mut child_elf);
+
+        let (_parent_pid, pslot) = table
+            .spawn_elf64(
+                &parent_elf[..p_len],
+                SVC_CAP_EXEC | SVC_CAP_IPC,
+                21,
+                None,
+                &mut arena,
+            )
+            .expect("parent must spawn");
+        let ipc_va = table.procs[pslot].vm.ipc_page_va();
+        table
+            .write_user_bytes(pslot, ipc_va, &child_elf[..c_len], &mut arena)
+            .unwrap();
+
+        // Regression 2: `PROC_SYS_SPAWN` with unmapped `elf_ptr` and `4 MiB` length MUST reject
+        // with `-EFAULT` BEFORE allocating any kernel heap buffer and without leaking frames.
+        let frames_before_spawn = arena.allocated_count();
+        let mut tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_SPAWN;
+        tf.rdi = 0x0000_0000_DEAD_0000;
+        tf.rsi = PROC_MAX_SPAWN_ELF_BYTES as u64;
+        tf.rdx = 0;
+        tf.r10 = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 1, &mut arena);
+        assert_eq!(
+            table.procs[pslot].trap_frame.rax,
+            (-(Errno::EFAULT as i64)) as u64,
+            "unmapped 4 MiB spawn pointer must fail closed with -EFAULT"
+        );
+        assert_eq!(arena.allocated_count(), frames_before_spawn);
+
+        // Regression 1: `PROC_SYS_WAITPID` with `target_arg > u32::MAX` (`1 << 32`, `u32::MAX + 1`)
+        // MUST fail closed with `-PROC_ECHILD` and MUST NOT match or reap an exited child!
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_SPAWN;
+        tf.rdi = ipc_va;
+        tf.rsi = c_len as u64;
+        tf.rdx = 0;
+        tf.r10 = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 2, &mut arena);
+        let child_pid = table.procs[pslot].trap_frame.rax as u32;
+        let cslot = table.slot_by_pid(child_pid).expect("child slot must exist");
+
+        let mut ctf = table.procs[cslot].trap_frame;
+        ctf.rax = SYS_EXIT;
+        ctf.rdi = 42;
+        assert_eq!(
+            table.handle_syscall(cslot, ctf, 0, 3, &mut arena),
+            SyscallStepOutcome::Exited(42)
+        );
+        assert_eq!(table.procs[cslot].state, ProcState::Exited);
+
+        let status_va = table.procs[pslot].vm.base_va + 0x3020;
+        for bad_pid in [1u64 << 32, (u32::MAX as u64) + 1, i64::MAX as u64] {
+            tf = table.procs[pslot].trap_frame;
+            tf.rax = PROC_SYS_WAITPID;
+            tf.rdi = bad_pid;
+            tf.rsi = status_va;
+            tf.rdx = 0;
+            let _ = table.handle_syscall(pslot, tf, 0, 4, &mut arena);
+            assert_eq!(
+                table.procs[pslot].trap_frame.rax,
+                (-PROC_ECHILD) as u64,
+                "waitpid({bad_pid:#x}) must reject PID > u32::MAX with -ECHILD"
+            );
+            assert_eq!(
+                table.procs[cslot].state,
+                ProcState::Exited,
+                "waitpid({bad_pid:#x}) must NOT reap unrelated exited child"
+            );
+        }
+
+        // Exact child PID still reaps cleanly afterwards.
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = PROC_SYS_WAITPID;
+        tf.rdi = child_pid as u64;
+        tf.rsi = status_va;
+        tf.rdx = 0;
+        let _ = table.handle_syscall(pslot, tf, 0, 5, &mut arena);
+        assert_eq!(table.procs[pslot].trap_frame.rax, child_pid as u64);
+        assert_eq!(table.procs[cslot].state, ProcState::Unused);
+
+        // Exit parent so slot 0 is free for deterministic `ET_EXEC` address checks.
+        tf = table.procs[pslot].trap_frame;
+        tf.rax = SYS_EXIT;
+        tf.rdi = 0;
+        assert_eq!(
+            table.handle_syscall(pslot, tf, 0, 6, &mut arena),
+            SyscallStepOutcome::Exited(0)
+        );
+        table.free_reaped_slot(pslot);
+        assert_eq!(arena.allocated_count(), 0);
+
+        // Regression 3a: `ET_EXEC` (`<= 1 MiB`) linked at `slot_elf_ext_va` MUST map at
+        // `slot_elf_ext_va` (NOT relocated down to `slot_base_va`).
+        let slot0_base_va = (PROC_PML4_BASE_SLOT as u64) << 39;
+        let slot0_ext_va = slot0_base_va + (PROC_ELF_EXT_FIRST_PD as u64) * 0x0020_0000;
+        let make_et_exec = |base: u64, data_memsz: u64| -> Vec<u8> {
+            let mut img = alloc::vec![0u8; 4096];
+            img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+            img[4] = 2; // ELF64
+            img[5] = 1; // LE
+            img[6] = 1; // version
+            img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[24..32].copy_from_slice(&(base + 0x1000).to_le_bytes()); // e_entry
+            img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+            img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            img[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+            // PT_LOAD[0]: .text RX at `base + 0x1000`
+            let ph0 = 64usize;
+            img[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+            img[ph0 + 8..ph0 + 16].copy_from_slice(&0x200u64.to_le_bytes());
+            img[ph0 + 16..ph0 + 24].copy_from_slice(&(base + 0x1000).to_le_bytes());
+            img[ph0 + 24..ph0 + 32].copy_from_slice(&(base + 0x1000).to_le_bytes());
+            img[ph0 + 32..ph0 + 40].copy_from_slice(&8u64.to_le_bytes());
+            img[ph0 + 40..ph0 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+            img[ph0 + 48..ph0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            img[0x200..0x208].copy_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x90]);
+            // PT_LOAD[1]: .bss RW at `base + 0x2000`
+            let ph1 = 64 + 56;
+            img[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[ph1 + 4..ph1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+            img[ph1 + 8..ph1 + 16].copy_from_slice(&0x300u64.to_le_bytes());
+            img[ph1 + 16..ph1 + 24].copy_from_slice(&(base + 0x2000).to_le_bytes());
+            img[ph1 + 24..ph1 + 32].copy_from_slice(&(base + 0x2000).to_le_bytes());
+            img[ph1 + 32..ph1 + 40].copy_from_slice(&0u64.to_le_bytes());
+            img[ph1 + 40..ph1 + 48].copy_from_slice(&data_memsz.to_le_bytes());
+            img[ph1 + 48..ph1 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            img
+        };
+
+        let small_ext_exec = make_et_exec(slot0_ext_va, 0x1000);
+        let (_ext_pid, ext_slot) = table
+            .spawn_elf64(&small_ext_exec, 0, 30, None, &mut arena)
+            .expect("<= 1 MiB ET_EXEC linked at slot_elf_ext_va must spawn");
+        assert_eq!(ext_slot, 0);
+        assert_eq!(
+            table.procs[ext_slot].vm.elf_base_va, slot0_ext_va,
+            "ET_EXEC linked at slot_elf_ext_va must stay mapped at slot_elf_ext_va"
+        );
+        assert_eq!(table.procs[ext_slot].trap_frame.rip, slot0_ext_va + 0x1000);
+        assert_ne!(table.procs[ext_slot].vm.pt_elf_ext_pa[0], 0);
+        let mut insn = [0u8; 8];
+        table
+            .read_user_bytes(ext_slot, slot0_ext_va + 0x1000, &mut insn, &arena)
+            .expect("ET_EXEC code must be readable at linked slot_elf_ext_va");
+        assert_eq!(&insn, &[0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x90]);
+        assert!(
+            table
+                .read_user_bytes(ext_slot, slot0_base_va + 0x1000, &mut insn, &arena)
+                .is_err(),
+            "ET_EXEC linked at slot_elf_ext_va must NOT be mapped at slot_base_va"
+        );
+        table.procs[ext_slot].vm.release_all_frames(&mut arena);
+        table.procs[ext_slot].state = ProcState::Exited;
+        table.free_reaped_slot(ext_slot);
+        assert_eq!(arena.allocated_count(), 0);
+
+        // Regression 3b: `ET_EXEC` (`> 1 MiB`) linked at `slot_base_va` MUST fail closed with
+        // `SegmentOutOfBounds` (never silently relocated up to `slot_elf_ext_va`) and leak 0 frames!
+        let oversized_low_exec = make_et_exec(slot0_base_va, 0x0018_0000); // ends at 1.5 MiB > 1 MiB
+        assert_eq!(
+            table.spawn_elf64(&oversized_low_exec, 0, 31, None, &mut arena),
+            Err(ProcError::SegmentOutOfBounds),
+            "ET_EXEC > 1 MiB linked at slot_base_va must reject rather than silently relocate"
+        );
+        assert_eq!(arena.allocated_count(), 0);
     }
 }
 
