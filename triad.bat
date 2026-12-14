@@ -11,6 +11,12 @@ REM Unified Triad Endpoint & Command Center:
 REM   http://127.0.0.1:18080/app
 REM   http://127.0.0.1:18080/sql?SELECT+*+FROM+kv
 REM
+REM Each VM runs a kernel compiled with its own layout seed (different function and data
+REM addresses per node). The controller builds those kernels on first start (about 2 minutes
+REM each, 4 by default) and caches them in target\cuttle_images\layouts.
+REM Pass --layout-seeds a,b,c[,spare...] to choose them, or --shared-layout to morph all three
+REM nodes from the one unseeded kernel build (same addresses on every node).
+REM
 REM Pass --gui to also open the 3 native QEMU 1280x720 console windows.
 REM Pass --accel auto|whpx|tcg (or set CUTTLE_ACCEL) to pick the QEMU accelerator;
 REM auto = WHPX (Hyper-V hardware virtualization) when it works here, else TCG.
@@ -34,6 +40,10 @@ if not exist "%BINMORPH_EXE%" (
     cargo build --release -p cuttle-binmorph -p factory_builder
     popd
 )
+
+REM The unseeded base kernel and run_bios.img are only used with --shared-layout.
+echo %* | findstr /C:"--shared-layout" >nul
+if errorlevel 1 goto :launch_triad
 
 if not exist "%BASE_ELF%" goto :build_base
 if not exist "%BIOS_IMG%" goto :build_base

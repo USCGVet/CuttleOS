@@ -33,19 +33,10 @@ if not exist "%BINMORPH_EXE%" (
     popd
 )
 
-if not exist "%BASE_ELF%" goto :build_base
-if not exist "%BIOS_IMG%" goto :build_base
-goto :launch_fleet
-
-:build_base
-echo [1/2] Building base kernel ELF and BIOS image...
+REM Every farm's three VMs run kernels compiled with their own layout seeds. The Triad
+REM controller builds those kernels on first start (about 2 minutes each, 4 by default) and
+REM caches them in target\cuttle_images\layouts, so no base kernel is built here.
 if not exist "%IMAGES_DIR%" mkdir "%IMAGES_DIR%"
-pushd "%ROOT%"
-cargo run -p factory_builder --release --quiet -- build-kernel --kernel-crate "%KERNEL_CRATE%" > "%KERNEL_PATH_FILE%"
-set /p ELF_PATH=<"%KERNEL_PATH_FILE%"
-cargo run -p factory_builder --release --quiet -- --candidate "%ELF_PATH%" --out "%BIOS_IMG%"
-popd
 
-:launch_fleet
 echo [2/2] Starting the Cuttle fleet provider...
 python "%ROOT%\tools\cuttle_fleet.py" %*

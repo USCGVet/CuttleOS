@@ -714,6 +714,42 @@ pub fn build_kernel_with_layout_seed_and_prod(
     layout_seed: Option<u64>,
     prod: bool,
 ) -> Result<PathBuf> {
+    build_kernel_in_target_dir(kernel_crate_dir, layout_seed, prod, None)
+}
+
+/// Build a layout-seeded kernel variant in its own Cargo target directory
+/// ([`kernel_variant_target_dir`]) and return the absolute path of its ELF.
+///
+/// A seeded build through [`build_kernel_with_layout_seed`] writes to the default
+/// target directory, so it replaces the unseeded ELF that `run.bat`, the QEMU smoke
+/// tests, `binmorph` and `mtd_metrics` read. The Triad controller builds one variant
+/// per node layout; it uses this entry point so those builds leave the default ELF
+/// alone. The returned path is overwritten by the next variant build, so a caller
+/// that keeps several variants copies each one out first.
+pub fn build_kernel_variant(
+    kernel_crate_dir: &Path,
+    layout_seed: u64,
+    prod: bool,
+) -> Result<PathBuf> {
+    let kernel_crate_dir_abs = fs::canonicalize(kernel_crate_dir).with_context(|| {
+        format!(
+            "factory_builder: kernel crate dir {} does not exist",
+            kernel_crate_dir.display()
+        )
+    })?;
+    let target_dir = kernel_variant_target_dir(&kernel_crate_dir_abs, prod);
+    build_kernel_in_target_dir(&kernel_crate_dir_abs, Some(layout_seed), prod, Some(&target_dir))
+}
+
+/// Shared implementation of [`build_kernel_with_layout_seed_and_prod`] and
+/// [`build_kernel_variant`]. `target_dir_override` of `None` keeps the historical
+/// directories from [`kernel_target_dir`].
+fn build_kernel_in_target_dir(
+    kernel_crate_dir: &Path,
+    layout_seed: Option<u64>,
+    prod: bool,
+    target_dir_override: Option<&Path>,
+) -> Result<PathBuf> {
     // Resolve to an absolute path up front: cargo is spawned with
     // `current_dir(kernel_crate_dir)` below, so a relative
     // `--manifest-path` (e.g. `--kernel-crate target_enterprise_kernel`)
@@ -747,7 +783,10 @@ pub fn build_kernel_with_layout_seed_and_prod(
     // flags would be silently dropped and cargo would try to link
     // against MSVC for the host target. We also clear `RUSTUP_TOOLCHAIN`
     // (set by the parent test runner) so rust-toolchain.toml wins.
-    let target_dir = kernel_target_dir(kernel_crate_dir, prod);
+    let target_dir = match target_dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None => kernel_target_dir(kernel_crate_dir, prod),
+    };
     let mut cmd = Command::new("cargo");
     cmd.current_dir(kernel_crate_dir)
         .env_remove("RUSTUP_TOOLCHAIN")
@@ -757,7 +796,7 @@ pub fn build_kernel_with_layout_seed_and_prod(
         .arg("--release")
         .arg("--manifest-path")
         .arg(&manifest);
-    if prod {
+    if prod || target_dir_override.is_some() {
         cmd.arg("--target-dir").arg(&target_dir);
     }
     // Compose reproducible CARGO_ENCODED_RUSTFLAGS from the inherited base +
@@ -807,7 +846,7 @@ pub fn build_kernel_with_layout_seed_and_prod(
             manifest.display()
         );
     }
-    let elf = kernel_elf_path(kernel_crate_dir, prod);
+    let elf = kernel_elf_path_in(&target_dir);
     if !elf.exists() {
         let alt = target_dir
             .join("release")
@@ -836,9 +875,24 @@ pub fn kernel_target_dir(kernel_crate_dir: &Path, prod: bool) -> PathBuf {
     }
 }
 
+/// Resolve the Cargo target directory for layout-seeded variant builds of `kernel_crate_dir`
+/// ([`build_kernel_variant`]): `target/variant`, or `target/variant-prod` for `prod` builds.
+///
+/// Neither is a directory [`kernel_target_dir`] returns, so a variant build never replaces
+/// the default or the production kernel ELF.
+pub fn kernel_variant_target_dir(kernel_crate_dir: &Path, prod: bool) -> PathBuf {
+    let name = if prod { "variant-prod" } else { "variant" };
+    kernel_crate_dir.join("target").join(name)
+}
+
 /// Resolve the expected bare-metal release ELF path inside [`kernel_target_dir`].
 pub fn kernel_elf_path(kernel_crate_dir: &Path, prod: bool) -> PathBuf {
-    kernel_target_dir(kernel_crate_dir, prod)
+    kernel_elf_path_in(&kernel_target_dir(kernel_crate_dir, prod))
+}
+
+/// Resolve the bare-metal release ELF path inside an explicit Cargo target directory.
+pub fn kernel_elf_path_in(target_dir: &Path) -> PathBuf {
+    target_dir
         .join("x86_64-unknown-none")
         .join("release")
         .join("target_enterprise_kernel")
@@ -1469,6 +1523,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variant_kernel_target_dirs_are_isolated_from_default_and_prod_kernel_elfs() {
+        let kdir = Path::new("target_enterprise_kernel");
+        let dirs = [
+            kernel_target_dir(kdir, false),
+            kernel_target_dir(kdir, true),
+            kernel_variant_target_dir(kdir, false),
+            kernel_variant_target_dir(kdir, true),
+        ];
+        for (i, a) in dirs.iter().enumerate() {
+            for b in dirs.iter().skip(i + 1) {
+                assert_ne!(a, b, "kernel target directories must be pairwise distinct");
+                assert_ne!(
+                    kernel_elf_path_in(a),
+                    kernel_elf_path_in(b),
+                    "kernel ELF paths must be pairwise distinct"
+                );
+            }
+        }
+        assert_eq!(kernel_elf_path(kdir, false), kernel_elf_path_in(&dirs[0]));
+        assert_eq!(kernel_elf_path(kdir, true), kernel_elf_path_in(&dirs[1]));
+        assert!(kernel_elf_path_in(&dirs[2]).starts_with(kdir.join("target").join("variant")));
     }
 
     #[test]

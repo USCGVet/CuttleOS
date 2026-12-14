@@ -74,6 +74,25 @@ def resolve_binmorph_exe(search_dir: Path | None = None) -> Path:
 
 BASE_BIOS = IMAGES_DIR / "run_bios.img"
 BINMORPH_EXE = resolve_binmorph_exe()
+KERNEL_CRATE = ROOT / "target_enterprise_kernel"
+# One kernel build per layout seed (`factory_builder build-kernel --layout-seed N --variant`),
+# cached here with its packaged BIOS image. See `ensure_layout_base`.
+LAYOUT_DIR = IMAGES_DIR / "layouts"
+# Default kernel layouts: one per node, plus one spare that a rolling morph rotates into.
+DEFAULT_LAYOUT_SEEDS = (7101, 7202, 7303, 7404)
+# Directories whose contents decide what a kernel build produces. A cached layout build is
+# reused only while the fingerprint of these is unchanged.
+KERNEL_SOURCE_DIRS = (
+    "contracts",
+    "target_enterprise",
+    "target_enterprise_kernel",
+    "factory_builder",
+    "factory_builder_pkg",
+)
+KERNEL_SOURCE_SUFFIXES = (".rs", ".toml", ".lock", ".json", ".ld", ".s", ".S")
+LAYOUT_BUILD_LOCK_STALE_SEC = 45 * 60.0
+LAYOUT_BUILD_LOCK_WAIT_SEC = 60 * 60.0
+_LAYOUT_BUILD_THREAD_LOCK = threading.Lock()
 DEVICE_KEY = ROOT / "device_secret_key.bin"
 # Tabbed live operations console served at /console (static page; actions use the operator token).
 CONSOLE_HTML = ROOT / "tools" / "triad_console.html"
@@ -105,6 +124,199 @@ def needs_base_bios_rebuild(
         return True
 
 
+def kernel_source_fingerprint(root: Path | None = None) -> str:
+    """
+    SHA-256 over the path and contents of every source and build-configuration file under
+    `KERNEL_SOURCE_DIRS` (skipping Cargo `target` directories). Two checkouts with the same
+    fingerprint build the same kernel for a given layout seed.
+    """
+    base = root if root is not None else ROOT
+    h = hashlib.sha256(b"cuttle-kernel-source-v1")
+    for top in KERNEL_SOURCE_DIRS:
+        top_dir = base / top
+        if not top_dir.is_dir():
+            continue
+        files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(top_dir):
+            dirnames[:] = sorted(d for d in dirnames if d not in ("target", ".git"))
+            for name in filenames:
+                if name.endswith(KERNEL_SOURCE_SUFFIXES):
+                    files.append(Path(dirpath) / name)
+        for f in sorted(files, key=lambda x: x.relative_to(base).as_posix()):
+            rel = f.relative_to(base).as_posix().encode("utf-8")
+            data = f.read_bytes()
+            h.update(len(rel).to_bytes(4, "little") + rel)
+            h.update(len(data).to_bytes(8, "little") + data)
+    return h.hexdigest()
+
+
+def validate_layout_seeds(seeds) -> tuple:
+    """
+    Check a `TriadSpec.layout_seeds` value and return it as a tuple of ints. An empty value
+    selects the shared layout (all nodes binmorph the one unseeded kernel build). Otherwise it
+    must hold at least 3 distinct seeds in `1..2**64`, one per node; any further seeds are spares.
+    """
+    out = tuple(seeds)
+    if not out:
+        return ()
+    for v in out:
+        if not isinstance(v, int) or isinstance(v, bool) or not (1 <= v < 2**64):
+            raise ValueError(f"layout seed must be an integer in 1..2**64-1, got {v!r}")
+    if len(set(out)) != len(out):
+        raise ValueError(f"layout seeds must be distinct, got {out!r}")
+    if len(out) < 3:
+        raise ValueError(f"per-node layouts need at least 3 layout seeds (one per node), got {len(out)}")
+    return out
+
+
+def parse_layout_seeds(text: str) -> tuple:
+    """Parse a `--layout-seeds` value (`7101,7202,7303[,spare...]`) into a validated tuple."""
+    parts = [x.strip() for x in str(text).split(",")]
+    if any(not x.isascii() or not x.isdigit() for x in parts):
+        raise ValueError(f"--layout-seeds must be comma-separated decimal integers, got {text!r}")
+    return validate_layout_seeds(tuple(int(x) for x in parts))
+
+
+def layout_base_paths(seed: int, layout_dir: Path | None = None) -> tuple:
+    """Return `(elf, bios_image, stamp)` cache paths for the kernel built with layout `seed`."""
+    d = layout_dir if layout_dir is not None else LAYOUT_DIR
+    stem = f"kernel_layout_{int(seed)}"
+    return d / f"{stem}.elf", d / f"{stem}.img", d / f"{stem}.json"
+
+
+def layout_base_is_fresh(seed: int, fingerprint: str, layout_dir: Path | None = None) -> bool:
+    """
+    True when the cached build for layout `seed` was made from sources with `fingerprint`, its
+    ELF still has the recorded SHA-256, and its BIOS image contains that ELF contiguously.
+    """
+    elf, bios, stamp = layout_base_paths(seed, layout_dir)
+    try:
+        meta = json.loads(stamp.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return False
+        if meta.get("seed") != int(seed) or meta.get("fingerprint") != fingerprint:
+            return False
+        elf_bytes = elf.read_bytes()
+        if not elf_bytes or hashlib.sha256(elf_bytes).hexdigest() != meta.get("elf_sha256"):
+            return False
+        return bios.read_bytes().find(elf_bytes) >= 0
+    except (OSError, ValueError):
+        return False
+
+
+def _acquire_layout_build_lock(lock_path: Path) -> None:
+    """
+    Take the cross-process layout build lock (an exclusively created file). All variant builds
+    share one Cargo target directory and one output path, so two controllers must not build at
+    once. A lock older than `LAYOUT_BUILD_LOCK_STALE_SEC` is treated as left by a dead process.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + LAYOUT_BUILD_LOCK_WAIT_SEC
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.close(fd)
+            return
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > LAYOUT_BUILD_LOCK_STALE_SEC:
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"Timed out waiting for the kernel layout build lock {lock_path}")
+            time.sleep(1.0)
+
+
+def build_layout_base(seed: int, fingerprint: str, layout_dir: Path | None = None) -> None:
+    """
+    Build the kernel with layout `seed` in the isolated variant target directory, copy the ELF
+    into the layout cache, package its BIOS image and write the freshness stamp.
+    """
+    elf, bios, stamp = layout_base_paths(seed, layout_dir)
+    elf.parent.mkdir(parents=True, exist_ok=True)
+    built = subprocess.run(
+        [
+            "cargo", "run", "-p", "factory_builder", "--release", "--quiet", "--",
+            "build-kernel", "--kernel-crate", str(KERNEL_CRATE),
+            "--layout-seed", str(int(seed)), "--variant",
+        ],
+        cwd=str(ROOT),
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    lines = [ln.strip() for ln in built.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError(f"factory_builder printed no kernel ELF path for layout seed {seed}")
+    built_elf = Path(lines[-1])
+    elf_bytes = built_elf.read_bytes()
+    if not elf_bytes.startswith(b"\x7fELF"):
+        raise RuntimeError(f"factory_builder output for layout seed {seed} is not an ELF: {built_elf}")
+    try:
+        stamp.unlink()
+    except FileNotFoundError:
+        pass
+    atomic_write_bytes(elf, elf_bytes)
+    subprocess.run(
+        [
+            "cargo", "run", "-p", "factory_builder", "--release", "--quiet", "--",
+            "--candidate", str(elf), "--out", str(bios),
+        ],
+        cwd=str(ROOT),
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    if bios.read_bytes().find(elf_bytes) < 0:
+        raise RuntimeError(f"Kernel ELF for layout seed {seed} is not stored contiguously in {bios}")
+    atomic_write_json(
+        stamp,
+        {
+            "seed": int(seed),
+            "fingerprint": fingerprint,
+            "elf_sha256": hashlib.sha256(elf_bytes).hexdigest(),
+        },
+    )
+
+
+def ensure_layout_base(seed: int, fingerprint: str, layout_dir: Path | None = None) -> tuple:
+    """
+    Return `(elf_path, bios_path)` for the kernel built with layout `seed`, building it first
+    (several minutes) unless a fresh cached build exists.
+    """
+    elf, bios, _stamp = layout_base_paths(seed, layout_dir)
+    if layout_base_is_fresh(seed, fingerprint, layout_dir):
+        return elf, bios
+    lock_path = elf.parent / ".layout_build.lock"
+    with _LAYOUT_BUILD_THREAD_LOCK:
+        _acquire_layout_build_lock(lock_path)
+        try:
+            if not layout_base_is_fresh(seed, fingerprint, layout_dir):
+                print(f"[layout] building kernel with layout seed {seed} (several minutes, cached afterwards)...", flush=True)
+                build_layout_base(seed, fingerprint, layout_dir)
+        finally:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+    if not layout_base_is_fresh(seed, fingerprint, layout_dir):
+        raise RuntimeError(f"Kernel layout build for seed {seed} did not produce a usable image")
+    return elf, bios
+
+
+@dataclass
+class LayoutBase:
+    """One kernel build that nodes binmorph: its ELF, its BIOS image, and where the ELF sits in it."""
+
+    seed: int | None  # layout seed, or None for the shared unseeded build
+    elf_path: Path | None
+    elf_bytes: bytes
+    bios_bytes: bytes
+    elf_offset: int
+
+
 @dataclass
 class TriadSpec:
     """
@@ -130,6 +342,12 @@ class TriadSpec:
     node_names: tuple = ("OS-1 (SQL-Data-A)", "OS-2 (SQL-Data-B)", "OS-3 (SQL-Parity)")
     node_roles: tuple = ("ACTIVE DATA STRIPE A", "ACTIVE DATA STRIPE B", "RAID PARITY & WITNESS")
     base_seeds: tuple = (100101, 200202, 300303)
+    # Kernel layout seeds. The first three are the nodes' layouts at boot: each node runs a
+    # kernel compiled with its own seed, so function and data addresses differ between nodes.
+    # Further seeds are spares: a rolling morph moves the node onto a layout no node is using.
+    # Empty = shared layout: every node binmorphs the one unseeded build, so all three have the
+    # same addresses and differ only inside functions.
+    layout_seeds: tuple = DEFAULT_LAYOUT_SEEDS
     vote_tables: tuple = ("kv",)  # SQL tables compared by the 2-of-3 vote (SQL-capable roles)
     provision_sql: tuple = ()  # statements committed once through the WAL after first boot
     cron_jobs: tuple = ()  # (interval_ticks, command) re-applied after every boot
@@ -933,6 +1151,8 @@ class TriadNode:
         self.http_port = http_port
         self.https_port = https_port
         self.current_seed = base_seed
+        # Layout seed of the kernel build this node's image is morphed from (None = shared build).
+        self.layout_seed: int | None = None
         self.show_gui = show_gui
         self.key_context = key_context
 
@@ -1238,40 +1458,9 @@ class TriadController:
             restrict_fn=restrict_file_permissions,
         )
 
-        if self.unit_test:
-            self.base_elf_bytes = b"\x7fELF" + b"\x00" * 60
-            self.base_bios_bytes = b"\x00" * 64 + self.base_elf_bytes + b"\x00" * 64
-            self.elf_offset_in_bios = 64
-        else:
-            if not BASE_ELF.exists():
-                raise RuntimeError(
-                    f"Base kernel ELF not found at {BASE_ELF}; build target_enterprise_kernel first."
-                )
-            self.base_elf_bytes = BASE_ELF.read_bytes()
-            if needs_base_bios_rebuild(BASE_ELF, BASE_BIOS, self.base_elf_bytes):
-                subprocess.run(
-                    [
-                        "cargo",
-                        "run",
-                        "-p",
-                        "factory_builder",
-                        "--release",
-                        "--quiet",
-                        "--",
-                        "--candidate",
-                        str(BASE_ELF),
-                        "--out",
-                        str(BASE_BIOS),
-                    ],
-                    cwd=str(ROOT),
-                    check=True,
-                )
-            self.base_bios_bytes = BASE_BIOS.read_bytes()
-            self.elf_offset_in_bios = self.base_bios_bytes.find(self.base_elf_bytes)
-            if self.elf_offset_in_bios < 0:
-                raise RuntimeError(
-                    "Base kernel ELF not found contiguously in run_bios.img; rebuild run_bios.img first."
-                )
+        self.layout_seeds = validate_layout_seeds(self.spec.layout_seeds)
+        self.layouts: dict = {}
+        self._load_layout_bases()
 
         s = self.spec
         self.nodes = [
@@ -1288,6 +1477,9 @@ class TriadController:
             )
             for i in (1, 2, 3)
         ]
+        if self.layout_seeds:
+            for n in self.nodes:
+                n.layout_seed = self.layout_seeds[n.node_id - 1]
 
         # Cron jobs live in each node's RAM and are cleared on every boot, so the controller
         # owns the desired list (spec defaults + jobs added through the API) and re-applies it.
@@ -2349,13 +2541,91 @@ class TriadController:
         safe_msg = msg.encode("ascii", errors="replace").decode("ascii")
         print(f"[{ts}] {self.spec.log_prefix}[{level}] {safe_msg}", flush=True)
 
+    def _load_layout_bases(self):
+        """
+        Fill `self.layouts` (layout seed -> `LayoutBase`). With per-node layouts that is one
+        kernel build per seed in `self.layout_seeds`, built on first use and cached; with the
+        shared layout it is the single unseeded `BASE_ELF` under key `None`.
+        """
+        if self.unit_test:
+            for seed in self.layout_seeds or (None,):
+                tag = b"" if seed is None else f"layout:{seed}".encode("ascii")
+                elf = b"\x7fELF" + b"\x00" * (60 - len(tag)) + tag
+                self.layouts[seed] = LayoutBase(seed, None, elf, b"\x00" * 64 + elf + b"\x00" * 64, 64)
+            return
+        if not self.layout_seeds:
+            if not BASE_ELF.exists():
+                raise RuntimeError(
+                    f"Base kernel ELF not found at {BASE_ELF}; build target_enterprise_kernel first."
+                )
+            elf_bytes = BASE_ELF.read_bytes()
+            if needs_base_bios_rebuild(BASE_ELF, BASE_BIOS, elf_bytes):
+                subprocess.run(
+                    [
+                        "cargo",
+                        "run",
+                        "-p",
+                        "factory_builder",
+                        "--release",
+                        "--quiet",
+                        "--",
+                        "--candidate",
+                        str(BASE_ELF),
+                        "--out",
+                        str(BASE_BIOS),
+                    ],
+                    cwd=str(ROOT),
+                    check=True,
+                )
+            bios_bytes = BASE_BIOS.read_bytes()
+            offset = bios_bytes.find(elf_bytes)
+            if offset < 0:
+                raise RuntimeError(
+                    "Base kernel ELF not found contiguously in run_bios.img; rebuild run_bios.img first."
+                )
+            self.layouts[None] = LayoutBase(None, BASE_ELF, elf_bytes, bios_bytes, offset)
+            return
+        fingerprint = kernel_source_fingerprint()
+        for seed in self.layout_seeds:
+            elf_path, bios_path = ensure_layout_base(seed, fingerprint)
+            elf_bytes = elf_path.read_bytes()
+            bios_bytes = bios_path.read_bytes()
+            offset = bios_bytes.find(elf_bytes)
+            if offset < 0:
+                raise RuntimeError(
+                    f"Kernel ELF for layout seed {seed} not found contiguously in {bios_path}"
+                )
+            self.layouts[seed] = LayoutBase(seed, elf_path, elf_bytes, bios_bytes, offset)
+
+    def next_free_layout_seed(self, node: TriadNode) -> int | None:
+        """
+        The next layout seed after `node`'s own, in `self.layout_seeds` ring order, that no node
+        is using. None when there is no spare (exactly three seeds, or the shared layout).
+        """
+        seeds = self.layout_seeds
+        if not seeds or node.layout_seed not in seeds:
+            return None
+        in_use = {n.layout_seed for n in self.nodes}
+        start = seeds.index(node.layout_seed)
+        for step in range(1, len(seeds)):
+            cand = seeds[(start + step) % len(seeds)]
+            if cand not in in_use:
+                return cand
+        return None
+
     def morph_node_image(
-        self, node: TriadNode, new_seed: int, release_version: int | None = None
+        self,
+        node: TriadNode,
+        new_seed: int,
+        release_version: int | None = None,
+        rotate_layout: bool = False,
     ):
         """
-        Run binmorph.exe (~250ms), stage the spliced BIOS image into the node's inactive A/B
-        slot (`slot_a_nodeN.img` or `slot_b_nodeN.img`), and copy it to `node.bios_img`.
-        Enforces anti-rollback against `self.min_allowed_version`.
+        Run binmorph.exe (~250ms) on the node's kernel layout build, stage the spliced BIOS image
+        into the node's inactive A/B slot (`slot_a_nodeN.img` or `slot_b_nodeN.img`), and copy it
+        to `node.bios_img`. With `rotate_layout`, the node first moves to a spare layout that no
+        node is using (when the spec has one), so its function and data addresses change as well
+        as its instruction encodings. Enforces anti-rollback against `self.min_allowed_version`.
         """
         ver = (
             int(release_version)
@@ -2372,10 +2642,16 @@ class TriadController:
                 f"AB_ROLLBACK: release version {ver} is below min_allowed_version {self.min_allowed_version}"
             )
         t0 = time.perf_counter()
+        layout_seed = node.layout_seed
+        if rotate_layout:
+            spare = self.next_free_layout_seed(node)
+            if spare is not None:
+                layout_seed = spare
+        base = self.layouts[layout_seed]
         node.current_seed = new_seed
         if self.unit_test:
             seed_digest = hashlib.sha256(f"unit-morph:{node.node_id}:{new_seed}:{ver}".encode("ascii")).digest()
-            morphed_bytes = seed_digest + self.base_elf_bytes[len(seed_digest) :]
+            morphed_bytes = seed_digest + base.elf_bytes[len(seed_digest) :]
             node.morphed_elf.write_bytes(morphed_bytes)
             stderr_line = f"binmorph: unit_test seed={new_seed} version={ver}"
         else:
@@ -2383,7 +2659,7 @@ class TriadController:
             cmd = [
                 str(bm_exe),
                 "--in",
-                str(BASE_ELF),
+                str(base.elf_path),
                 "--out",
                 str(node.morphed_elf),
                 "--seed",
@@ -2392,7 +2668,7 @@ class TriadController:
             res = subprocess.run(cmd, capture_output=True, text=True, check=True)
             stderr_line = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else ""
             morphed_bytes = node.morphed_elf.read_bytes()
-        if len(morphed_bytes) != len(self.base_elf_bytes):
+        if len(morphed_bytes) != len(base.elf_bytes):
             raise RuntimeError("binmorph output ELF size mismatch")
 
         node.elf_sha256 = extract_text_sha256(morphed_bytes)
@@ -2400,9 +2676,9 @@ class TriadController:
 
         # Splice morphed ELF directly into BIOS image at exact offset and stage into A/B slot
         bios_copy = bytes(
-            bytearray(self.base_bios_bytes[: self.elf_offset_in_bios])
+            bytearray(base.bios_bytes[: base.elf_offset])
             + bytearray(morphed_bytes)
-            + bytearray(self.base_bios_bytes[self.elf_offset_in_bios + len(morphed_bytes) :])
+            + bytearray(base.bios_bytes[base.elf_offset + len(morphed_bytes) :])
         )
         if not node.slot_a_img.exists():
             target_slot = "a"
@@ -2417,6 +2693,7 @@ class TriadController:
         atomic_write_bytes(node.bios_img, bios_copy)
         node._staged_slot = target_slot
         node.release_version = ver
+        node.layout_seed = layout_seed
         node.morph_count += 1
         elapsed_sec = max(0.0, time.perf_counter() - t0)
         self.last_morph_duration_sec = elapsed_sec
@@ -2425,7 +2702,8 @@ class TriadController:
             self.verify_and_record_release(node, ver, node.elf_sha256, new_seed, slot="a")
         self.log_event(
             "MORPH",
-            f"{node.name}: binmorph seed={new_seed} slot={target_slot} v{ver} completed in {node.last_morph_ms}ms "
+            f"{node.name}: binmorph seed={new_seed} layout={'shared' if layout_seed is None else layout_seed} "
+            f"slot={target_slot} v{ver} completed in {node.last_morph_ms}ms "
             f"(sha256={node.elf_sha256[:12]}.. | {node.morph_stats})",
         )
 
@@ -4854,6 +5132,7 @@ class TriadController:
             prev_slot = node.active_slot
             prev_slot_img = node.slot_a_img if prev_slot == "a" else node.slot_b_img
             prev_seed = node.current_seed
+            prev_layout = node.layout_seed
             prev_sha = node.elf_sha256
             prev_ver = node.release_version
 
@@ -4891,9 +5170,9 @@ class TriadController:
             self.quorum_status = f"2/3 TMR MAJORITY ACTIVE ({peers[0].name.split()[0]} + {peers[1].name.split()[0]}) | {node.name.split()[0]} MORPHING"
             new_seed = random.randint(100_000, 999_999)
             if release_version is None:
-                self.morph_node_image(node, new_seed)
+                self.morph_node_image(node, new_seed, rotate_layout=True)
             else:
-                self.morph_node_image(node, new_seed, release_version=release_version)
+                self.morph_node_image(node, new_seed, release_version=release_version, rotate_layout=True)
 
             # 3. Boot freshly morphed VM from staged A/B slot
             boot_timeout = 90.0 if self.accel == "tcg" else 35.0
@@ -4918,6 +5197,7 @@ class TriadController:
                     staged = getattr(node, "_staged_slot", "b")
                     node.active_slot = prev_slot
                     node.current_seed = prev_seed
+                    node.layout_seed = prev_layout
                     node.elf_sha256 = prev_sha
                     node.release_version = prev_ver
                     self.log_event(
@@ -5577,6 +5857,20 @@ class TriadController:
             )
 
     def boot_all_parallel(self):
+        if self.layout_seeds:
+            spares = [x for x in self.layout_seeds if x not in {n.layout_seed for n in self.nodes}]
+            self.log_event(
+                "INIT",
+                "Kernel layouts: "
+                + ", ".join(f"{n.name.split()[0]}={n.layout_seed}" for n in self.nodes)
+                + (f" | spare for rolling morphs: {spares}" if spares else " | no spare: rolling morphs keep each node's layout"),
+            )
+        else:
+            self.log_event(
+                "WARN",
+                "Shared kernel layout: all 3 nodes have identical function and data addresses "
+                "(binmorph changes instruction encodings only).",
+            )
         self.log_event("INIT", "Morphing 3 independent x86-64 kernel binaries via binmorph...")
         for n in self.nodes:
             self.morph_node_image(n, n.current_seed)
@@ -6691,6 +6985,7 @@ class TriadHttpHandler(BaseHTTPRequestHandler):
                         "http_port": n.http_port,
                         "accel": n.accel,
                         "seed": n.current_seed,
+                        "layout_seed": n.layout_seed,
                         "elf_sha256": n.elf_sha256,
                         "morph_stats": n.morph_stats,
                         "morph_count": n.morph_count,
@@ -7592,12 +7887,40 @@ def run_unit_self_tests():
             try:
                 TriadController(
                     show_gui=False,
-                    spec=TriadSpec(name="prod-missing-elf", state_dir=tmp_dir / "prod_missing_elf", write_operator_token=False),
+                    spec=TriadSpec(name="prod-missing-elf", state_dir=tmp_dir / "prod_missing_elf", write_operator_token=False,
+                                   layout_seeds=()),
                     unit_test=False,
                 )
                 raise AssertionError("Production TriadController (unit_test=False) must raise RuntimeError when BASE_ELF is missing")
             except RuntimeError as e:
                 assert "Base kernel ELF not found" in str(e), f"Unexpected error: {e}"
+
+            # With per-node layouts (the default) a production controller asks for one kernel
+            # build per layout seed, in order, and does not start if a build fails.
+            orig_ensure_layout_base = globals()["ensure_layout_base"]
+            orig_fingerprint = globals()["kernel_source_fingerprint"]
+            asked: list = []
+
+            def failing_layout_build(seed, fingerprint, layout_dir=None):
+                asked.append((seed, fingerprint))
+                raise RuntimeError(f"layout build stub refused seed {seed}")
+
+            try:
+                globals()["ensure_layout_base"] = failing_layout_build
+                globals()["kernel_source_fingerprint"] = lambda root=None: "stub-fingerprint"
+                try:
+                    TriadController(
+                        show_gui=False,
+                        spec=TriadSpec(name="prod-layout-build", state_dir=tmp_dir / "prod_layout_build", write_operator_token=False),
+                        unit_test=False,
+                    )
+                    raise AssertionError("Production TriadController must not start when a kernel layout build fails")
+                except RuntimeError as e:
+                    assert "layout build stub refused seed" in str(e), f"Unexpected error: {e}"
+                assert asked == [(DEFAULT_LAYOUT_SEEDS[0], "stub-fingerprint")], asked
+            finally:
+                globals()["ensure_layout_base"] = orig_ensure_layout_base
+                globals()["kernel_source_fingerprint"] = orig_fingerprint
 
             def missing_qemu():
                 raise RuntimeError("qemu-system-x86_64 not found on PATH")
@@ -7619,12 +7942,183 @@ def run_unit_self_tests():
                 unit_test=True,
             )
             ut_ctrl.shutdown()
-            assert ut_ctrl.base_elf_bytes.startswith(b"\x7fELF") and ut_ctrl.elf_offset_in_bios == 64
+            assert sorted(ut_ctrl.layouts) == sorted(DEFAULT_LAYOUT_SEEDS), ut_ctrl.layouts.keys()
+            assert all(
+                b.elf_bytes.startswith(b"\x7fELF") and b.elf_offset == 64 for b in ut_ctrl.layouts.values()
+            )
         finally:
             globals()["BASE_ELF"] = orig_base_elf
             globals()["BASE_BIOS"] = orig_base_bios
             globals()["find_qemu"] = orig_find_qemu
             globals()["resolve_accelerator"] = orig_resolve_accelerator
+
+        # Kernel layouts: each node is morphed from its own layout build, and a rolling morph
+        # rotates the node onto the spare layout, so no two nodes ever share one.
+        lay_ctrl = TriadController(
+            show_gui=False,
+            spec=TriadSpec(name="layouts", state_dir=tmp_dir / "layouts_per_node", write_operator_token=False),
+            unit_test=True,
+        )
+        lay_ctrl.shutdown()
+        assert [n.layout_seed for n in lay_ctrl.nodes] == list(DEFAULT_LAYOUT_SEEDS[:3])
+        for n in lay_ctrl.nodes:
+            lay_ctrl.morph_node_image(n, n.current_seed)
+            tag = f"layout:{n.layout_seed}".encode("ascii")
+            assert n.bios_img.read_bytes().count(tag) == 1, f"{n.name} image must come from its own layout build"
+            assert n.morphed_elf.read_bytes().endswith(tag)
+        assert [n.layout_seed for n in lay_ctrl.nodes] == list(DEFAULT_LAYOUT_SEEDS[:3]), (
+            "a morph without rotate_layout must keep the node's layout"
+        )
+        assert lay_ctrl.next_free_layout_seed(lay_ctrl.nodes[0]) == DEFAULT_LAYOUT_SEEDS[3]
+        seen_layouts = {n.node_id: {n.layout_seed} for n in lay_ctrl.nodes}
+        for step in range(12):
+            n = lay_ctrl.nodes[step % 3]
+            before = n.layout_seed
+            lay_ctrl.morph_node_image(n, 500_000 + step, rotate_layout=True)
+            assert n.layout_seed != before, "a rotating morph must move the node to another layout"
+            assert len({x.layout_seed for x in lay_ctrl.nodes}) == 3, "no two nodes may share a layout"
+            assert n.bios_img.read_bytes().count(f"layout:{n.layout_seed}".encode("ascii")) == 1
+            assert f"layout:{before}".encode("ascii") not in n.bios_img.read_bytes()
+            seen_layouts[n.node_id].add(n.layout_seed)
+        assert all(len(v) == len(DEFAULT_LAYOUT_SEEDS) for v in seen_layouts.values()), (
+            f"every node must cycle through every layout: {seen_layouts}"
+        )
+        assert any("layout=" in e["msg"] for e in lay_ctrl.events if e["level"] == "MORPH")
+
+        # A refused downgrade leaves the node's layout alone.
+        lay_before = lay_ctrl.nodes[0].layout_seed
+        lay_ctrl.min_allowed_version = 5
+        try:
+            lay_ctrl.morph_node_image(lay_ctrl.nodes[0], 1, release_version=1, rotate_layout=True)
+            raise AssertionError("downgrade must be refused")
+        except ValueError:
+            pass
+        assert lay_ctrl.nodes[0].layout_seed == lay_before
+
+        # Exactly three seeds: no spare, so a rotating morph keeps the layout.
+        nospare_ctrl = TriadController(
+            show_gui=False,
+            spec=TriadSpec(name="layouts-nospare", state_dir=tmp_dir / "layouts_nospare", write_operator_token=False,
+                           layout_seeds=(11, 22, 33)),
+            unit_test=True,
+        )
+        nospare_ctrl.shutdown()
+        assert nospare_ctrl.next_free_layout_seed(nospare_ctrl.nodes[1]) is None
+        nospare_ctrl.morph_node_image(nospare_ctrl.nodes[1], 42, rotate_layout=True)
+        assert [n.layout_seed for n in nospare_ctrl.nodes] == [11, 22, 33]
+
+        # Shared layout (opt-in): one unseeded base for all three nodes.
+        shared_ctrl = TriadController(
+            show_gui=False,
+            spec=TriadSpec(name="layouts-shared", state_dir=tmp_dir / "layouts_shared", write_operator_token=False,
+                           layout_seeds=()),
+            unit_test=True,
+        )
+        shared_ctrl.shutdown()
+        assert list(shared_ctrl.layouts) == [None] and all(n.layout_seed is None for n in shared_ctrl.nodes)
+        shared_ctrl.morph_node_image(shared_ctrl.nodes[0], 42, rotate_layout=True)
+        assert shared_ctrl.nodes[0].layout_seed is None
+
+        # Layout seed validation and `--layout-seeds` parsing.
+        for bad in ((1, 2), (1, 1, 2), (0, 1, 2), (1, 2, 2**64), (1, 2, "3"), (1, 2, True)):
+            try:
+                validate_layout_seeds(bad)
+                raise AssertionError(f"validate_layout_seeds must reject {bad!r}")
+            except ValueError:
+                pass
+        assert validate_layout_seeds(()) == () and validate_layout_seeds([5, 6, 7]) == (5, 6, 7)
+        assert parse_layout_seeds("7, 8,9 ,10") == (7, 8, 9, 10)
+        for bad_text in ("", "1,2", "1,2,x", "1,2,-3", "1,,3", "1,2,3;4"):
+            try:
+                parse_layout_seeds(bad_text)
+                raise AssertionError(f"parse_layout_seeds must reject {bad_text!r}")
+            except ValueError:
+                pass
+        try:
+            TriadController(
+                show_gui=False,
+                spec=TriadSpec(name="layouts-bad", state_dir=tmp_dir / "layouts_bad", write_operator_token=False,
+                               layout_seeds=(1, 2)),
+                unit_test=True,
+            )
+            raise AssertionError("TriadController must reject fewer than 3 layout seeds")
+        except ValueError:
+            pass
+
+        # Layout cache freshness: a cached build is reused only for the same sources, the same
+        # ELF bytes and a BIOS image that still contains that ELF.
+        lc_dir = tmp_dir / "layout_cache"
+        lc_elf, lc_bios, lc_stamp = layout_base_paths(7101, lc_dir)
+        assert not layout_base_is_fresh(7101, "fp-a", lc_dir), "an empty cache is not fresh"
+        lc_dir.mkdir(parents=True, exist_ok=True)
+        elf_v1 = b"\x7fELF-layout-7101-v1"
+        lc_elf.write_bytes(elf_v1)
+        lc_bios.write_bytes(b"\x00" * 32 + elf_v1 + b"\x00" * 32)
+        assert not layout_base_is_fresh(7101, "fp-a", lc_dir), "a build without a stamp is not fresh"
+        atomic_write_json(lc_stamp, {"seed": 7101, "fingerprint": "fp-a", "elf_sha256": hashlib.sha256(elf_v1).hexdigest()})
+        assert layout_base_is_fresh(7101, "fp-a", lc_dir)
+        assert not layout_base_is_fresh(7101, "fp-b", lc_dir), "changed kernel sources must force a rebuild"
+        assert not layout_base_is_fresh(7202, "fp-a", lc_dir), "another seed's cache entry is separate"
+        lc_bios.write_bytes(b"\x00" * 64)
+        assert not layout_base_is_fresh(7101, "fp-a", lc_dir), "a BIOS image without the ELF is not fresh"
+        lc_bios.write_bytes(b"\x00" * 32 + elf_v1 + b"\x00" * 32)
+        lc_elf.write_bytes(b"\x7fELF-layout-7101-v2")
+        assert not layout_base_is_fresh(7101, "fp-a", lc_dir), "an ELF that no longer matches its stamp is not fresh"
+        lc_stamp.write_text("not json", encoding="utf-8")
+        assert not layout_base_is_fresh(7101, "fp-a", lc_dir), "a corrupt stamp is not fresh"
+
+        # `ensure_layout_base` builds only when the cache is not fresh, and releases its lock.
+        orig_build_layout_base = globals()["build_layout_base"]
+        build_calls: list = []
+
+        def fake_build_layout_base(seed, fingerprint, layout_dir=None):
+            build_calls.append(seed)
+            f_elf, f_bios, f_stamp = layout_base_paths(seed, layout_dir)
+            body = f"\x7fELF-fake-{seed}-{fingerprint}".encode("ascii")
+            f_elf.parent.mkdir(parents=True, exist_ok=True)
+            f_elf.write_bytes(body)
+            f_bios.write_bytes(b"\x00" * 16 + body + b"\x00" * 16)
+            atomic_write_json(f_stamp, {"seed": seed, "fingerprint": fingerprint, "elf_sha256": hashlib.sha256(body).hexdigest()})
+
+        try:
+            globals()["build_layout_base"] = fake_build_layout_base
+            eb_dir = tmp_dir / "layout_ensure"
+            e_elf, e_bios = ensure_layout_base(9001, "fp-1", eb_dir)
+            assert build_calls == [9001] and e_elf.exists() and e_bios.exists()
+            ensure_layout_base(9001, "fp-1", eb_dir)
+            assert build_calls == [9001], "a fresh cached layout must not be rebuilt"
+            ensure_layout_base(9001, "fp-2", eb_dir)
+            assert build_calls == [9001, 9001], "changed sources must rebuild the layout"
+            assert not (eb_dir / ".layout_build.lock").exists(), "the build lock must be released"
+
+            def broken_build_layout_base(seed, fingerprint, layout_dir=None):
+                raise subprocess.CalledProcessError(101, ["cargo"])
+
+            globals()["build_layout_base"] = broken_build_layout_base
+            try:
+                ensure_layout_base(9002, "fp-1", eb_dir)
+                raise AssertionError("a failed layout build must raise")
+            except subprocess.CalledProcessError:
+                pass
+            assert not (eb_dir / ".layout_build.lock").exists(), "a failed build must release the lock"
+        finally:
+            globals()["build_layout_base"] = orig_build_layout_base
+
+        # The kernel source fingerprint follows content and path, and ignores Cargo target output.
+        fp_root = tmp_dir / "fingerprint_root"
+        (fp_root / "target_enterprise" / "src").mkdir(parents=True, exist_ok=True)
+        (fp_root / "target_enterprise" / "target").mkdir(parents=True, exist_ok=True)
+        (fp_root / "target_enterprise" / "src" / "lib.rs").write_bytes(b"pub fn a() {}\n")
+        fp1 = kernel_source_fingerprint(fp_root)
+        assert fp1 == kernel_source_fingerprint(fp_root)
+        (fp_root / "target_enterprise" / "target" / "junk.rs").write_bytes(b"ignored")
+        (fp_root / "target_enterprise" / "src" / "notes.txt").write_bytes(b"ignored")
+        assert kernel_source_fingerprint(fp_root) == fp1, "build output and non-source files must not count"
+        (fp_root / "target_enterprise" / "src" / "lib.rs").write_bytes(b"pub fn b() {}\n")
+        fp2 = kernel_source_fingerprint(fp_root)
+        assert fp2 != fp1, "a source edit must change the fingerprint"
+        (fp_root / "target_enterprise" / "src" / "lib.rs").rename(fp_root / "target_enterprise" / "src" / "lib2.rs")
+        assert kernel_source_fingerprint(fp_root) not in (fp1, fp2), "a rename must change the fingerprint"
 
         # #15.2: Dropped legacy/non-read-only cron jobs log a WARN event on startup
         cron_warn_dir = tmp_dir / "cron_warn"
@@ -8853,7 +9347,7 @@ def run_unit_self_tests():
             return res
 
         hm_ctrl._replay_wal_entry = replay_with_concurrent_morph
-        hm_ctrl.morph_node_image = lambda node, seed: setattr(node, "morph_count", node.morph_count + 1)
+        hm_ctrl.morph_node_image = lambda node, seed, **_kw: setattr(node, "morph_count", node.morph_count + 1)
         hm_ctrl.start_node_vm = lambda node: None
         hm_ctrl.await_boot = lambda node, timeout=35.0: True
         hm_ctrl.apply_node_profile = lambda node: True
@@ -8941,7 +9435,7 @@ def run_unit_self_tests():
                 "Controller startup must unlink orphan triad_wal.json.tmp / .triad_wal.json.*.tmp files"
             )
             sc_ctrl2.send_shell_cmd = sc_harness.exec
-            sc_ctrl2.morph_node_image = lambda node, seed: setattr(node, "morph_count", node.morph_count + 1)
+            sc_ctrl2.morph_node_image = lambda node, seed, **_kw: setattr(node, "morph_count", node.morph_count + 1)
             sc_ctrl2.start_node_vm = lambda node: None
             sc_ctrl2.await_boot = lambda node, timeout=35.0: True
             sc_ctrl2.apply_node_profile = lambda node: True
@@ -9144,6 +9638,9 @@ def run_unit_self_tests():
             )
             assert r2_ctrl.nodes[0].bios_img.read_bytes() == slot_a_bytes_node1, (
                 "bios_img must be restored to slot_a_img bytes after automatic A/B rollback"
+            )
+            assert r2_ctrl.nodes[0].layout_seed == DEFAULT_LAYOUT_SEEDS[0], (
+                f"A/B rollback must restore the node's kernel layout, got {r2_ctrl.nodes[0].layout_seed}"
             )
             assert any(e.get("code") == "AB_ROLLBACK" for e in r2_ctrl.events), (
                 f"Expected AB_ROLLBACK alert code in events: {r2_ctrl.events}"
@@ -10633,7 +11130,33 @@ def main():
         default=None,
         help="Immediately revoke a managed token_id in --state-dir/operators.json and exit",
     )
+    parser.add_argument(
+        "--layout-seeds",
+        type=str,
+        default=None,
+        help="Comma-separated kernel layout seeds: the first three are the nodes' layouts, further "
+        "ones are spares that rolling morphs rotate into. Each is one cached kernel build. "
+        f"Default: {','.join(str(x) for x in DEFAULT_LAYOUT_SEEDS)}",
+    )
+    parser.add_argument(
+        "--shared-layout",
+        action="store_true",
+        help="Morph all three nodes from the one unseeded kernel build (identical function and data "
+        "addresses on every node). Faster first start, weaker diversity.",
+    )
     args = parser.parse_args()
+
+    if args.shared_layout and args.layout_seeds is not None:
+        parser.error("--shared-layout and --layout-seeds are mutually exclusive")
+    if args.shared_layout:
+        layout_seeds: tuple = ()
+    elif args.layout_seeds is not None:
+        try:
+            layout_seeds = parse_layout_seeds(args.layout_seeds)
+        except ValueError as e:
+            parser.error(str(e))
+    else:
+        layout_seeds = DEFAULT_LAYOUT_SEEDS
 
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be provided together")
@@ -10759,9 +11282,11 @@ def main():
         run_unit_self_tests()
         IMAGES_DIR.mkdir(parents=True, exist_ok=True)
         selftest_dir = Path(tempfile.mkdtemp(prefix="cuttle_triad_selftest_", dir=str(IMAGES_DIR)))
-        spec = TriadSpec(state_dir=selftest_dir, wal_mirror_dir=args.wal_mirror_dir, accel=args.accel)
+        spec = TriadSpec(state_dir=selftest_dir, wal_mirror_dir=args.wal_mirror_dir, accel=args.accel,
+                         layout_seeds=layout_seeds)
     else:
-        spec = TriadSpec(state_dir=target_state_dir, wal_mirror_dir=args.wal_mirror_dir, accel=args.accel)
+        spec = TriadSpec(state_dir=target_state_dir, wal_mirror_dir=args.wal_mirror_dir, accel=args.accel,
+                         layout_seeds=layout_seeds)
 
     ctrl = TriadController(show_gui=args.gui, spec=spec)
     TriadHttpHandler.ctrl = ctrl
@@ -10790,7 +11315,8 @@ def main():
                 probe = TriadController(
                     show_gui=False,
                     spec=TriadSpec(name="accel-fallback-probe", state_dir=selftest_dir / "accel_fallback_probe",
-                                   http_base=18190, https_base=18590, smp=2, accel="auto"),
+                                   http_base=18190, https_base=18590, smp=2, accel="auto",
+                                   layout_seeds=layout_seeds),
                 )
                 probe._guest_started = lambda node, timeout: False  # "no guest output under WHPX"
                 pn = probe.nodes[0]
@@ -11227,7 +11753,8 @@ def main():
                 time.sleep(1.0)
                 if before_boot:
                     before_boot()
-                new = TriadController(show_gui=args.gui, spec=TriadSpec(state_dir=selftest_dir, accel=args.accel))
+                new = TriadController(show_gui=args.gui, spec=TriadSpec(state_dir=selftest_dir, accel=args.accel,
+                                                                        layout_seeds=layout_seeds))
                 TriadHttpHandler.ctrl = new
                 new.boot_all_parallel()
                 return new

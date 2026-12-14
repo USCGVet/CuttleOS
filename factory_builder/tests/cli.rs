@@ -161,6 +161,21 @@ fn build_kernel_subcommand_requires_kernel_crate_flag() {
 }
 
 #[test]
+fn build_kernel_variant_flag_requires_a_layout_seed() {
+    let out = Command::new(factory_builder_bin())
+        .args(["build-kernel", "--kernel-crate", ".", "--variant"])
+        .output()
+        .expect("spawn factory_builder build-kernel --variant");
+    assert!(!out.status.success(), "--variant without --layout-seed must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--variant requires --layout-seed"),
+        "expected the --layout-seed requirement, got: {}",
+        stderr
+    );
+}
+
+#[test]
 fn help_flag_succeeds() {
     let out = Command::new(factory_builder_bin())
         .args(["--help"])
